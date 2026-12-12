@@ -1,3 +1,4 @@
 .cache/
 host/target/
 .DS_Store
+dist/

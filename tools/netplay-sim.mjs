@@ -44,7 +44,7 @@ const loss = Number(opt.loss)
 
 function startHost(seat) {
   const token = randomBytes(16).toString('hex')
-  const child = spawn(opt.host, ['serve', '--console', 'ps1', '--token', token], { stdio: ['ignore', 'pipe', 'inherit'] })
+  const child = spawn(opt.host, ['serve', '--token', token, 'ps1'], { stdio: ['pipe', 'pipe', 'inherit'] })
   return new Promise((done, fail) => {
     child.once('error', fail)
     child.stdout.once('data', (chunk) => {

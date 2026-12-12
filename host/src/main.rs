@@ -1,7 +1,7 @@
 //! `rewind-host`: runs one emulated console for Amity's game window.
 //!
 //! ```text
-//! rewind-host serve --console ps1 --token <hex>       talk to the game window over a loopback WebSocket
+//! rewind-host serve --token <hex> [console]           talk to the game window over a loopback WebSocket
 //! rewind-host bench --console ps1 --bios <file> --disc <file> [--frames N] [--warmup N] [--players N]
 //! rewind-host identify --console ps1 --bios <file> | --disc <file>
 //! ```
@@ -24,19 +24,23 @@ use std::process::ExitCode;
 
 use consoles::Console;
 
-/// `--key value` pairs after the command.
-struct Args(HashMap<String, String>);
+/// `--key value` pairs after the command, and the plain words among them (the desktop passes the console as one).
+struct Args(HashMap<String, String>, Vec<String>);
 
 impl Args {
     fn parse(rest: impl Iterator<Item = String>) -> Result<Args, String> {
         let mut map = HashMap::new();
+        let mut words = Vec::new();
         let mut rest = rest.peekable();
-        while let Some(flag) = rest.next() {
-            let key = flag.strip_prefix("--").ok_or_else(|| format!("unexpected argument {flag}"))?;
+        while let Some(arg) = rest.next() {
+            let Some(key) = arg.strip_prefix("--") else {
+                words.push(arg);
+                continue;
+            };
             let value = rest.next().ok_or_else(|| format!("--{key} needs a value"))?;
             map.insert(key.to_owned(), value);
         }
-        Ok(Args(map))
+        Ok(Args(map, words))
     }
 
     fn get(&self, key: &str) -> Option<&str> {
@@ -55,8 +59,9 @@ impl Args {
         self.required(key).map(PathBuf::from)
     }
 
+    /// `--console <id>`, or the first plain word.
     fn console(&self) -> Result<&'static Console, String> {
-        let id = self.required("console")?;
+        let id = self.get("console").or(self.1.first().map(String::as_str)).ok_or("missing the console")?;
         consoles::console(id).ok_or_else(|| format!("unknown console {id}"))
     }
 }

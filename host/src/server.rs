@@ -4,6 +4,7 @@
 //! accepts a single WebSocket whose URL carries the token the app generated. Everything runs on
 //! this thread: the core is single-threaded and owns its callbacks' state (see `core.rs`).
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::net::{TcpListener, TcpStream};
 use std::panic::AssertUnwindSafe;
 use std::path::{Path, PathBuf};
@@ -409,7 +410,7 @@ impl Host {
         let mut deadline = Instant::now();
         let mut last_card_flush = Instant::now();
         self.send_event(&Event::Hello { protocol: wire::PROTOCOL_VERSION });
-        while self.open {
+        while self.open && !WINDOW_GONE.load(Ordering::Relaxed) {
             self.drain_socket();
             let Some(frame_time) = self.frame_time() else {
                 let _ = self.socket.flush();
@@ -450,7 +451,19 @@ fn wait_until(deadline: Instant) {
     }
 }
 
+/// Set when stdin ends: the desktop closes it to stop us (its window closed), and we save the card before exiting.
+static WINDOW_GONE: AtomicBool = AtomicBool::new(false);
+
+/// Watches stdin until it ends. Its bytes mean nothing; only the end does.
+fn watch_stdin() {
+    std::thread::spawn(|| {
+        let _ = std::io::copy(&mut std::io::stdin().lock(), &mut std::io::sink());
+        WINDOW_GONE.store(true, Ordering::Relaxed);
+    });
+}
+
 pub fn run(console: &'static Console, token: &str) -> Result<(), String> {
+    watch_stdin();
     let listener = TcpListener::bind("127.0.0.1:0").map_err(|e| format!("binding loopback: {e}"))?;
     let port = listener.local_addr().map_err(|e| e.to_string())?.port();
     println!("{}", serde_json::json!({ "port": port }));

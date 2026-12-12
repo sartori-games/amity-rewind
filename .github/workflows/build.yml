@@ -1,0 +1,59 @@
+# Builds the helper for every desktop platform Amity ships on. A tag v* publishes them as a release, which the
+# Amity games repo pins by version and SHA-256 (amity-games: packages/rewind/native.lock.json).
+name: build
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: macos-14, target: darwin-arm64, shell: bash }
+          - { os: macos-13, target: darwin-x64, shell: bash }
+          - { os: ubuntu-22.04, target: linux-x64, shell: bash }
+          - { os: windows-2022, target: win32-x64, shell: "msys2 {0}" }
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: ${{ matrix.shell }}
+    steps:
+      - uses: actions/checkout@v4
+      - if: runner.os == 'Windows'
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: MINGW64
+          path-type: inherit
+          install: git make mingw-w64-x86_64-gcc
+      - if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y libasound2-dev
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo test --release --manifest-path host/Cargo.toml
+      - run: cargo build --release --manifest-path host/Cargo.toml
+      - run: scripts/build-core.sh ps1
+      - run: scripts/package.sh ${{ matrix.target }}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: rewind-${{ matrix.target }}
+          path: dist/rewind-${{ matrix.target }}.tar.gz
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: build
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - run: cd dist && sha256sum *.tar.gz > SHA256SUMS
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "$GITHUB_REF_NAME" dist/* --repo "$GITHUB_REPOSITORY" --title "$GITHUB_REF_NAME" --notes "Rewind helper $GITHUB_REF_NAME for darwin-arm64, darwin-x64, linux-x64 and win32-x64. Source: this tag plus PCSX-ReARMed at the commit pinned in scripts/build-core.sh, with patches/pcsx_rearmed applied (GPL-2.0-or-later)."
