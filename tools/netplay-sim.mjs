@@ -100,7 +100,9 @@ for (const host of hosts) {
 }
 
 for (const host of hosts) await nextEvent(host, 'hello')
-const card = join(mkdtempSync(join(tmpdir(), 'rewind-sim-')), 'card.mcd')
+// The host's memory card goes to a throwaway folder (store.rs REWIND_DATA_DIR), named for a made-up disc identity.
+process.env.REWIND_DATA_DIR = mkdtempSync(join(tmpdir(), 'rewind-sim-'))
+const card = '0'.repeat(64)
 for (const host of hosts) {
   send(host, { type: 'boot', bios: opt.bios, disc: opt.disc, players, card: host.seat === 0 ? card : null })
 }

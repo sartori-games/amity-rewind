@@ -14,6 +14,7 @@ use tungstenite::handshake::server::{ErrorResponse, Request, Response};
 use tungstenite::http::StatusCode;
 use tungstenite::{Message, WebSocket};
 
+use crate::store;
 use crate::audio::AudioOut;
 use crate::consoles::Console;
 use crate::core::{PixelFormat, MAX_PORTS};
@@ -61,6 +62,8 @@ struct Session {
     card_written: Vec<u8>,
     /// A peer's machine state waiting for the next `play { fromState }`.
     pending_state: Option<wire::MachineState>,
+    /// The disc's identity the card and slots are named for; none for a guest.
+    disc_id: Option<String>,
 }
 
 struct Host {
@@ -180,12 +183,14 @@ impl Host {
                 s.machine.core.reset();
                 Ok(())
             }),
-            Command::SaveSlot { path } => self.offline_only(|s| {
+            Command::SaveSlot { slot } => self.offline_only(|s| {
+                let path = store::slot(s.disc_id.as_deref().ok_or("no saves without a card")?, slot)?;
                 let mut state = Vec::new();
                 s.machine.core.save_state(&mut state).map_err(|e| e.to_string())?;
-                write_atomically(Path::new(&path), &state).map_err(|e| e.to_string())
+                write_atomically(&path, &state).map_err(|e| e.to_string())
             }),
-            Command::LoadSlot { path } => self.offline_only(|s| {
+            Command::LoadSlot { slot } => self.offline_only(|s| {
+                let path = store::slot(s.disc_id.as_deref().ok_or("no saves without a card")?, slot)?;
                 let state = std::fs::read(&path).map_err(|e| e.to_string())?;
                 s.machine.core.load_state(&state).map_err(|e| e.to_string())
             }),
@@ -233,7 +238,10 @@ impl Host {
             Ok(machine) => machine,
             Err(e) => return self.error(None, e),
         };
-        let card_path = card.map(PathBuf::from);
+        let card_path = match card.as_deref().map(store::card).transpose() {
+            Ok(path) => path,
+            Err(e) => return self.error(None, e),
+        };
         let mut card_written = Vec::new();
         if let Some(path) = &card_path {
             let ram = machine.core.save_ram();
@@ -248,7 +256,7 @@ impl Host {
         }
         let label = machine.bios_label;
         let fps = machine.core.fps;
-        self.session = Some(Session { machine, mode: None, paused: false, card_path, card_written, pending_state: None });
+        self.session = Some(Session { machine, mode: None, paused: false, card_path, card_written, pending_state: None, disc_id: card });
         self.send_event(&Event::Booted { bios: label, fps });
     }
 

@@ -22,8 +22,8 @@ pub const TAG_PICTURE: u8 = 4;
 pub enum Command {
     /// Checks a file without booting anything: a BIOS dump's model, or a disc's identity.
     Identify { id: u32, bios: Option<String>, disc: Option<String> },
-    /// Loads the console with the player's files. `card` is the host's memory card file;
-    /// a guest passes none and plays on the card that arrives with the host's state.
+    /// Loads the console with the player's files. `card` names the host's memory card by the disc's
+    /// identity (store.rs); a guest passes none and plays on the card that arrives with the host's state.
     Boot { bios: String, disc: String, players: usize, card: Option<String> },
     /// Starts (or restarts) play. `local` are the seats this machine plays; with `online` the
     /// other seats are peers reached through `TAG_NET`. `from_state` loads the last `TAG_STATE` first.
@@ -35,8 +35,9 @@ pub enum Command {
     Pause,
     Resume,
     Reset,
-    SaveSlot { path: String },
-    LoadSlot { path: String },
+    /// Offline only: the slots of the disc the card is named for (store.rs).
+    SaveSlot { slot: u8 },
+    LoadSlot { slot: u8 },
     Stop,
 }
 
@@ -193,7 +194,9 @@ mod tests {
         )
         .unwrap();
         assert!(matches!(play, Command::Play { players: 3, online: true, input_delay: 2, from_state: true, .. }));
-        let slot: Command = serde_json::from_str(r#"{"type":"save-slot","path":"/tmp/a"}"#).unwrap();
-        assert!(matches!(slot, Command::SaveSlot { .. }));
+        let slot: Command = serde_json::from_str(r#"{"type":"save-slot","slot":3}"#).unwrap();
+        assert!(matches!(slot, Command::SaveSlot { slot: 3 }));
+        // Slots are numbers in the helper's own folder: a path is refused.
+        assert!(serde_json::from_str::<Command>(r#"{"type":"save-slot","path":"/tmp/a"}"#).is_err());
     }
 }

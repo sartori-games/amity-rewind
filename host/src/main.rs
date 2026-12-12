@@ -16,6 +16,7 @@ mod media;
 mod netplay;
 mod pad;
 mod server;
+mod store;
 mod wire;
 
 use std::collections::HashMap;

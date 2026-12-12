@@ -17,5 +17,5 @@ case "$target" in
   linux-*) cp "$release/rewind-host" "$out/host"; cp "$release"/*_libretro.so "$out/" ;;
   *) echo "unknown target $target" >&2; exit 1 ;;
 esac
-(cd "$root/dist" && tar -czf "rewind-$target.tar.gz" "$target")
+(cd "$root/dist" && COPYFILE_DISABLE=1 tar -czf "rewind-$target.tar.gz" "$target")
 echo "$root/dist/rewind-$target.tar.gz"
