@@ -2,7 +2,7 @@
 //!
 //! ```text
 //! rewind-host serve --token <hex> [console]           talk to the game window over a loopback WebSocket
-//! rewind-host bench --console ps1 --bios <file> --disc <file> [--frames N] [--warmup N] [--players N]
+//! rewind-host bench --console ps1 --bios <file> --disc <file> [--frames N] [--warmup N] [--players N] [--dump <file>]
 //! rewind-host identify --console ps1 --bios <file> | --disc <file>
 //! ```
 
@@ -78,6 +78,7 @@ fn run() -> Result<(), String> {
             args.count("frames", bench::DEFAULT_FRAMES)?,
             args.count("warmup", bench::DEFAULT_WARMUP_FRAMES)?,
             args.count("players", bench::DEFAULT_PLAYERS)?,
+            args.get("dump").map(std::path::Path::new),
         ),
         "serve" => server::run(args.console()?, args.required("token")?),
         "identify" => {

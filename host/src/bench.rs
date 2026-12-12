@@ -45,7 +45,8 @@ fn scripted_pads(into: &mut Vec<Pad>, players: usize, frame: usize, seed: usize)
     }));
 }
 
-pub fn run(console: &'static Console, bios: &Path, disc: &Path, frames: usize, warmup: usize, players: usize) -> Result<(), String> {
+/// `dump`: where to write the state after the scripted run, to compare two machines byte by byte when they disagree.
+pub fn run(console: &'static Console, bios: &Path, disc: &Path, frames: usize, warmup: usize, players: usize, dump: Option<&Path>) -> Result<(), String> {
     let work_dir = std::env::temp_dir().join(format!("rewind-bench-{}", std::process::id()));
     let mut machine = Machine::boot(Boot { console, bios, disc, players, work_dir: &work_dir })?;
     let core = &mut machine.core;
@@ -112,6 +113,13 @@ pub fn run(console: &'static Console, bios: &Path, disc: &Path, frames: usize, w
             core.save_state(&mut state).map_err(|e| e.to_string())?;
             checksums.push(state_checksum(&state));
         }
+    }
+    // Same inputs, same frames: two machines (another OS, another CPU) must print the same, or they can't play together.
+    if let Some(last) = runs[0].last() {
+        println!("state after the scripted run: {last:032x}");
+    }
+    if let Some(path) = dump {
+        std::fs::write(path, &state).map_err(|e| format!("writing {}: {e}", path.display()))?;
     }
     // The pattern that broke 4-player matches: idle pads, then the first press arrives late, so
     // one machine runs the frame on a guess, loads, and runs it again; another runs it once.

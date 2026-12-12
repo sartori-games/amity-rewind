@@ -7,7 +7,7 @@ set -euo pipefail
 
 root="$(cd "$(dirname "$0")/.." && pwd)"
 target="${1:?usage: package.sh <platform>-<arch>}"
-release="$root/host/target/release"
+release="${RELEASE_DIR:-$root/host/target/release}"
 out="$root/dist/$target"
 rm -rf "$out" && mkdir -p "$out"
 
