@@ -1,0 +1,423 @@
+//! A libretro core loaded into this process, and the frontend side of its callbacks.
+//!
+//! libretro callbacks carry no user pointer, so the frontend's state lives in a thread-local:
+//! a process hosts one core, on the thread that opened it, for its whole life.
+
+use std::cell::RefCell;
+use std::ffi::{c_char, c_uint, c_void, CStr, CString};
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use libloading::Library;
+
+use crate::libretro as lr;
+use crate::pad::Pad;
+
+/// Controller ports the frontend exposes: one multitap's four slots.
+pub const MAX_PORTS: usize = 4;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PixelFormat {
+    Rgb1555,
+    Xrgb8888,
+    Rgb565,
+}
+
+impl PixelFormat {
+    pub fn bytes_per_pixel(self) -> usize {
+        match self {
+            PixelFormat::Xrgb8888 => 4,
+            PixelFormat::Rgb1555 | PixelFormat::Rgb565 => 2,
+        }
+    }
+}
+
+/// The last picture the core drew, rows packed without the core's pitch.
+pub struct Picture {
+    pub width: u32,
+    pub height: u32,
+    pub format: PixelFormat,
+    pub pixels: Vec<u8>,
+    /// Bumped each time the core draws, so a reader can tell a new picture from a duplicate.
+    pub serial: u64,
+}
+
+struct Frontend {
+    system_dir: CString,
+    save_dir: CString,
+    options: Vec<(CString, CString)>,
+    pixel_format: PixelFormat,
+    av_enable: i32,
+    pads: [Pad; MAX_PORTS],
+    picture: Picture,
+    /// Interleaved stereo samples produced since the last `take_audio`.
+    audio: Vec<i16>,
+}
+
+thread_local! {
+    static FRONTEND: RefCell<Option<Frontend>> = const { RefCell::new(None) };
+}
+
+/// libretro cores keep global state: a second core in the same process would share it.
+static CORE_OPEN: AtomicBool = AtomicBool::new(false);
+
+fn with_frontend<R>(f: impl FnOnce(&mut Frontend) -> R) -> R {
+    FRONTEND.with(|cell| f(cell.borrow_mut().as_mut().expect("core callback outside an open core")))
+}
+
+#[derive(Debug)]
+pub enum CoreError {
+    AlreadyOpen,
+    Library(libloading::Error),
+    ApiVersion(u32),
+    LoadGame,
+    Serialize,
+    Unserialize,
+}
+
+impl std::fmt::Display for CoreError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            CoreError::AlreadyOpen => write!(f, "a core is already open in this process"),
+            CoreError::Library(e) => write!(f, "core library: {e}"),
+            CoreError::ApiVersion(v) => write!(f, "core speaks libretro API {v}, expected {}", lr::API_VERSION),
+            CoreError::LoadGame => write!(f, "the core refused the disc"),
+            CoreError::Serialize => write!(f, "the core could not save its state"),
+            CoreError::Unserialize => write!(f, "the core refused the state"),
+        }
+    }
+}
+
+impl std::error::Error for CoreError {}
+
+struct Api {
+    deinit: unsafe extern "C" fn(),
+    run: unsafe extern "C" fn(),
+    reset: unsafe extern "C" fn(),
+    load_game: unsafe extern "C" fn(*const lr::GameInfo) -> bool,
+    unload_game: unsafe extern "C" fn(),
+    get_system_av_info: unsafe extern "C" fn(*mut lr::SystemAvInfo),
+    set_controller_port_device: unsafe extern "C" fn(c_uint, c_uint),
+    serialize_size: unsafe extern "C" fn() -> usize,
+    serialize: unsafe extern "C" fn(*mut c_void, usize) -> bool,
+    unserialize: unsafe extern "C" fn(*const c_void, usize) -> bool,
+    get_memory_data: unsafe extern "C" fn(c_uint) -> *mut c_void,
+    get_memory_size: unsafe extern "C" fn(c_uint) -> usize,
+}
+
+pub struct Core {
+    api: Api,
+    game_loaded: bool,
+    pub fps: f64,
+    pub sample_rate: f64,
+    /// Kept last: the function pointers above point into it.
+    _library: Library,
+}
+
+pub struct CoreSetup<'a> {
+    pub library: &'a Path,
+    /// Where the core looks for its BIOS; holds only the player's dump under the core's file name.
+    pub system_dir: &'a Path,
+    pub save_dir: &'a Path,
+    pub options: Vec<(String, String)>,
+}
+
+fn c_path(path: &Path) -> CString {
+    CString::new(path.to_string_lossy().as_bytes()).expect("paths have no NUL byte")
+}
+
+impl Core {
+    pub fn open(setup: CoreSetup<'_>) -> Result<Core, CoreError> {
+        if CORE_OPEN.swap(true, Ordering::AcqRel) {
+            return Err(CoreError::AlreadyOpen);
+        }
+        let opened = Self::open_library(setup);
+        if opened.is_err() {
+            CORE_OPEN.store(false, Ordering::Release);
+        }
+        opened
+    }
+
+    fn open_library(setup: CoreSetup<'_>) -> Result<Core, CoreError> {
+        let options = setup
+            .options
+            .into_iter()
+            .map(|(k, v)| (CString::new(k).expect("option key"), CString::new(v).expect("option value")))
+            .collect();
+        FRONTEND.with(|cell| {
+            *cell.borrow_mut() = Some(Frontend {
+                system_dir: c_path(setup.system_dir),
+                save_dir: c_path(setup.save_dir),
+                options,
+                pixel_format: PixelFormat::Rgb1555,
+                av_enable: lr::AV_ENABLE_VIDEO | lr::AV_ENABLE_AUDIO,
+                pads: [Pad::default(); MAX_PORTS],
+                picture: Picture { width: 0, height: 0, format: PixelFormat::Rgb1555, pixels: Vec::new(), serial: 0 },
+                audio: Vec::new(),
+            })
+        });
+
+        // SAFETY: loading a core runs its static constructors; the library is one Rewind ships,
+        // verified against the release signature before this process was started.
+        let library = unsafe { Library::new(setup.library) }.map_err(CoreError::Library)?;
+        // SAFETY: every symbol below is declared by libretro.h with exactly these signatures.
+        unsafe {
+            let api_version: unsafe extern "C" fn() -> c_uint = *library.get(b"retro_api_version\0").map_err(CoreError::Library)?;
+            let version = api_version();
+            if version != lr::API_VERSION {
+                return Err(CoreError::ApiVersion(version));
+            }
+            macro_rules! sym {
+                ($name:literal) => {
+                    *library.get(concat!($name, "\0").as_bytes()).map_err(CoreError::Library)?
+                };
+            }
+            let set_environment: unsafe extern "C" fn(lr::EnvironmentFn) = sym!("retro_set_environment");
+            let set_video_refresh: unsafe extern "C" fn(lr::VideoRefreshFn) = sym!("retro_set_video_refresh");
+            let set_audio_sample: unsafe extern "C" fn(lr::AudioSampleFn) = sym!("retro_set_audio_sample");
+            let set_audio_sample_batch: unsafe extern "C" fn(lr::AudioSampleBatchFn) = sym!("retro_set_audio_sample_batch");
+            let set_input_poll: unsafe extern "C" fn(lr::InputPollFn) = sym!("retro_set_input_poll");
+            let set_input_state: unsafe extern "C" fn(lr::InputStateFn) = sym!("retro_set_input_state");
+            let init: unsafe extern "C" fn() = sym!("retro_init");
+            let api = Api {
+                deinit: sym!("retro_deinit"),
+                run: sym!("retro_run"),
+                reset: sym!("retro_reset"),
+                load_game: sym!("retro_load_game"),
+                unload_game: sym!("retro_unload_game"),
+                get_system_av_info: sym!("retro_get_system_av_info"),
+                set_controller_port_device: sym!("retro_set_controller_port_device"),
+                serialize_size: sym!("retro_serialize_size"),
+                serialize: sym!("retro_serialize"),
+                unserialize: sym!("retro_unserialize"),
+                get_memory_data: sym!("retro_get_memory_data"),
+                get_memory_size: sym!("retro_get_memory_size"),
+            };
+            set_environment(environment);
+            set_video_refresh(video_refresh);
+            set_audio_sample(audio_sample);
+            set_audio_sample_batch(audio_sample_batch);
+            set_input_poll(input_poll);
+            set_input_state(input_state);
+            init();
+            Ok(Core { api, game_loaded: false, fps: 0.0, sample_rate: 0.0, _library: library })
+        }
+    }
+
+    /// Loads a disc by path (the core streams it from disk; it is never read whole into memory).
+    pub fn load_game(&mut self, disc: &Path) -> Result<(), CoreError> {
+        let path = c_path(disc);
+        let info = lr::GameInfo { path: path.as_ptr(), data: std::ptr::null(), size: 0, meta: std::ptr::null() };
+        // SAFETY: `info` and the path it points at outlive the call; the core copies the path.
+        if !unsafe { (self.api.load_game)(&info) } {
+            return Err(CoreError::LoadGame);
+        }
+        self.game_loaded = true;
+        let mut av = lr::SystemAvInfo::default();
+        // SAFETY: a loaded core fills the struct it is handed.
+        unsafe { (self.api.get_system_av_info)(&mut av) };
+        self.fps = av.timing.fps;
+        self.sample_rate = av.timing.sample_rate;
+        for port in 0..MAX_PORTS as c_uint {
+            // SAFETY: plain call into the loaded core.
+            unsafe { (self.api.set_controller_port_device)(port, lr::DEVICE_DUALSHOCK) };
+        }
+        Ok(())
+    }
+
+    pub fn set_pads(&mut self, pads: &[Pad]) {
+        with_frontend(|f| {
+            f.pads = [Pad::default(); MAX_PORTS];
+            f.pads[..pads.len()].copy_from_slice(pads);
+        });
+    }
+
+    /// Emulates one frame. A frame replayed during a rollback skips drawing and sound.
+    pub fn run_frame(&mut self, present: bool) {
+        let flags = if present { lr::AV_ENABLE_VIDEO | lr::AV_ENABLE_AUDIO } else { 0 };
+        with_frontend(|f| f.av_enable = flags);
+        // SAFETY: plain call into the loaded core, on the thread that owns the frontend state.
+        unsafe { (self.api.run)() };
+    }
+
+    pub fn reset(&mut self) {
+        // SAFETY: plain call into the loaded core.
+        unsafe { (self.api.reset)() };
+    }
+
+    pub fn state_size(&self) -> usize {
+        // SAFETY: plain call into the loaded core.
+        unsafe { (self.api.serialize_size)() }
+    }
+
+    /// Saves the machine into `out`, resized to the core's state size.
+    pub fn save_state(&mut self, out: &mut Vec<u8>) -> Result<(), CoreError> {
+        out.resize(self.state_size(), 0);
+        // SAFETY: `out` holds exactly the bytes the core asked for.
+        if unsafe { (self.api.serialize)(out.as_mut_ptr().cast(), out.len()) } {
+            Ok(())
+        } else {
+            Err(CoreError::Serialize)
+        }
+    }
+
+    pub fn load_state(&mut self, state: &[u8]) -> Result<(), CoreError> {
+        // SAFETY: the core only reads `state.len()` bytes.
+        if unsafe { (self.api.unserialize)(state.as_ptr().cast(), state.len()) } {
+            Ok(())
+        } else {
+            Err(CoreError::Unserialize)
+        }
+    }
+
+    /// The memory card the core keeps in memory (`RETRO_MEMORY_SAVE_RAM`), empty if it has none.
+    pub fn save_ram(&mut self) -> &mut [u8] {
+        // SAFETY: the core owns this buffer for as long as the game is loaded, and `self` is
+        // borrowed mutably for the slice's life, so nothing runs the core meanwhile.
+        unsafe {
+            let size = (self.api.get_memory_size)(lr::MEMORY_SAVE_RAM);
+            let data = (self.api.get_memory_data)(lr::MEMORY_SAVE_RAM);
+            if data.is_null() || size == 0 {
+                return &mut [];
+            }
+            std::slice::from_raw_parts_mut(data.cast(), size)
+        }
+    }
+
+    pub fn with_picture<R>(&self, f: impl FnOnce(&Picture) -> R) -> R {
+        with_frontend(|front| f(&front.picture))
+    }
+
+    /// Moves out the samples produced since the last call, leaving `into` with them.
+    pub fn take_audio(&mut self, into: &mut Vec<i16>) {
+        with_frontend(|f| {
+            into.clear();
+            std::mem::swap(into, &mut f.audio);
+        });
+    }
+}
+
+impl Drop for Core {
+    fn drop(&mut self) {
+        // SAFETY: the core is torn down in libretro's order before the library unloads.
+        unsafe {
+            if self.game_loaded {
+                (self.api.unload_game)();
+            }
+            (self.api.deinit)();
+        }
+        FRONTEND.with(|cell| *cell.borrow_mut() = None);
+        CORE_OPEN.store(false, Ordering::Release);
+    }
+}
+
+unsafe extern "C" fn environment(cmd: c_uint, data: *mut c_void) -> bool {
+    with_frontend(|f| match cmd {
+        lr::ENV_GET_SYSTEM_DIRECTORY => {
+            // SAFETY: the core passes a `const char **` for this command; the string lives in `f`.
+            unsafe { *data.cast::<*const c_char>() = f.system_dir.as_ptr() };
+            true
+        }
+        lr::ENV_GET_SAVE_DIRECTORY => {
+            unsafe { *data.cast::<*const c_char>() = f.save_dir.as_ptr() };
+            true
+        }
+        lr::ENV_SET_PIXEL_FORMAT => {
+            let format = match unsafe { *data.cast::<c_uint>() } {
+                lr::PIXEL_FORMAT_0RGB1555 => PixelFormat::Rgb1555,
+                lr::PIXEL_FORMAT_XRGB8888 => PixelFormat::Xrgb8888,
+                lr::PIXEL_FORMAT_RGB565 => PixelFormat::Rgb565,
+                _ => return false,
+            };
+            f.pixel_format = format;
+            true
+        }
+        lr::ENV_GET_VARIABLE => {
+            let var = unsafe { &mut *data.cast::<lr::Variable>() };
+            let key = unsafe { CStr::from_ptr(var.key) };
+            match f.options.iter().find(|(k, _)| k.as_c_str() == key) {
+                Some((_, value)) => {
+                    var.value = value.as_ptr();
+                    true
+                }
+                None => {
+                    var.value = std::ptr::null();
+                    false
+                }
+            }
+        }
+        lr::ENV_GET_VARIABLE_UPDATE => {
+            // Options are fixed for the process's life: the core never has to re-read them.
+            unsafe { *data.cast::<bool>() = false };
+            true
+        }
+        lr::ENV_GET_CAN_DUPE | lr::ENV_GET_INPUT_BITMASKS => {
+            if !data.is_null() {
+                unsafe { *data.cast::<bool>() = true };
+            }
+            true
+        }
+        lr::ENV_GET_AUDIO_VIDEO_ENABLE => {
+            if !data.is_null() {
+                unsafe { *data.cast::<i32>() = f.av_enable };
+            }
+            true
+        }
+        // Version 0: the core registers its options with SET_VARIABLES, which we ignore (ours are fixed).
+        lr::ENV_GET_CORE_OPTIONS_VERSION => {
+            unsafe { *data.cast::<c_uint>() = 0 };
+            true
+        }
+        _ => false,
+    })
+}
+
+unsafe extern "C" fn video_refresh(data: *const c_void, width: c_uint, height: c_uint, pitch: usize) {
+    // NULL means "same picture as last frame" (we answered GET_CAN_DUPE).
+    if data.is_null() {
+        return;
+    }
+    with_frontend(|f| {
+        let bpp = f.pixel_format.bytes_per_pixel();
+        let row = width as usize * bpp;
+        let pic = &mut f.picture;
+        pic.width = width;
+        pic.height = height;
+        pic.format = f.pixel_format;
+        pic.pixels.resize(row * height as usize, 0);
+        // SAFETY: the core hands `height` rows of `pitch` bytes, each holding at least `row` bytes.
+        let source = unsafe { std::slice::from_raw_parts(data.cast::<u8>(), pitch * (height as usize - 1) + row) };
+        for (y, dest) in pic.pixels.chunks_exact_mut(row).enumerate() {
+            dest.copy_from_slice(&source[y * pitch..y * pitch + row]);
+        }
+        pic.serial += 1;
+    });
+}
+
+unsafe extern "C" fn audio_sample(left: i16, right: i16) {
+    with_frontend(|f| f.audio.extend_from_slice(&[left, right]));
+}
+
+unsafe extern "C" fn audio_sample_batch(data: *const i16, frames: usize) -> usize {
+    with_frontend(|f| {
+        // SAFETY: the core hands `frames` interleaved stereo frames.
+        f.audio.extend_from_slice(unsafe { std::slice::from_raw_parts(data, frames * 2) });
+    });
+    frames
+}
+
+unsafe extern "C" fn input_poll() {}
+
+unsafe extern "C" fn input_state(port: c_uint, device: c_uint, index: c_uint, id: c_uint) -> i16 {
+    with_frontend(|f| {
+        let Some(pad) = f.pads.get(port as usize) else { return 0 };
+        match device & 0xff {
+            lr::DEVICE_JOYPAD if id == lr::DEVICE_ID_JOYPAD_MASK => pad.buttons as i16,
+            lr::DEVICE_JOYPAD => i16::from(pad.buttons >> id & 1 == 1),
+            lr::DEVICE_ANALOG if index == lr::DEVICE_INDEX_ANALOG_LEFT || index == lr::DEVICE_INDEX_ANALOG_RIGHT => {
+                pad.axis(index, id)
+            }
+            _ => 0,
+        }
+    })
+}

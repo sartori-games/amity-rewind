@@ -1,0 +1,158 @@
+#!/usr/bin/env node
+// Plays an online match between N local `rewind-host` processes, standing in for the game windows
+// and for the Amity call between them, with simulated latency and loss. Fails on any desync.
+//
+//   node tools/netplay-sim.mjs --bios <file> --disc <file> [--players 2] [--seconds 20]
+//                              [--latency-ms 40] [--jitter-ms 10] [--loss 0.02] [--host <binary>]
+//
+// Halfway through, seat 0 sends its machine to everyone and the match restarts from it, the
+// path a player joining mid-match or a desync repair takes.
+
+import { spawn } from 'node:child_process'
+import { randomBytes } from 'node:crypto'
+import { mkdtempSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join, resolve } from 'node:path'
+import { parseArgs } from 'node:util'
+
+const TAG_PAD = 1
+const TAG_NET = 2
+const TAG_STATE = 3
+/// How often each fake player changes what it holds, like a person mashing.
+const PAD_CHANGE_MS = 50
+/// Below this the match is not keeping real time. The average includes the restart halfway,
+/// whose resynchronisation (a few round trips) holds every seat for about half a second.
+const MIN_FPS = 50
+
+const { values: opt } = parseArgs({
+  options: {
+    bios: { type: 'string' },
+    disc: { type: 'string' },
+    players: { type: 'string', default: '2' },
+    seconds: { type: 'string', default: '20' },
+    'latency-ms': { type: 'string', default: '40' },
+    'jitter-ms': { type: 'string', default: '10' },
+    loss: { type: 'string', default: '0.02' },
+    host: { type: 'string', default: resolve(import.meta.dirname, '../host/target/release/rewind-host') },
+  },
+})
+if (!opt.bios || !opt.disc) throw new Error('--bios and --disc are required')
+const players = Number(opt.players)
+const latency = Number(opt['latency-ms'])
+const jitter = Number(opt['jitter-ms'])
+const loss = Number(opt.loss)
+
+function startHost(seat) {
+  const token = randomBytes(16).toString('hex')
+  const child = spawn(opt.host, ['serve', '--console', 'ps1', '--token', token], { stdio: ['ignore', 'pipe', 'inherit'] })
+  return new Promise((done, fail) => {
+    child.once('error', fail)
+    child.stdout.once('data', (chunk) => {
+      const { port } = JSON.parse(chunk.toString().split('\n')[0])
+      const socket = new WebSocket(`ws://127.0.0.1:${port}/?token=${token}`)
+      socket.binaryType = 'arraybuffer'
+      socket.onopen = () => done({ seat, child, socket, events: [], waiters: [] })
+      socket.onerror = () => fail(new Error(`seat ${seat}: no connection`))
+    })
+  })
+}
+
+function send(host, command) {
+  host.socket.send(JSON.stringify(command))
+}
+
+function nextEvent(host, type) {
+  const seen = host.events.findIndex((e) => e.type === type)
+  if (seen >= 0) return Promise.resolve(host.events.splice(seen, 1)[0])
+  return new Promise((done) => host.waiters.push({ type, done }))
+}
+
+const hosts = await Promise.all(Array.from({ length: players }, (_, seat) => startHost(seat)))
+const failures = []
+const stats = hosts.map(() => [])
+let pendingStates = 0
+
+for (const host of hosts) {
+  host.socket.onmessage = ({ data }) => {
+    if (typeof data === 'string') {
+      const event = JSON.parse(data)
+      if (event.type === 'error') failures.push(`seat ${host.seat}: ${event.message}`)
+      if (event.type === 'desync') failures.push(`seat ${host.seat}: desync at frame ${event.frame}`)
+      if (event.type === 'stats') stats[host.seat].push(event)
+      const waiter = host.waiters.findIndex((w) => w.type === event.type)
+      if (waiter >= 0) host.waiters.splice(waiter, 1)[0].done(event)
+      else host.events.push(event)
+      return
+    }
+    const bytes = new Uint8Array(data)
+    if (bytes[0] === TAG_NET) {
+      if (Math.random() < loss) return
+      const to = hosts[bytes[1]]
+      const relayed = bytes.slice()
+      relayed[1] = host.seat
+      setTimeout(() => to.socket.readyState === WebSocket.OPEN && to.socket.send(relayed), latency + Math.random() * jitter)
+    } else if (bytes[0] === TAG_STATE) {
+      // Seat 0's machine, handed to every seat (itself included) as a match restart.
+      for (const peer of hosts) peer.socket.send(bytes)
+      pendingStates--
+    }
+  }
+}
+
+for (const host of hosts) await nextEvent(host, 'hello')
+const card = join(mkdtempSync(join(tmpdir(), 'rewind-sim-')), 'card.mcd')
+for (const host of hosts) {
+  send(host, { type: 'boot', bios: opt.bios, disc: opt.disc, players, card: host.seat === 0 ? card : null })
+}
+for (const host of hosts) {
+  const booted = await nextEvent(host, 'booted')
+  if (host.seat === 0) console.log(`booted: BIOS ${booted.bios}, ${booted.fps.toFixed(3)} fps`)
+}
+
+let matchId = 0
+function play(fromState) {
+  matchId++
+  for (const host of hosts) {
+    send(host, { type: 'play', matchId, players, local: [host.seat], online: true, inputDelay: 2, fromState })
+  }
+}
+play(false)
+
+const padTimer = setInterval(() => {
+  for (const host of hosts) {
+    const pad = new Uint8Array([TAG_PAD, 0, 0, 0, 0, 0, 0, 0])
+    const view = new DataView(pad.buffer)
+    view.setUint16(2, 1 << Math.floor(Math.random() * 16), true)
+    view.setInt8(4, Math.floor(Math.random() * 256) - 128)
+    host.socket.send(pad)
+  }
+}, PAD_CHANGE_MS)
+
+const seconds = Number(opt.seconds)
+await new Promise((done) => setTimeout(done, (seconds * 1000) / 2))
+console.log('restarting the match from seat 0\'s machine')
+pendingStates = 1
+send(hosts[0], { type: 'snapshot' })
+while (pendingStates > 0) await new Promise((done) => setTimeout(done, 10))
+play(true)
+await new Promise((done) => setTimeout(done, (seconds * 1000) / 2))
+
+clearInterval(padTimer)
+for (const host of hosts) send(host, { type: 'stop' })
+await Promise.all(hosts.map((host) => nextEvent(host, 'stopped')))
+for (const host of hosts) host.child.kill()
+
+for (const [seat, series] of stats.entries()) {
+  const steady = series.slice(2)
+  const fps = steady.reduce((sum, s) => sum + s.fps, 0) / Math.max(steady.length, 1)
+  const rollback = Math.max(0, ...steady.map((s) => s.rollbackFrames))
+  const stalled = steady.reduce((sum, s) => sum + s.stalledFrames, 0)
+  console.log(`seat ${seat}: ${fps.toFixed(1)} fps, rollback up to ${rollback} frames, ${stalled} stalled frames`)
+  if (fps < MIN_FPS) failures.push(`seat ${seat}: ${fps.toFixed(1)} fps`)
+}
+if (failures.length > 0) {
+  console.error(failures.join('\n'))
+  process.exit(1)
+}
+console.log(`ok: ${players} players, ${latency}±${jitter} ms, ${loss * 100}% loss, no desync`)
+process.exit(0)

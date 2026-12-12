@@ -1,0 +1,111 @@
+diff --git a/libpcsxcore/mdec.c b/libpcsxcore/mdec.c
+index 18b85666..dbf9a7d4 100644
+--- a/libpcsxcore/mdec.c
++++ b/libpcsxcore/mdec.c
+@@ -711,10 +711,12 @@ int mdecFreeze(void *f, int Mode) {
+ 	gzfreeze(&mdec.reg0, sizeof(mdec.reg0));
+ 	gzfreeze(&mdec.reg1, sizeof(mdec.reg1));
+ 
+-	v = (u8 *)mdec.rl - base;
++	// Before the first decode these are NULL, and NULL - base would store the process's
++	// address layout in the state: two machines would disagree on identical emulation.
++	v = mdec.rl ? (u8 *)mdec.rl - base : 0;
+ 	gzfreeze(&v, sizeof(v));
+ 	mdec.rl = (u16 *)(base + (v & 0x1ffffe));
+-	v = (u8 *)mdec.rl_end - base;
++	v = mdec.rl_end ? (u8 *)mdec.rl_end - base : 0;
+ 	gzfreeze(&v, sizeof(v));
+ 	mdec.rl_end = (u16 *)(base + (v & 0x1ffffe));
+ 
+diff --git a/libpcsxcore/misc.c b/libpcsxcore/misc.c
+index 1072f04a..726cb026 100644
+--- a/libpcsxcore/misc.c
++++ b/libpcsxcore/misc.c
+@@ -771,7 +771,17 @@ struct misc_save_data {
+ 	u32 frame_counter;
+ 	int CdromFrontendId;
+ 	u32 save_counter;
+-	u32 reserved[32];
++	// The interpreter's fractional cycle and delay-slot selector: without them a loaded state
++	// runs a cycle off from the machine that saved it, which rollback netplay turns into a desync.
++	// (Its pending delayed load needs no room: saving flushes it.)
++	u32 subCycle;
++	u8 dloadSel;
++	u8 interpSaved;
++	u8 unused[2];
++	// The pad link's transfer position and replug countdown (see padGetLink).
++	u32 padReqPos;
++	u32 padReplugFrame;
++	u32 reserved[28];
+ };
+ 
+ #define EX_SCREENPIC_SIZE (128 * 96 * 3)
+@@ -808,10 +818,17 @@ int SaveState(const char *file) {
+ 	misc->gpuSr = HW_GPU_STATUS;
+ 	misc->frame_counter = frame_counter;
+ 	misc->CdromFrontendId = CdromFrontendId;
+-	misc->save_counter = ++save_counter;
++	// The count of saves differs between machines that roll back different numbers of times,
++	// and nothing reads it back but this counter; keeping it out makes equal states equal bytes.
++	misc->save_counter = 0;
++
+ 	memset(misc->reserved, 0, sizeof(misc->reserved));
+ 
+ 	psxCpu->Notify(R3000ACPU_NOTIFY_BEFORE_SAVE, NULL);
++	misc->subCycle = psxRegs.subCycle;
++	misc->dloadSel = psxRegs.dloadSel;
++	padGetLink(&misc->padReqPos, &misc->padReplugFrame);
++	misc->interpSaved = 1;
+ 
+ 	SaveFuncs.write(f, (void *)PcsxHeader, 32);
+ 	SaveFuncs.write(f, (void *)&SaveVersion, sizeof(u32));
+@@ -1002,6 +1019,12 @@ int LoadState(const char *file) {
+ 		psxMemOnIsolate((psxRegs.CP0.n.SR >> 16) & 1);
+ 
+ 	psxCpu->Notify(R3000ACPU_NOTIFY_AFTER_LOAD_STATE, NULL);
++	// After the notify, which starts the interpreter from a whole cycle.
++	if (misc->magic == MISC_MAGIC && misc->interpSaved == 1) {
++		psxRegs.subCycle = misc->subCycle;
++		psxRegs.dloadSel = misc->dloadSel;
++		padSetLink(misc->padReqPos, misc->padReplugFrame);
++	}
+ 
+ 	result = 0;
+ cleanup:
+diff --git a/libpcsxcore/pad.c b/libpcsxcore/pad.c
+index 797cf370..9fe89e24 100644
+--- a/libpcsxcore/pad.c
++++ b/libpcsxcore/pad.c
+@@ -622,6 +622,19 @@ int padToggleAnalog(unsigned int index)
+ 	return r;
+ }
+ 
++// For savestates: the transfer in progress and the simulated replug aren't in the pads' structs.
++void padGetLink(u32 *reqPos, u32 *replugFrame)
++{
++	*reqPos = g.reqPos;
++	*replugFrame = g.replug_frame;
++}
++
++void padSetLink(u32 reqPos, u32 replugFrame)
++{
++	g.reqPos = reqPos;
++	g.replug_frame = replugFrame;
++}
++
+ void padChanged(void)
+ {
+ 	padReset();
+diff --git a/libpcsxcore/plugins.h b/libpcsxcore/plugins.h
+index f2dfbbd8..a7e05028 100644
+--- a/libpcsxcore/plugins.h
++++ b/libpcsxcore/plugins.h
+@@ -137,6 +137,8 @@ int padFreeze(void *f, int Mode);
+ int padToggleAnalog(unsigned int index);
+ void padReset(void);
+ void padChanged(void);
++void padGetLink(u32 *reqPos, u32 *replugFrame);
++void padSetLink(u32 reqPos, u32 replugFrame);
+ 
+ #ifdef ENABLE_SIO1API
+ 

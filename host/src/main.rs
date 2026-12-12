@@ -1,0 +1,105 @@
+//! `rewind-host`: runs one emulated console for Amity's game window.
+//!
+//! ```text
+//! rewind-host serve --console ps1 --token <hex>       talk to the game window over a loopback WebSocket
+//! rewind-host bench --console ps1 --bios <file> --disc <file> [--frames N] [--warmup N] [--players N]
+//! rewind-host identify --console ps1 --bios <file> | --disc <file>
+//! ```
+
+mod audio;
+mod bench;
+mod consoles;
+mod core;
+mod libretro;
+mod machine;
+mod media;
+mod netplay;
+mod pad;
+mod server;
+mod wire;
+
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::process::ExitCode;
+
+use consoles::Console;
+
+/// `--key value` pairs after the command.
+struct Args(HashMap<String, String>);
+
+impl Args {
+    fn parse(rest: impl Iterator<Item = String>) -> Result<Args, String> {
+        let mut map = HashMap::new();
+        let mut rest = rest.peekable();
+        while let Some(flag) = rest.next() {
+            let key = flag.strip_prefix("--").ok_or_else(|| format!("unexpected argument {flag}"))?;
+            let value = rest.next().ok_or_else(|| format!("--{key} needs a value"))?;
+            map.insert(key.to_owned(), value);
+        }
+        Ok(Args(map))
+    }
+
+    fn get(&self, key: &str) -> Option<&str> {
+        self.0.get(key).map(String::as_str)
+    }
+
+    fn required(&self, key: &str) -> Result<&str, String> {
+        self.get(key).ok_or_else(|| format!("missing --{key}"))
+    }
+
+    fn count(&self, key: &str, default: usize) -> Result<usize, String> {
+        self.get(key).map_or(Ok(default), |v| v.parse().map_err(|e| format!("--{key}: {e}")))
+    }
+
+    fn path(&self, key: &str) -> Result<PathBuf, String> {
+        self.required(key).map(PathBuf::from)
+    }
+
+    fn console(&self) -> Result<&'static Console, String> {
+        let id = self.required("console")?;
+        consoles::console(id).ok_or_else(|| format!("unknown console {id}"))
+    }
+}
+
+fn run() -> Result<(), String> {
+    let mut argv = std::env::args().skip(1);
+    let command = argv.next().ok_or("usage: rewind-host <serve|bench|identify> [--flags]")?;
+    let args = Args::parse(argv)?;
+    match command.as_str() {
+        "bench" => bench::run(
+            args.console()?,
+            &args.path("bios")?,
+            &args.path("disc")?,
+            args.count("frames", bench::DEFAULT_FRAMES)?,
+            args.count("warmup", bench::DEFAULT_WARMUP_FRAMES)?,
+            args.count("players", bench::DEFAULT_PLAYERS)?,
+        ),
+        "serve" => server::run(args.console()?, args.required("token")?),
+        "identify" => {
+            let console = args.console()?;
+            let line = match (args.get("bios"), args.get("disc")) {
+                (Some(bios), None) => {
+                    let known = media::identify_bios(console, bios.as_ref()).map_err(|e| e.to_string())?;
+                    serde_json::json!({ "bios": known.label })
+                }
+                (None, Some(disc)) => {
+                    serde_json::json!({ "disc": media::disc_identity(console, disc.as_ref()).map_err(|e| e.to_string())? })
+                }
+                _ => return Err("identify takes exactly one of --bios or --disc".into()),
+            };
+            println!("{line}");
+            Ok(())
+        }
+        other => Err(format!("unknown command {other}")),
+    }
+}
+
+fn main() -> ExitCode {
+    match run() {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(message) => {
+            eprintln!("rewind-host: {message}");
+            ExitCode::FAILURE
+        }
+    }
+}

@@ -1,0 +1,76 @@
+//! A console ready to play: its core loaded with the player's BIOS and disc, its options pinned
+//! for the session's player count, and the memory card in memory.
+
+use std::path::{Path, PathBuf};
+
+use crate::consoles::Console;
+use crate::core::{Core, CoreSetup};
+use crate::media;
+
+/// Idle frames run at boot, 1 s of console time; takes about 60 ms of CPU.
+const POWER_ON_FRAMES: usize = 60;
+
+pub struct Machine {
+    pub core: Core,
+    /// Shown to the player: which BIOS dump was recognised.
+    pub bios_label: &'static str,
+}
+
+pub struct Boot<'a> {
+    pub console: &'static Console,
+    pub bios: &'a Path,
+    pub disc: &'a Path,
+    pub players: usize,
+    /// Private scratch directory for this process (the BIOS link, the core's save directory).
+    pub work_dir: &'a Path,
+}
+
+/// The core library shipped next to this binary.
+fn core_library(console: &Console) -> Result<PathBuf, String> {
+    let exe = std::env::current_exe().map_err(|e| format!("locating rewind-host: {e}"))?;
+    let dir = exe.parent().ok_or("rewind-host has no parent directory")?;
+    Ok(dir.join(format!("{}.{}", console.core_stem, std::env::consts::DLL_EXTENSION)))
+}
+
+impl Machine {
+    pub fn boot(boot: Boot<'_>) -> Result<Machine, String> {
+        let console = boot.console;
+        if boot.players == 0 || boot.players > console.max_players {
+            return Err(format!("{} takes 1 to {} players", console.id, console.max_players));
+        }
+        let bios = media::identify_bios(console, boot.bios).map_err(|e| e.to_string())?;
+        let system_dir = boot.work_dir.join("system");
+        let save_dir = boot.work_dir.join("save");
+        media::stage_bios(bios, boot.bios, &system_dir).map_err(|e| format!("staging the BIOS: {e}"))?;
+        std::fs::create_dir_all(&save_dir).map_err(|e| format!("creating {}: {e}", save_dir.display()))?;
+
+        let mut options: Vec<(String, String)> =
+            console.options.iter().map(|(k, v)| ((*k).to_owned(), (*v).to_owned())).collect();
+        if let Some(tap) = &console.multitap {
+            let value = if boot.players > tap.players_without { tap.on } else { tap.off };
+            options.push((tap.key.to_owned(), value.to_owned()));
+        }
+        let library = core_library(console)?;
+        let mut core = Core::open(CoreSetup { library: &library, system_dir: &system_dir, save_dir: &save_dir, options })
+            .map_err(|e| e.to_string())?;
+        core.load_game(boot.disc).map_err(|e| e.to_string())?;
+        // Every peer runs the same idle frames before play: the machine powers on inside the first
+        // one and the BIOS has polled the pads (configuring the multitap) by the end. A state saved
+        // before either can't be replayed identically, so rollback must never reach back there.
+        for _ in 0..POWER_ON_FRAMES {
+            core.run_frame(false);
+        }
+        // Loading recomputes some fields instead of restoring them (the CD drive's last sector,
+        // for one), so a machine that has loaded a state differs from one that never has. Every
+        // peer loads its own state once here, and rollback's loads then change nothing.
+        let mut state = Vec::new();
+        core.save_state(&mut state).map_err(|e| e.to_string())?;
+        core.load_state(&state).map_err(|e| e.to_string())?;
+        Ok(Machine { core, bios_label: bios.label })
+    }
+}
+
+/// A 128-bit fingerprint of a saved state, for peers to compare without sending the state.
+pub fn state_checksum(state: &[u8]) -> u128 {
+    xxhash_rust::xxh3::xxh3_128(state)
+}
