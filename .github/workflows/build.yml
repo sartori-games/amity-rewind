@@ -14,22 +14,27 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { os: macos-14, target: darwin-arm64, shell: bash }
-          - { os: macos-13, target: darwin-x64, shell: bash }
-          - { os: ubuntu-22.04, target: linux-x64, shell: bash }
-          - { os: windows-2022, target: win32-x64, shell: "msys2 {0}" }
+          - { os: macos-14, target: darwin-arm64 }
+          - { os: macos-13, target: darwin-x64 }
+          - { os: ubuntu-22.04, target: linux-x64 }
+          - { os: windows-2022, target: win32-x64 }
     runs-on: ${{ matrix.os }}
     defaults:
       run:
-        shell: ${{ matrix.shell }}
+        shell: bash
     steps:
       - uses: actions/checkout@v4
+      # The core builds with MinGW's gcc and make; the host with Rust's own MSVC toolchain.
       - if: runner.os == 'Windows'
+        id: msys2
         uses: msys2/setup-msys2@v2
         with:
           msystem: MINGW64
-          path-type: inherit
-          install: git make mingw-w64-x86_64-gcc
+          install: make mingw-w64-x86_64-gcc
+      - if: runner.os == 'Windows'
+        run: |
+          echo "${{ steps.msys2.outputs.msys2-location }}\mingw64\bin" >> "$GITHUB_PATH"
+          echo "${{ steps.msys2.outputs.msys2-location }}\usr\bin" >> "$GITHUB_PATH"
       - if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y libasound2-dev
       - uses: dtolnay/rust-toolchain@stable
