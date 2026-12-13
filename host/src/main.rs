@@ -98,6 +98,10 @@ fn run() -> Result<(), String> {
                 (None, None) => None,
                 (Some(_), Some(_)) => return Err("trace takes one of --dump or --dump-ram".into()),
             },
+            match args.get("shots") {
+                Some(dir) => Some(trace::Shots { dir: dir.as_ref(), every: args.count("shot-every", 600)? }),
+                None => None,
+            },
         ),
         "serve" => server::run(args.console()?, args.required("token")?),
         "identify" => {

@@ -2,7 +2,10 @@
 //! its core, the BIOS dumps it accepts, the disc formats it opens, its core options and the
 //! netcode its machine can afford.
 
+use std::ffi::c_uint;
 use std::ops::RangeInclusive;
+
+use crate::libretro as lr;
 
 /// A BIOS dump the console accepts, recognised by the MD5 of the whole file.
 /// Rewind never ships a BIOS: the player points at their own dump and it is checked against this list.
@@ -49,6 +52,8 @@ pub struct Console {
     /// The core option that sets the console's clock at power on, for cores that read the host's
     /// clock otherwise: every peer must boot at the same time, since games seed randomness from it.
     pub clock_option: Option<&'static str>,
+    /// The libretro device every port is plugged with: the core's own name for its DualShock.
+    pub pad_device: c_uint,
     /// Lower-case extensions the player can open; the first ones are listed first in the picker.
     pub disc_extensions: &'static [&'static str],
     /// Core options fixed for every session; rollback needs them identical on every peer.
@@ -143,6 +148,7 @@ pub const CONSOLES: &[Console] = &[
         bios_dir: "",
         bios_option: None,
         clock_option: None,
+        pad_device: lr::DEVICE_DUALSHOCK,
         disc_extensions: &["cue", "chd", "m3u", "bin"],
         options: PS1_OPTIONS,
         multitap: Some(Multitap { key: "pcsx_rearmed_multitap", off: "disabled", on: "port 1", players_without: 2 }),
@@ -158,6 +164,7 @@ pub const CONSOLES: &[Console] = &[
         bios_dir: "pcsx2/bios",
         bios_option: Some("pcsx2_bios"),
         clock_option: Some("pcsx2_boot_time"),
+        pad_device: lr::DEVICE_JOYPAD,
         disc_extensions: &["iso", "chd", "cso", "cue", "m3u", "bin"],
         options: PS2_OPTIONS,
         multitap: Some(Multitap { key: "pcsx2_multitap", off: "disabled", on: "port 1", players_without: 2 }),

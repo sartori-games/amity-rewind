@@ -11,6 +11,7 @@ use std::path::Path;
 
 use crate::bench::scripted_pads;
 use crate::consoles::Console;
+use crate::core::{Picture, PixelFormat};
 use crate::machine::{Boot, Machine};
 
 /// A state to start from, saved after frame `frame - 1` by a `--dump-at` run.
@@ -27,6 +28,12 @@ pub struct Dump<'a> {
     pub ram_only: bool,
 }
 
+/// Where `--shots` writes a picture every `every` frames, to see where the scripted pads took the game.
+pub struct Shots<'a> {
+    pub dir: &'a Path,
+    pub every: usize,
+}
+
 pub fn run(
     console: &'static Console,
     bios: &Path,
@@ -35,6 +42,7 @@ pub fn run(
     players: usize,
     resume: Option<Resume<'_>>,
     dump: Option<Dump<'_>>,
+    shots: Option<Shots<'_>>,
 ) -> Result<(), String> {
     let work_dir = std::env::temp_dir().join(format!("rewind-trace-{}", std::process::id()));
     let mut machine = Machine::boot(Boot { console, bios, disc, players, clock: crate::machine::FIXED_CLOCK, work_dir: &work_dir })?;
@@ -54,6 +62,10 @@ pub fn run(
         core.set_pads(&pads);
         core.run_frame(true);
         println!("{frame} {:032x}", xxhash_rust::xxh3::xxh3_128(core.system_ram()));
+        if let Some(s) = shots.as_ref().filter(|s| s.every > 0 && frame % s.every == 0) {
+            let path = s.dir.join(format!("{frame:06}.ppm"));
+            core.with_picture(|p| std::fs::write(&path, ppm(p))).map_err(|e| format!("writing {}: {e}", path.display()))?;
+        }
         if let Some(d) = dump.as_ref().filter(|d| d.frame == frame) {
             let bytes = if d.ram_only {
                 core.system_ram()
@@ -66,4 +78,18 @@ pub fn run(
     }
     let _ = std::fs::remove_dir_all(&work_dir);
     Ok(())
+}
+
+/// The picture as a binary PPM; only 32-bit pictures (the PS2's) are converted, others come out black.
+fn ppm(p: &Picture) -> Vec<u8> {
+    let mut out = format!("P6\n{} {}\n255\n", p.width, p.height).into_bytes();
+    out.reserve((p.width * p.height * 3) as usize);
+    for px in p.pixels.chunks_exact(p.format.bytes_per_pixel()) {
+        match p.format {
+            // XRGB8888 is a little-endian u32: B, G, R, X in memory.
+            PixelFormat::Xrgb8888 => out.extend_from_slice(&[px[2], px[1], px[0]]),
+            PixelFormat::Rgb1555 | PixelFormat::Rgb565 => out.extend_from_slice(&[0, 0, 0]),
+        }
+    }
+    out
 }

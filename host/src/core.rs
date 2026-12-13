@@ -126,6 +126,7 @@ pub struct Core {
     game_loaded: bool,
     pub fps: f64,
     pub sample_rate: f64,
+    pad_device: c_uint,
     /// Kept last: the function pointers above point into it.
     _library: Library,
 }
@@ -136,6 +137,8 @@ pub struct CoreSetup<'a> {
     pub system_dir: &'a Path,
     pub save_dir: &'a Path,
     pub options: Vec<(String, String)>,
+    /// What every port is plugged with (`retro_set_controller_port_device`): each core names its pad its own way.
+    pub pad_device: c_uint,
 }
 
 fn c_path(path: &Path) -> CString {
@@ -155,6 +158,7 @@ impl Core {
     }
 
     fn open_library(setup: CoreSetup<'_>) -> Result<Core, CoreError> {
+        let pad_device = setup.pad_device;
         let options = setup
             .options
             .into_iter()
@@ -215,7 +219,7 @@ impl Core {
             set_input_poll(input_poll);
             set_input_state(input_state);
             init();
-            Ok(Core { api, game_loaded: false, fps: 0.0, sample_rate: 0.0, _library: library })
+            Ok(Core { api, game_loaded: false, fps: 0.0, sample_rate: 0.0, pad_device, _library: library })
         }
     }
 
@@ -235,7 +239,7 @@ impl Core {
         self.sample_rate = av.timing.sample_rate;
         for port in 0..MAX_PORTS as c_uint {
             // SAFETY: plain call into the loaded core.
-            unsafe { (self.api.set_controller_port_device)(port, lr::DEVICE_DUALSHOCK) };
+            unsafe { (self.api.set_controller_port_device)(port, self.pad_device) };
         }
         Ok(())
     }

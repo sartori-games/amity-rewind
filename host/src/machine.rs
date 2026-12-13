@@ -63,7 +63,7 @@ impl Machine {
             options.push((tap.key.to_owned(), value.to_owned()));
         }
         let library = core_library(console)?;
-        let mut core = Core::open(CoreSetup { library: &library, system_dir: &system_dir, save_dir: &save_dir, options })
+        let mut core = Core::open(CoreSetup { library: &library, system_dir: &system_dir, save_dir: &save_dir, options, pad_device: console.pad_device })
             .map_err(|e| e.to_string())?;
         core.load_game(boot.disc).map_err(|e| e.to_string())?;
         // Every peer runs the same idle frames before play: the machine powers on inside the first

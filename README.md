@@ -73,7 +73,8 @@ scripts/parity.sh lab/arm lab/x86 --console ps2 --bios <your bios> --disc <your 
 
 `rewind-host trace` is the session both sides run: `--dump-at N --dump-ram <file>` writes the RAM at
 frame N to diff bytes, `--dump <file>` the whole state, and `--from <state> --start <frame>` resumes
-from another machine's state, the way a peer joins a match. A lab build (`REWIND_LAB=1`) also reads:
+from another machine's state, the way a peer joins a match. `--shots <dir> --shot-every N` saves a picture
+every N frames (PPM), to see where the scripted pads took the game. A lab build (`REWIND_LAB=1`) also reads:
 
 - `REWIND_PS2_INTERP=ee,iop,vu0,vu1`: those units on their interpreters, the rest recompiled, to
   find which recompiler two machines disagree in;

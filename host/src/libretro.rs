@@ -27,7 +27,8 @@ pub const PIXEL_FORMAT_RGB565: c_uint = 2;
 
 pub const DEVICE_JOYPAD: c_uint = 1;
 pub const DEVICE_ANALOG: c_uint = 5;
-/// `RETRO_DEVICE_SUBCLASS(RETRO_DEVICE_ANALOG, 1)`: pcsx_rearmed's DualShock (2 is its NeGcon).
+/// `RETRO_DEVICE_SUBCLASS(RETRO_DEVICE_ANALOG, 1)`: pcsx_rearmed's DualShock (2 is its NeGcon). LRPS2's
+/// DualShock 2 is a plain `DEVICE_JOYPAD`: it leaves a port it doesn't know empty.
 pub const DEVICE_DUALSHOCK: c_uint = ((1 + 1) << 8) | DEVICE_ANALOG;
 
 pub const DEVICE_ID_JOYPAD_MASK: c_uint = 256;
