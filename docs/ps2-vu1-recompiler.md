@@ -22,6 +22,15 @@ The recompiler is correct when `scripts/parity.sh` reports it identical to the i
 arm64 and x86-64, over long sessions of real games. Faster is not enough: a lockstep match needs
 every machine to land on the same RAM, VU memory and cycle count.
 
+## Where VU1's time goes, per instruction
+
+`ps2float`'s multiply is already an integer product plus a few bit operations (and, since
+patches/ps2/0009, skips its Booth tree 127 times in 128); it shows up because it is called once per
+vector component, through a function, with the MAC and status flags updated after each, then the
+pipelines walked and the next pair decoded. The cost is the interpreter's shape, not the arithmetic:
+a recompiled block that inlines the four components, keeps flags in registers and has its stalls
+resolved ahead of time removes most of it, whichever float model it computes.
+
 ## Floats: portable, not bit-exact to the PS2
 
 The interpreter computes every VU float through `ps2float`, a bit-exact model of the PS2's
