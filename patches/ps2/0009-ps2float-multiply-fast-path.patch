@@ -1,0 +1,22 @@
+ps2float: skip the Booth tree when it can't change the bits the multiply keeps. It differs from the true
+product in bit 15 alone, which reaches bit 23 only by borrowing through bits 16..22; with any set, the true
+product already has them (127 products in 128). Checked against the tree on 568 million products.
+
+--- a/pcsx2/ps2float.c
++++ b/pcsx2/ps2float.c
+@@ -188,9 +188,15 @@
+ 	return r;
+ }
+ 
++/* The product as the PS2's multiplier forms it, exact in bits 23 and up, the only ones its caller
++ * keeps. The Booth tree differs from the true product in bit 15 alone; subtracting that bit can
++ * reach bit 23 only by borrowing through bits 16..22, so with any of them set the true product
++ * already has the caller's bits and the tree is skipped (127 products in 128). */
+ static ps2f_u64 ps2f_mul_mantissa(ps2f_u32 a, ps2f_u32 b)
+ {
+ 	ps2f_u64 full = (ps2f_u64)a * (ps2f_u64)b;
++	if (full & 0x7f0000u)
++		return full;
+ 	ps2f_booth_t b0 = ps2f_booth(a, b, 0);
+ 	ps2f_booth_t b1 = ps2f_booth(a, b, 1);
+ 	ps2f_booth_t b2 = ps2f_booth(a, b, 2);
