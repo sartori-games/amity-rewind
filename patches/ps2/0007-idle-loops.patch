@@ -1,0 +1,205 @@
+Idle loops: a short EE loop that only reads RAM and leaves every register as it found it is waiting for
+an event, so the interpreter jumps the clock to the next event (GTA LCS spent ~97 % of its EE time in one).
+Enabled with the portable CPU; the detector's state is saved with the machine so loads replay exactly.
+
+--- a/pcsx2/Interpreter.c
++++ b/pcsx2/Interpreter.c
+@@ -28,8 +28,21 @@
+ u32 cpuBlockCycles = 0;
+ static bool intExitExecution = false;
+ static fastjmp_buf intJmpBuf;
+-static u32 intLastBranchTo;
++/* Idle loops: a short loop that only reads RAM and computes the same registers every time round
++ * waits for something only an event can change (an interrupt handler's flag, a DMA's result), so
++ * the clock jumps to the next event instead of spinning there. The recompilers' WaitLoop knows only
++ * the kernel's loop of nops; this catches a game's polling loops too (GTA LCS spends nearly all its
++ * EE time in one). Interpreter-only and portable, so every machine skips at the same moment. The
++ * state lives in intIdle and travels in savestates (SaveStateFreeze.c): a loaded machine must
++ * decide exactly as the one that saved. */
++struct IntIdle intIdle;
++bool intIdleSkip = false;
+ 
++/* The longest loop body checked, in bytes: polling loops are a handful of instructions. */
++#define IDLE_LOOP_MAX_BYTES (16 * 4)
++
++#define intLastBranchTo intIdle.last_branch_to
++
+ #ifdef ARCH_ARM64
+ #include "arm64/aR5900Glue.h"
+ /* arm64 EE recompiler hook: when set, the GAME_RUNNING loop runs
+@@ -97,6 +110,63 @@
+ 	opcode->interpret();
+ }
+ 
++/* Whether every instruction in [head, end) only reads memory or computes registers: no stores, no
++ * jumps, no coprocessors, nothing that traps. */
++static bool idle_body_is_pure(u32 head, u32 end)
++{
++	u32 a;
++	for (a = head; a < end; a += 4)
++	{
++		const u32 w = memRead32(a);
++		switch (w >> 26)
++		{
++			case 0x00: /* SPECIAL */
++				switch (w & 0x3f)
++				{
++					case 0x00: case 0x02: case 0x03: case 0x04: case 0x06: case 0x07: /* shifts */
++					case 0x0a: case 0x0b:                                           /* MOVZ MOVN */
++					case 0x21: case 0x23: case 0x24: case 0x25: case 0x26: case 0x27: /* ADDU SUBU AND OR XOR NOR */
++					case 0x2a: case 0x2b: case 0x2d:                                /* SLT SLTU DADDU */
++					case 0x38: case 0x3a: case 0x3b: case 0x3c: case 0x3e: case 0x3f: /* DSLL DSRL DSRA DSLL32 DSRL32 DSRA32 */
++						break;
++					default:
++						return false;
++				}
++				break;
++			case 0x01: /* REGIMM: BLTZ BGEZ BLTZL BGEZL only */
++				if (((w >> 16) & 0x1f) > 3)
++					return false;
++				break;
++			case 0x04: case 0x05: case 0x06: case 0x07: /* BEQ BNE BLEZ BGTZ */
++			case 0x14: case 0x15: case 0x16: case 0x17: /* their likely forms */
++			case 0x09: case 0x0a: case 0x0b: case 0x0c: case 0x0d: case 0x0e: case 0x0f: /* ADDIU SLTI SLTIU ANDI ORI XORI LUI */
++			case 0x19:                                  /* DADDIU */
++			case 0x20: case 0x21: case 0x23: case 0x24: case 0x25: case 0x27: /* LB LH LW LBU LHU LWU */
++			case 0x1e: case 0x37:                       /* LQ LD */
++				break;
++			default:
++				return false;
++		}
++	}
++	return true;
++}
++
++/* At the taken branch that closes a loop round: skips to the next event when this round was idle. */
++static void idle_check(u32 tar)
++{
++	const bool round_again = intIdle.head == tar && intIdle.io_reads == vtlb_io_reads
++		&& memcmp(&intIdle.gpr, &cpuRegs.GPR, sizeof(intIdle.gpr)) == 0;
++	if (round_again && idle_body_is_pure(tar, cpuRegs.pc))
++	{
++		intUpdateCPUCycles();
++		if ((s64)(cpuRegs.nextEventCycle - cpuRegs.cycle) > 0)
++			cpuRegs.cycle = cpuRegs.nextEventCycle;
++	}
++	intIdle.head = tar;
++	intIdle.io_reads = vtlb_io_reads;
++	memcpy(&intIdle.gpr, &cpuRegs.GPR, sizeof(intIdle.gpr));
++}
++
+ static __fi void _doBranch_shared(u32 tar)
+ {
+ 	branch2 = cpuRegs.branch = 1;
+@@ -140,6 +210,9 @@
+ 				}
+ 			}
+ 		}
++		if (intIdleSkip && Cpu == &intCpu && tar < cpuRegs.pc && cpuRegs.pc - tar <= IDLE_LOOP_MAX_BYTES
++			&& intLastBranchTo == tar)
++			idle_check(tar);
+ 		intLastBranchTo = tar;
+ 		cpuRegs.pc = tar;
+ 		cpuRegs.branch = 0;
+--- a/pcsx2/R5900.h
++++ b/pcsx2/R5900.h
+@@ -164,6 +164,21 @@
+ 	u64 lastPERFCycle[2];
+ } cpuRegisters;
+ 
++/* The EE interpreter's idle-loop detector (Interpreter.c). Saved with the machine: a machine that
++ * loads a state must skip exactly where the one that saved it would have. */
++struct IntIdle {
++	u32 head;           /* the loop head of the last round seen, or 0xffffffff */
++	u32 last_branch_to; /* the last taken branch's target */
++	u32 io_reads;       /* vtlb_io_reads at that round */
++	u32 pad;
++	GPRregs gpr;        /* the registers at that round */
++};
++extern struct IntIdle intIdle;
++/* Set by the portable CPU option: idle loops skip to the next event. */
++extern bool intIdleSkip;
++/* Counts EE reads that went to a hardware handler rather than memory (vtlb.c). */
++extern u32 vtlb_io_reads;
++
+ /* used for optimization */
+ typedef union GPR_reg64 {
+ 	u64 UD[1];      /* 64 bits */
+--- a/pcsx2/R5900.c
++++ b/pcsx2/R5900.c
+@@ -80,6 +80,9 @@
+ 	memset(&cpuRegs, 0, sizeof(cpuRegs));
+ 	memset(&fpuRegs, 0, sizeof(fpuRegs));
+ 	memset(&tlb, 0, sizeof(tlb));
++	memset(&intIdle, 0, sizeof(intIdle));
++	intIdle.head = 0xffffffffu;
++	vtlb_io_reads = 0;
+ 
+ 	cpuRegs.pc				= 0xbfc00000; /* set pc reg to stack */
+ 	cpuRegs.CP0.n.Config	= 0x440;
+--- a/pcsx2/vtlb.c
++++ b/pcsx2/vtlb.c
+@@ -319,6 +319,8 @@
+  * away here: the width, the cache accessor and the RWFT row are literals in
+  * the macro expansion, so each function is the straight-line path its
+  * instantiation always compiled to. */
++u32 vtlb_io_reads = 0;
++
+ #define VTLB_DEFINE_MEMREAD(bits, type, rwft_row, cache_read, fp_type)         \
+ type vtlb_memRead##bits(u32 addr)                                              \
+ {                                                                              \
+@@ -330,6 +332,7 @@
+ 		/* has to: translate, find function, call function */                  \
+ 		u32 id    = (u8)vmv;                                                   \
+ 		u32 paddr = (u32)((p - id) & ~POINTER_SIGN_BIT);                       \
++		vtlb_io_reads++;                                                       \
+ 		return ((fp_type*)vtlbdata.RWFT[rwft_row][0][id])(paddr);              \
+ 	}                                                                          \
+ 	if (!(emu_hot & EMU_HOT_EEREC))                                                          \
+@@ -355,6 +358,7 @@
+ 		/* has to: translate, find function, call function */
+ 		u32 id    = (u8)vmv;
+ 		u32 paddr = (u32)((p - id) & ~POINTER_SIGN_BIT);
++		vtlb_io_reads++;
+ 		return ((vtlbMemR128FP*)vtlbdata.RWFT[4][0][id])(paddr);
+ 	}
+ 	if (!(emu_hot & EMU_HOT_EEREC))
+--- a/pcsx2/SaveStateFreeze.c
++++ b/pcsx2/SaveStateFreeze.c
+@@ -87,6 +87,8 @@
+ 	/* The interpreter's fraction of a cycle: without it, a machine that loaded a state runs up to
+ 	 * a cycle apart from the one that saved it. */
+ 	SaveState_Freeze(s, cpuBlockCycles);
++	SaveState_Freeze(s, intIdle);
++	SaveState_Freeze(s, vtlb_io_reads);
+ 
+ 	/* Third Block - Cycle Timers and Events */
+ 	if (!SaveState_FreezeTag(s, "Cycles"))
+--- a/libretro/main.c
++++ b/libretro/main.c
+@@ -1643,13 +1643,19 @@
+ 	 * arm64 in what they compute, the interpreters do not, so machines of either kind that must
+ 	 * stay in step (netplay) run this. */
+ 	var.key = "pcsx2_portable_cpu";
+-	if (environ_cb(RETRO_ENVIRONMENT_GET_VARIABLE, &var) && var.value && !strcmp(var.value, "enabled"))
+ 	{
+-		s_option_config.Cpu.Recompiler.EnableEE      = false;
+-		s_option_config.Cpu.Recompiler.EnableFastmem = false;
+-		s_option_config.Cpu.Recompiler.EnableIOP     = false;
+-		s_option_config.Cpu.Recompiler.EnableVU0     = false;
+-		s_option_config.Cpu.Recompiler.EnableVU1     = false;
++		const bool portable = environ_cb(RETRO_ENVIRONMENT_GET_VARIABLE, &var) && var.value
++			&& !strcmp(var.value, "enabled");
++		if (portable)
++		{
++			s_option_config.Cpu.Recompiler.EnableEE      = false;
++			s_option_config.Cpu.Recompiler.EnableFastmem = false;
++			s_option_config.Cpu.Recompiler.EnableIOP     = false;
++			s_option_config.Cpu.Recompiler.EnableVU0     = false;
++			s_option_config.Cpu.Recompiler.EnableVU1     = false;
++		}
++		/* Interpreter.c: idle loops jump to the next event, the same way on every machine. */
++		intIdleSkip = portable;
+ 	}
+ #ifdef REWIND_LAB
+ 	/* REWIND_PS2_INTERP=ee,iop,vu0,vu1 puts just those units on their interpreters, to find

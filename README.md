@@ -61,7 +61,8 @@ On an Apple M-series machine a PS1 frame takes about 1.1 ms (interpreter), a sav
 
 Every PS2 in a match must compute the same machine, a Mac's arm64 and a PC's x86-64 alike. The
 interpreters do; the recompilers don't yet, so Rewind ships every processor on its interpreter
-(`pcsx2_portable_cpu`). Each core patch is checked by running the same scripted session on two
+(`pcsx2_portable_cpu`), with idle loops skipped to the next event, the same way everywhere
+(patches/ps2/0007: GTA Liberty City Stories went from 18 to under 4 ms a frame on an M-series Mac). Each core patch is checked by running the same scripted session on two
 builds and comparing a hash of the console's RAM every frame:
 
 ```bash
@@ -79,6 +80,8 @@ from another machine's state, the way a peer joins a match. A lab build (`REWIND
 - `REWIND_PS2_CYCLES`: the EE and IOP clocks at every frame;
 - `REWIND_PS2_IOPTRACE`: every interpreted IOP instruction with both clocks;
 - `REWIND_PS2_WATCH=<hex address>`: every EE store to that address, with its PC and clock.
+- `REWIND_PS2_PCSAMPLE`: every 65536th EE instruction's address and word, to see where a game
+  spends its time (`sort | uniq -c`).
 
 A recompiler comes back, for speed, once a patch makes `parity.sh` report it identical to the
 interpreter on both architectures over long sessions of real games.
