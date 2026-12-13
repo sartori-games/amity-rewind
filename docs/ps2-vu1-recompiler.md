@@ -31,6 +31,14 @@ pipelines walked and the next pair decoded. The cost is the interpreter's shape,
 a recompiled block that inlines the four components, keeps flags in registers and has its stalls
 resolved ahead of time removes most of it, whichever float model it computes.
 
+## What GTA LCS runs on VU1
+
+The lab's VU1 trace over gameplay: about 1,200 programs a frame, almost all one program (start
+0x0030) of ~1,400 instruction pairs a run, about 1.35 million pairs a frame. Its time goes to three
+vertex loops of 5, 5 and 14 pairs (0x1160, 0x2810, 0x0a68 in its micro memory): small blocks run
+millions of times, the case a recompiler serves best (28 ns a pair interpreted; a compiled pair
+should cost a few).
+
 ## Floats: portable, not bit-exact to the PS2
 
 The interpreter computes every VU float through `ps2float`, a bit-exact model of the PS2's

@@ -1,0 +1,67 @@
+Lab: REWIND_PS2_VU1TRACE prints, at the end of every VU1 program, its start, the instruction pairs it ran, the VU's
+clock and a hash of its registers and data memory (to name the first program two engines disagree on);
+REWIND_PS2_VU1PC prints every 1024th pair's address and words. Compiled in only with -DREWIND_LAB.
+
+--- a/pcsx2/VU1microInterp.c
++++ b/pcsx2/VU1microInterp.c
+@@ -20,6 +20,32 @@
+ 
+ #include "VUmicro.h"
+ #include "ps2/HwInternal.h"
++
++#ifdef REWIND_LAB
++#include <stdio.h>
++#include <stdlib.h>
++/* REWIND_PS2_VU1TRACE: at the end of every VU1 program, where it started, the VU's clock and a hash
++ * of its registers and data memory, to name the first program two engines disagree on. */
++static u32 lab_vu1_pairs;
++static void lab_vu1_program_end(VURegs* VU)
++{
++	static int on = -1;
++	u64 h = 0xcbf29ce484222325ull; /* FNV-1a */
++	const u8* p;
++	size_t i;
++	if (on < 0)
++		on = getenv("REWIND_PS2_VU1TRACE") != NULL;
++	if (!on)
++		return;
++	for (p = (const u8*)VU->VF, i = 0; i < sizeof(VU->VF) + sizeof(VU->VI) + sizeof(VU->ACC); i++)
++		h = (h ^ p[i]) * 0x100000001b3ull;
++	for (p = VU->Mem, i = 0; i < VU1_MEMSIZE; i++)
++		h = (h ^ p[i]) * 0x100000001b3ull;
++	fprintf(stderr, "vu1 start=%04x pairs=%u cycle=%llu ee=%llu hash=%016llx\n", VU->start_pc, lab_vu1_pairs,
++		(unsigned long long)VU->cycle, (unsigned long long)cpuRegs.cycle, (unsigned long long)h);
++	lab_vu1_pairs = 0;
++}
++#endif
+ 
+ static void _vu1ExecUpper(VURegs* VU, u32* ptr)
+ {
+@@ -42,6 +68,17 @@
+ 
+ 	ptr = (u32*)&VU->Micro[VU->VI[REG_TPC].UL];
+ 	VU->VI[REG_TPC].UL += 8;
++#ifdef REWIND_LAB
++	lab_vu1_pairs++;
++	{
++		/* REWIND_PS2_VU1PC: every 1024th pair's address and words, for where VU1 spends its time. */
++		static int pcs = -1;
++		if (pcs < 0)
++			pcs = getenv("REWIND_PS2_VU1PC") != NULL;
++		if (pcs && (lab_vu1_pairs & 1023) == 0)
++			fprintf(stderr, "vpc %04x %08x %08x\n", VU->VI[REG_TPC].UL - 8, ptr[1], ptr[0]);
++	}
++#endif
+ 
+ 	if (ptr[1] & 0x40000000) /* E flag */
+ 	{
+@@ -192,6 +229,9 @@
+ 		{
+ 			VU->VIBackupCycles = 0;
+ 			_vuFlushAll(VU);
++#ifdef REWIND_LAB
++			lab_vu1_program_end(VU);
++#endif
+ 			vuRegs[0].VI[REG_VPU_STAT].UL &= ~0x100;
+ 			vif1Regs.stat.VEW = false;
+ 

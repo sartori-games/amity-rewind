@@ -83,6 +83,9 @@ every N frames (PPM), to see where the scripted pads took the game. A lab build 
 - `REWIND_PS2_WATCH=<hex address>`: every EE store to that address, with its PC and clock.
 - `REWIND_PS2_PCSAMPLE`: every 65536th EE instruction's address and word, to see where a game
   spends its time (`sort | uniq -c`).
+- `REWIND_PS2_VU1TRACE`: each VU1 program's start, length, clock and a hash of the VU's state when
+  it ends, to name the first program two engines disagree on;
+- `REWIND_PS2_VU1PC`: every 1024th VU1 instruction pair's address and words.
 
 A recompiler comes back, for speed, once a patch makes `parity.sh` report it identical to the
 interpreter on both architectures over long sessions of real games.
