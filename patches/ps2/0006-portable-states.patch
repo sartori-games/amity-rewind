@@ -1,0 +1,54 @@
+Portable states: a state saved on one machine loads on another and runs on identically.
+Saves the interpreter's fraction of a cycle (cpuBlockCycles), which a loaded machine otherwise carries over from
+before the load, and writes the VU JIT block on arm64 too, so both architectures share one layout.
+
+--- a/pcsx2/Interpreter.c
++++ b/pcsx2/Interpreter.c
+@@ -23,11 +23,9 @@
+ #include "HotConfig.h"
+ 
+ static int branch2 = 0;
+-#ifdef ARCH_ARM64
+-u32 cpuBlockCycles = 0;			/* 3 bit fixed point version of cycle count (shared with the arm64 EE JIT) */
+-#else
+-static u32 cpuBlockCycles = 0;		/* 3 bit fixed point version of cycle count */
+-#endif
++/* 3 bit fixed point version of cycle count (shared with the arm64 EE JIT). Its low bits carry a
++ * fraction of a cycle from one block to the next, so a state saves it (SaveStateFreeze.c). */
++u32 cpuBlockCycles = 0;
+ static bool intExitExecution = false;
+ static fastjmp_buf intJmpBuf;
+ static u32 intLastBranchTo;
+--- a/pcsx2/SaveStateFreeze.c
++++ b/pcsx2/SaveStateFreeze.c
+@@ -50,6 +50,8 @@
+ 	return SaveState_IsOkay(s);
+ }
+ 
++extern u32 cpuBlockCycles; /* Interpreter.c */
++
+ bool SaveState_FreezeInternals(SaveStateBase *s)
+ {
+ 	bool okay;
+@@ -82,6 +84,9 @@
+ 	SaveState_Freeze(s, g_GameStarted);
+ 	SaveState_Freeze(s, g_GameLoading);
+ 	SaveState_Freeze(s, ElfCRC);
++	/* The interpreter's fraction of a cycle: without it, a machine that loaded a state runs up to
++	 * a cycle apart from the one that saved it. */
++	SaveState_Freeze(s, cpuBlockCycles);
+ 
+ 	/* Third Block - Cycle Timers and Events */
+ 	if (!SaveState_FreezeTag(s, "Cycles"))
+@@ -101,9 +106,8 @@
+ 	okay = rcntFreeze(s);
+ 	okay = okay && gsFreeze(s);
+ 	okay = okay && vuMicroFreeze(s);
+-#ifndef ARCH_ARM64
+-	okay = okay && vuJITFreeze(s);	/* no VU JIT state to (de)serialise on arm64 */
+-#endif
++	/* Both architectures write it, so a state saved on one loads on the other. */
++	okay = okay && vuJITFreeze(s);
+ 	okay = okay && vif0Freeze(s);
+ 	okay = okay && vif1Freeze(s);
+ 	okay = okay && sifFreeze(s);

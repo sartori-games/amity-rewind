@@ -24,7 +24,9 @@ pub enum Command {
     Identify { id: u32, bios: Option<String>, disc: Option<String> },
     /// Loads the console with the player's files. `card` names the host's memory card by the disc's
     /// identity (store.rs); a guest passes none and plays on the card that arrives with the host's state.
-    Boot { bios: String, disc: String, players: usize, card: Option<String> },
+    /// `clock` is the console's clock at power on (Unix seconds), chosen by the match's host; a
+    /// window that sends none (Rewind 0.2) gets this machine's clock.
+    Boot { bios: String, disc: String, players: usize, card: Option<String>, clock: Option<u64> },
     /// Starts (or restarts) play. `local` are the seats this machine plays; with `online` the
     /// other seats are peers reached through `TAG_NET`. `from_state` loads the last `TAG_STATE` first.
     /// `match_id` is the same on every peer and new for every (re)start.
@@ -102,9 +104,6 @@ pub fn picture_message(width: u32, height: u32, format: u8, pixels: &[u8]) -> Ve
 /// A machine as peers exchange it: the core's state and the memory card, each LZ4-compressed.
 /// `[magic][state lz4 with size][card lz4 with size]`, the lengths as u32 before each part.
 const STATE_MAGIC: &[u8; 4] = b"RWS1";
-/// Refuse anything that would inflate past this: a PS1 state is 4.3 MB and a card 128 KiB.
-const STATE_MAX_BYTES: usize = 16 << 20;
-
 pub struct MachineState {
     pub core: Vec<u8>,
     pub card: Vec<u8>,
@@ -121,8 +120,9 @@ pub fn encode_state(core: &[u8], card: &[u8]) -> Vec<u8> {
     out
 }
 
-/// Decodes a state sent by a peer. Untrusted: every length is checked before use.
-pub fn decode_state(body: &[u8]) -> Option<MachineState> {
+/// Decodes a state sent by a peer. Untrusted: every length is checked before use, and a part
+/// that would inflate past `max_bytes` (the console's `state_max_bytes`) is refused.
+pub fn decode_state(body: &[u8], max_bytes: usize) -> Option<MachineState> {
     let mut rest = body.strip_prefix(STATE_MAGIC)?;
     let mut parts = [Vec::new(), Vec::new()];
     for part in &mut parts {
@@ -130,7 +130,7 @@ pub fn decode_state(body: &[u8]) -> Option<MachineState> {
         let len = u32::from_le_bytes(*len) as usize;
         let packed = tail.get(..len)?;
         let (declared, _) = packed.split_first_chunk::<4>()?;
-        if u32::from_le_bytes(*declared) as usize > STATE_MAX_BYTES {
+        if u32::from_le_bytes(*declared) as usize > max_bytes {
             return None;
         }
         *part = lz4_flex::decompress_size_prepended(packed).ok()?;
@@ -144,13 +144,16 @@ pub fn decode_state(body: &[u8]) -> Option<MachineState> {
 mod tests {
     use super::*;
 
+    /// The PS1's cap, for tests that need one.
+    const STATE_MAX_BYTES: usize = 16 << 20;
+
     #[test]
     fn a_state_survives_the_trip() {
         let core: Vec<u8> = (0..100_000u32).map(|i| (i % 251) as u8).collect();
         let card = vec![7u8; 128 * 1024];
         let message = encode_state(&core, &card);
         let Some(Inbound::State(body)) = parse_binary(&message) else { panic!("not a state") };
-        let state = decode_state(body).unwrap();
+        let state = decode_state(body, STATE_MAX_BYTES).unwrap();
         assert_eq!(state.core, core);
         assert_eq!(state.card, card);
     }
@@ -159,11 +162,11 @@ mod tests {
     fn refuses_truncated_or_padded_states() {
         let message = encode_state(&[1, 2, 3], &[4]);
         let body = &message[1..];
-        assert!(decode_state(&body[..body.len() - 1]).is_none());
+        assert!(decode_state(&body[..body.len() - 1], STATE_MAX_BYTES).is_none());
         let mut padded = body.to_vec();
         padded.push(0);
-        assert!(decode_state(&padded).is_none());
-        assert!(decode_state(b"XXXX").is_none());
+        assert!(decode_state(&padded, STATE_MAX_BYTES).is_none());
+        assert!(decode_state(b"XXXX", STATE_MAX_BYTES).is_none());
     }
 
     #[test]
@@ -173,7 +176,7 @@ mod tests {
         body.extend_from_slice(&8u32.to_le_bytes());
         body.extend_from_slice(&bomb);
         body.extend_from_slice(&[0; 4]);
-        assert!(decode_state(&body).is_none());
+        assert!(decode_state(&body, STATE_MAX_BYTES).is_none());
     }
 
     #[test]

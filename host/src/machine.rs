@@ -7,13 +7,17 @@ use crate::consoles::Console;
 use crate::core::{Core, CoreSetup};
 use crate::media;
 
+/// The clock the bench and the trace boot with, so runs on two machines or two days compare:
+/// 2026-01-01 00:00:00 UTC.
+pub const FIXED_CLOCK: u64 = 1_767_225_600;
+
 /// Idle frames run at boot, 1 s of console time; takes about 60 ms of CPU.
 const POWER_ON_FRAMES: usize = 60;
 
 pub struct Machine {
     pub core: Core,
     /// Shown to the player: which BIOS dump was recognised.
-    pub bios_label: &'static str,
+    pub bios_label: String,
 }
 
 pub struct Boot<'a> {
@@ -21,6 +25,8 @@ pub struct Boot<'a> {
     pub bios: &'a Path,
     pub disc: &'a Path,
     pub players: usize,
+    /// The console's clock at power on, in Unix seconds: the same on every peer of a match.
+    pub clock: u64,
     /// Private scratch directory for this process (the BIOS link, the core's save directory).
     pub work_dir: &'a Path,
 }
@@ -41,11 +47,17 @@ impl Machine {
         let bios = media::identify_bios(console, boot.bios).map_err(|e| e.to_string())?;
         let system_dir = boot.work_dir.join("system");
         let save_dir = boot.work_dir.join("save");
-        media::stage_bios(bios, boot.bios, &system_dir).map_err(|e| format!("staging the BIOS: {e}"))?;
+        media::stage_bios(console, &bios, boot.bios, &system_dir).map_err(|e| format!("staging the BIOS: {e}"))?;
         std::fs::create_dir_all(&save_dir).map_err(|e| format!("creating {}: {e}", save_dir.display()))?;
 
         let mut options: Vec<(String, String)> =
             console.options.iter().map(|(k, v)| ((*k).to_owned(), (*v).to_owned())).collect();
+        if let Some(key) = console.bios_option {
+            options.push((key.to_owned(), bios.file_name.to_owned()));
+        }
+        if let Some(key) = console.clock_option {
+            options.push((key.to_owned(), boot.clock.to_string()));
+        }
         if let Some(tap) = &console.multitap {
             let value = if boot.players > tap.players_without { tap.on } else { tap.off };
             options.push((tap.key.to_owned(), value.to_owned()));

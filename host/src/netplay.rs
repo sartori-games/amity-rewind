@@ -1,10 +1,13 @@
-//! Rollback between players who each run the same console on the same disc.
+//! Netplay between players who each run the same console on the same disc.
 //!
-//! GGRS decides when to save, load and replay; its packets travel through the game window,
-//! which carries them over the Amity call's `fast` data channel. A peer is named by its seat
-//! (the controller port it plays), the only address the two sides need to agree on.
+//! GGRS runs it: with rollback it decides when to save, load and replay; in lockstep (a console
+//! whose state is too big to save every frame) it holds each frame until every pad has arrived.
+//! Its packets travel through the game window, which carries them over the Amity call's `fast`
+//! data channel. A peer is named by its seat (the controller port it plays), the only address
+//! the two sides need to agree on.
 
 use std::cell::RefCell;
+use std::collections::VecDeque;
 use std::rc::Rc;
 use std::time::Duration;
 
@@ -13,6 +16,7 @@ use ggrs::{
     PredictRepeatLast, SessionBuilder, SessionState,
 };
 
+use crate::consoles::Netcode;
 use crate::core::Core;
 use crate::machine::state_checksum;
 use crate::pad::Pad;
@@ -42,8 +46,23 @@ const DISCONNECT_NOTIFY_DELAY: Duration = Duration::from_millis(1500);
 /// Frame stretch per frame of lead over the slowest peer, and its cap: 1 % a frame up to 5 %.
 const SLOWDOWN_PER_FRAME_AHEAD: f64 = 0.01;
 const MAX_SLOWDOWN: f64 = 0.05;
-/// Upper bound for the window's requested input delay; above it rollback is the better trade.
-pub const MAX_INPUT_DELAY_FRAMES: usize = 6;
+/// Upper bound for the window's requested input delay, 133 ms. Rollback asks for 6 at most (above
+/// that, predicting is the better trade); lockstep needs a whole round trip of delay to keep full
+/// speed (every D frames wait one round trip), so a 120 ms round trip takes 8.
+pub const MAX_INPUT_DELAY_FRAMES: usize = 8;
+/// In lockstep, peers compare a hash of the console's RAM this often (frames): every 2 s at
+/// 60 fps. GGRS compares only states it saved, and lockstep saves none; hashing a PS2's 32 MiB
+/// takes about 2 ms, too much for every frame.
+const RAM_CHECK_INTERVAL_FRAMES: i32 = 120;
+/// RAM hashes kept for comparison, ours and each peer's: 16 s of lead at the interval above,
+/// far more than lockstep allows a peer.
+const RAM_CHECKS_KEPT: usize = 8;
+
+/// The first byte after the match id: what the rest of a relayed packet is.
+const PACKET_GGRS: u8 = 0;
+const PACKET_RAM_CHECK: u8 = 1;
+/// A RAM check's body: the frame (i32) and the hash (u128), little-endian.
+const RAM_CHECK_BYTES: usize = 4 + 16;
 
 /// GGRS packets waiting to leave, and those that arrived, shared with the socket GGRS owns.
 /// Every packet starts with the match it belongs to: after a restart, packets of the old match
@@ -54,6 +73,15 @@ pub struct Relay {
     local: Vec<Seat>,
     pub outgoing: Vec<(Seat, Vec<u8>)>,
     incoming: Vec<(Seat, Message)>,
+    /// Peers' RAM hashes not yet compared with ours, newest last.
+    ram_checks: VecDeque<RamCheck>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct RamCheck {
+    seat: Seat,
+    frame: i32,
+    hash: u128,
 }
 
 impl Relay {
@@ -63,12 +91,46 @@ impl Relay {
         if usize::from(from) >= self.players || self.local.contains(&from) {
             return;
         }
-        let Some((match_id, body)) = bytes.split_first_chunk::<4>() else { return };
+        let Some((match_id, rest)) = bytes.split_first_chunk::<4>() else { return };
         if u32::from_le_bytes(*match_id) != self.match_id {
             return;
         }
-        if let Ok(message) = bincode::deserialize::<Message>(body) {
-            self.incoming.push((from, message));
+        let Some((&kind, body)) = rest.split_first() else { return };
+        match kind {
+            PACKET_GGRS => {
+                if let Ok(message) = bincode::deserialize::<Message>(body) {
+                    self.incoming.push((from, message));
+                }
+            }
+            PACKET_RAM_CHECK => {
+                let Ok(body) = <&[u8; RAM_CHECK_BYTES]>::try_from(body) else { return };
+                let (frame, hash) = body.split_at(4);
+                let frame = i32::from_le_bytes(frame.try_into().expect("4 bytes"));
+                let hash = u128::from_le_bytes(hash.try_into().expect("16 bytes"));
+                if self.ram_checks.len() >= RAM_CHECKS_KEPT * self.players {
+                    self.ram_checks.pop_front();
+                }
+                self.ram_checks.push_back(RamCheck { seat: from, frame, hash });
+            }
+            _ => {}
+        }
+    }
+
+    fn packet(&self, kind: u8) -> Vec<u8> {
+        let mut bytes = self.match_id.to_le_bytes().to_vec();
+        bytes.push(kind);
+        bytes
+    }
+
+    /// Sends this machine's RAM hash at `frame` to every remote seat.
+    fn send_ram_check(&mut self, frame: i32, hash: u128) {
+        let mut bytes = self.packet(PACKET_RAM_CHECK);
+        bytes.extend_from_slice(&frame.to_le_bytes());
+        bytes.extend_from_slice(&hash.to_le_bytes());
+        for seat in 0..self.players as Seat {
+            if !self.local.contains(&seat) {
+                self.outgoing.push((seat, bytes.clone()));
+            }
         }
     }
 }
@@ -78,7 +140,7 @@ struct RelaySocket(Rc<RefCell<Relay>>);
 impl NonBlockingSocket<Seat> for RelaySocket {
     fn send_to(&mut self, msg: &Message, addr: &Seat) {
         let mut relay = self.0.borrow_mut();
-        let mut bytes = relay.match_id.to_le_bytes().to_vec();
+        let mut bytes = relay.packet(PACKET_GGRS);
         bincode::serialize_into(&mut bytes, msg).expect("GGRS messages serialize");
         relay.outgoing.push((*addr, bytes));
     }
@@ -114,6 +176,7 @@ pub struct Roster {
     pub local: Vec<Seat>,
     pub input_delay: usize,
     pub fps: usize,
+    pub netcode: Netcode,
 }
 
 /// What happened in the session that the game window should know about.
@@ -133,6 +196,11 @@ pub struct Netplay {
     states: StateRing,
     pads: Vec<Pad>,
     pub rollback_frames_last: usize,
+    netcode: Netcode,
+    /// Frames run so far; in lockstep every one is final.
+    frame: i32,
+    /// This machine's RAM hashes in lockstep, newest last.
+    ram_checks: VecDeque<(i32, u128)>,
 }
 
 /// Why a frame did not advance.
@@ -149,12 +217,18 @@ impl Netplay {
             local: roster.local.clone(),
             outgoing: Vec::new(),
             incoming: Vec::new(),
+            ram_checks: VecDeque::new(),
         }));
+        let (max_prediction, desync_detection) = match roster.netcode {
+            Netcode::Rollback => (MAX_PREDICTION_FRAMES, DesyncDetection::On { interval: DESYNC_CHECK_INTERVAL_FRAMES }),
+            // Lockstep saves no state for GGRS to hash: `check_ram` compares instead.
+            Netcode::Lockstep => (0, DesyncDetection::Off),
+        };
         let mut builder = SessionBuilder::<RewindConfig>::new()
             .with_num_players(roster.players)?
-            .with_max_prediction_window(MAX_PREDICTION_FRAMES)
+            .with_max_prediction_window(max_prediction)
             .with_input_delay(roster.input_delay.min(MAX_INPUT_DELAY_FRAMES))
-            .with_desync_detection_mode(DesyncDetection::On { interval: DESYNC_CHECK_INTERVAL_FRAMES })
+            .with_desync_detection_mode(desync_detection)
             .with_disconnect_timeout(DISCONNECT_TIMEOUT)
             .with_disconnect_notify_delay(DISCONNECT_NOTIFY_DELAY)
             .with_fps(roster.fps)?;
@@ -163,7 +237,17 @@ impl Netplay {
             builder = builder.add_player(player, usize::from(seat))?;
         }
         let session = builder.start_p2p_session(RelaySocket(relay.clone()))?;
-        Ok(Netplay { session, relay, local: roster.local.clone(), states: StateRing::new(), pads: Vec::with_capacity(roster.players), rollback_frames_last: 0 })
+        Ok(Netplay {
+            session,
+            relay,
+            local: roster.local.clone(),
+            states: StateRing::new(),
+            pads: Vec::with_capacity(roster.players),
+            rollback_frames_last: 0,
+            netcode: roster.netcode,
+            frame: 0,
+            ram_checks: VecDeque::with_capacity(RAM_CHECKS_KEPT),
+        })
     }
 
     /// How much longer than nominal this machine's frames should last: a machine ahead of its
@@ -178,6 +262,7 @@ impl Netplay {
     }
 
     pub fn events(&mut self) -> Vec<NetEvent> {
+        let desync = self.compare_ram_checks().map(|frame| NetEvent::Desync { frame });
         self.session
             .events()
             .filter_map(|event| match event {
@@ -190,7 +275,38 @@ impl Netplay {
                 GgrsEvent::WaitRecommendation { .. } => None,
                 GgrsEvent::Synchronizing { .. } => None,
             })
+            .chain(desync)
             .collect()
+    }
+
+    /// The first frame a peer's RAM hash disagrees with ours, if any. A peer's hash for a frame
+    /// this machine hasn't reached waits; any other is compared (when we still hold ours) and dropped.
+    fn compare_ram_checks(&mut self) -> Option<i32> {
+        let mut desync: Option<i32> = None;
+        self.relay.borrow_mut().ram_checks.retain(|check| {
+            if check.frame > self.frame {
+                return true;
+            }
+            let ours = self.ram_checks.iter().find(|(frame, _)| *frame == check.frame);
+            if ours.is_some_and(|(_, hash)| *hash != check.hash) {
+                desync = Some(desync.map_or(check.frame, |f| f.min(check.frame)));
+            }
+            false
+        });
+        desync
+    }
+
+    /// Lockstep only: hashes the console's RAM on every interval frame and tells the peers.
+    fn check_ram(&mut self, core: &Core) {
+        if self.netcode != Netcode::Lockstep || self.frame % RAM_CHECK_INTERVAL_FRAMES != 0 {
+            return;
+        }
+        let hash = xxhash_rust::xxh3::xxh3_128(core.system_ram());
+        if self.ram_checks.len() == RAM_CHECKS_KEPT {
+            self.ram_checks.pop_front();
+        }
+        self.ram_checks.push_back((self.frame, hash));
+        self.relay.borrow_mut().send_ram_check(self.frame, hash);
     }
 
     /// Advances one frame of real time: hands GGRS this machine's pads, then saves, loads and
@@ -209,6 +325,10 @@ impl Netplay {
             Err(GgrsError::PredictionThreshold) | Err(GgrsError::NotSynchronized) => return Err(Stall::WaitingForPeers),
             Err(e) => panic!("GGRS rejected a well-formed frame: {e}"),
         };
+        // Lockstep hands back nothing until every peer's pad for the frame is in.
+        if requests.is_empty() {
+            return Err(Stall::WaitingForPeers);
+        }
         let advances = requests.iter().filter(|r| matches!(r, GgrsRequest::AdvanceFrame { .. })).count();
         self.rollback_frames_last = advances.saturating_sub(1);
         let mut advanced = 0;
@@ -230,9 +350,72 @@ impl Netplay {
                     self.pads.extend(inputs.iter().map(|(pad, _)| *pad));
                     core.set_pads(&self.pads);
                     core.run_frame(advanced == advances);
+                    if self.netcode == Netcode::Lockstep {
+                        self.frame += 1;
+                        self.check_ram(core);
+                    }
                 }
             }
         }
+        // GGRS queues the pads this frame added and sends them on its next poll: poll now, so they
+        // leave this tick rather than the next, a frame earlier for every peer waiting on them.
+        self.session.poll_remote_clients();
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn lockstep(local: Seat) -> Netplay {
+        let roster = Roster { match_id: 7, players: 2, local: vec![local], input_delay: 2, fps: 60, netcode: Netcode::Lockstep };
+        Netplay::start(&roster).expect("a two-seat session starts")
+    }
+
+    fn ram_check(match_id: u32, frame: i32, hash: u128) -> Vec<u8> {
+        let mut bytes = match_id.to_le_bytes().to_vec();
+        bytes.push(PACKET_RAM_CHECK);
+        bytes.extend_from_slice(&frame.to_le_bytes());
+        bytes.extend_from_slice(&hash.to_le_bytes());
+        bytes
+    }
+
+    fn desyncs(net: &mut Netplay) -> Vec<i32> {
+        net.events().into_iter().filter_map(|e| if let NetEvent::Desync { frame } = e { Some(frame) } else { None }).collect()
+    }
+
+    #[test]
+    fn keeps_only_well_formed_ram_checks_from_remote_seats_of_this_match() {
+        let net = lockstep(0);
+        let mut relay = net.relay.borrow_mut();
+        relay.receive(1, &ram_check(7, 120, 1));
+        relay.receive(0, &ram_check(7, 120, 1));
+        relay.receive(1, &ram_check(8, 120, 1));
+        relay.receive(1, &ram_check(7, 120, 1)[..RAM_CHECK_BYTES]);
+        assert_eq!(relay.ram_checks.iter().copied().collect::<Vec<_>>(), [RamCheck { seat: 1, frame: 120, hash: 1 }]);
+    }
+
+    #[test]
+    fn a_peer_whose_ram_differs_is_a_desync() {
+        let mut net = lockstep(0);
+        net.frame = 240;
+        net.ram_checks.extend([(120, 1), (240, 2)]);
+        net.relay.borrow_mut().receive(1, &ram_check(7, 120, 1));
+        assert!(desyncs(&mut net).is_empty());
+        net.relay.borrow_mut().receive(1, &ram_check(7, 240, 3));
+        assert_eq!(desyncs(&mut net), [240]);
+        assert!(net.relay.borrow().ram_checks.is_empty());
+    }
+
+    #[test]
+    fn a_peers_hash_from_ahead_waits_for_this_machine() {
+        let mut net = lockstep(0);
+        net.frame = 100;
+        net.relay.borrow_mut().receive(1, &ram_check(7, 120, 9));
+        assert!(desyncs(&mut net).is_empty());
+        net.frame = 120;
+        net.ram_checks.push_back((120, 4));
+        assert_eq!(desyncs(&mut net), [120]);
     }
 }

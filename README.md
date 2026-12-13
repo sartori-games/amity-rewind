@@ -13,19 +13,32 @@ leaves the machine.
   process, started by the Amity desktop app for its game window. They talk over a loopback WebSocket
   (`host/src/wire.rs`): pads in, pictures and netplay packets out. Sound goes straight to the
   system's output device.
-- **Online play is rollback**: every player runs the same console on the same disc, and only pads
-  travel (through the Amity call's data channel). [GGRS](https://github.com/gschup/ggrs) predicts
-  late input and replays when it was wrong; peers compare state checksums twice a second and
-  restart from the host's machine if they ever disagree.
-- **Consoles** plug in as one entry in `host/src/consoles.rs`. The first is the PlayStation, on
-  [PCSX-ReARMed](https://github.com/libretro/pcsx_rearmed), pinned to one commit and patched
-  (`patches/pcsx_rearmed/`) so a saved state replays identically on every machine.
+- **Online play**: every player runs the same console on the same disc, and only pads travel
+  (through the Amity call's data channel), run by [GGRS](https://github.com/gschup/ggrs).
+  - The PS1 uses **rollback**: GGRS predicts late input and replays when it was wrong; peers
+    compare state checksums twice a second.
+  - The PS2 uses **lockstep**: its state is about 50 MB, too big to save every frame, so each
+    frame waits for every pad, and an input delay of a whole round trip keeps it at full speed
+    (lockstep runs D frames per round trip); peers compare a hash of the
+    console's RAM every two seconds.
+  - Either way, peers that ever disagree restart from the host's machine.
+- **Consoles** plug in as one entry in `host/src/consoles.rs`, each core pinned to one commit and
+  patched (`patches/`):
+  - PlayStation: [PCSX-ReARMed](https://github.com/libretro/pcsx_rearmed), patched so a saved
+    state replays identically on every machine.
+  - PlayStation 2: [LRPS2](https://github.com/libretro/ps2) with its software renderer, native on
+    every machine. Patched to hand the memory card to the frontend, to boot with the clock the
+    match's host picks, and to run every processor on its interpreter: LRPS2's arm64 and x86-64
+    recompilers compute different machines, its interpreters the same one. Making a recompiler
+    match the interpreter is how it speeds up later, proven with the determinism lab below.
 
 ## Build
 
 ```bash
 cargo build --release --manifest-path host/Cargo.toml
 scripts/build-core.sh ps1          # the core, next to the binary
+scripts/build-core.sh ps2          # needs CMake
+scripts/build-all.sh               # every platform's package, from one Mac (Docker for Linux)
 ```
 
 ## Check
@@ -34,6 +47,7 @@ scripts/build-core.sh ps1          # the core, next to the binary
 cargo test --manifest-path host/Cargo.toml
 host/target/release/rewind-host bench --console ps1 --bios <your bios> --disc <your disc> --players 4
 node tools/netplay-sim.mjs --bios <your bios> --disc <your disc> --players 4 --latency-ms 40 --loss 0.02
+node tools/netplay-sim.mjs --console ps2 --bios <your bios> --disc <your disc> --input-delay 6
 ```
 
 `bench` measures a frame, a replayed frame, a save and a load, and fails if replaying from a state
@@ -43,6 +57,34 @@ network and fails on any desync. A homebrew program (a PS-EXE) works as the disc
 On an Apple M-series machine a PS1 frame takes about 1.1 ms (interpreter), a save or load about
 0.07 ms, a state 4.3 MB: a rollback of 8 frames fits inside one 60 Hz frame.
 
+## The PS2 determinism lab
+
+Every PS2 in a match must compute the same machine, a Mac's arm64 and a PC's x86-64 alike. The
+interpreters do; the recompilers don't yet, so Rewind ships every processor on its interpreter
+(`pcsx2_portable_cpu`). Each core patch is checked by running the same scripted session on two
+builds and comparing a hash of the console's RAM every frame:
+
+```bash
+REWIND_LAB=1 scripts/build-core.sh ps2 darwin-arm64 lab/arm   # plus rewind-host for that target
+REWIND_LAB=1 scripts/build-core.sh ps2 darwin-x64 lab/x86     # Rosetta runs this side; only the test uses it
+scripts/parity.sh lab/arm lab/x86 --console ps2 --bios <your bios> --disc <your disc> --frames 3600
+```
+
+`rewind-host trace` is the session both sides run: `--dump-at N --dump-ram <file>` writes the RAM at
+frame N to diff bytes, `--dump <file>` the whole state, and `--from <state> --start <frame>` resumes
+from another machine's state, the way a peer joins a match. A lab build (`REWIND_LAB=1`) also reads:
+
+- `REWIND_PS2_INTERP=ee,iop,vu0,vu1`: those units on their interpreters, the rest recompiled, to
+  find which recompiler two machines disagree in;
+- `REWIND_PS2_CYCLES`: the EE and IOP clocks at every frame;
+- `REWIND_PS2_IOPTRACE`: every interpreted IOP instruction with both clocks;
+- `REWIND_PS2_WATCH=<hex address>`: every EE store to that address, with its PC and clock.
+
+A recompiler comes back, for speed, once a patch makes `parity.sh` report it identical to the
+interpreter on both architectures over long sessions of real games.
+
 ## License
 
-GPL-2.0-or-later, like PCSX-ReARMed. See `LICENSE`.
+GPL-2.0-or-later, like PCSX-ReARMed. See `LICENSE`. LRPS2, which the PS2 core is built from, is
+GPL-3.0, so the release packages that carry it are distributed under GPL-3.0 (which
+GPL-2.0-or-later allows); its source is the pinned commit plus `patches/ps2/`.

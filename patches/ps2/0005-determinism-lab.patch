@@ -1,0 +1,107 @@
+Rewind's determinism lab, compiled in only with -DREWIND_LAB (scripts/build-core.sh --lab):
+REWIND_PS2_INTERP picks interpreters per unit, REWIND_PS2_CYCLES prints the clocks at every frame,
+REWIND_PS2_IOPTRACE prints every interpreted IOP instruction, REWIND_PS2_WATCH logs EE stores to an address.
+
+--- a/pcsx2/R3000AInterpreter.c
++++ b/pcsx2/R3000AInterpreter.c
+@@ -15,6 +15,10 @@
+ 
+ 
+ #include <string.h>
++#ifdef REWIND_LAB
++#include <stdio.h> /* the lab's trace */
++#include <stdlib.h>
++#endif
+ 
+ #include "R3000A.h"
+ #include "Common.h"
+@@ -37,6 +41,16 @@
+ 	}
+ 
+ 	psxRegs.code = iopMemRead32(psxRegs.pc);
++#ifdef REWIND_LAB
++	{
++		/* REWIND_PS2_IOPTRACE: every IOP instruction, with both clocks. */
++		static int lab_trace = -1;
++		if (lab_trace < 0)
++			lab_trace = getenv("REWIND_PS2_IOPTRACE") != NULL;
++		if (lab_trace)
++			fprintf(stderr, "i %08x %u %llu\n", psxRegs.pc, psxRegs.cycle, (unsigned long long)cpuRegs.cycle);
++	}
++#endif
+ 
+ 	psxRegs.pc+= 4;
+ 	psxRegs.cycle++;
+--- a/pcsx2/vtlb.c
++++ b/pcsx2/vtlb.c
+@@ -363,11 +363,29 @@
+ 			return readCache128(mem);
+ 	}
+ 	return r128_load((const void*)p);
++}
++
++#ifdef REWIND_LAB
++/* Rewind's determinism lab: REWIND_PS2_WATCH=<hex address> logs each EE store that touches it. */
++#include <stdio.h>
++static u32 lab_watch = 0xffffffffu;
++static int lab_watch_read = 0;
++static void lab_watch_hit(u32 addr, u32 size, u64 data)
++{
++	fprintf(stderr, "watch pc=%08x cycle=%llu addr=%08x size=%u data=%016llx ra=%08x\n", cpuRegs.pc,
++		(unsigned long long)cpuRegs.cycle, addr, size, (unsigned long long)data, cpuRegs.GPR.n.ra.UL[0]);
+ }
++#define LAB_WATCH(addr, size, data) do { \
++	if (!lab_watch_read) { const char* w = getenv("REWIND_PS2_WATCH"); lab_watch = w ? (u32)strtoul(w, NULL, 16) : 0xffffffffu; lab_watch_read = 1; } \
++	if (lab_watch != 0xffffffffu && ((addr) & 0x1ffffff0u) == (lab_watch & 0x1ffffff0u)) lab_watch_hit((addr), (size), (data)); } while (0)
++#else
++#define LAB_WATCH(addr, size, data) do { } while (0)
++#endif
+ 
+ #define VTLB_DEFINE_MEMWRITE(bits, type, rwft_row, cache_write, fp_type)       \
+ void vtlb_memWrite##bits(u32 addr, type data)                                  \
+ {                                                                              \
++	LAB_WATCH(addr, bits / 8, (u64)data);                                      \
+ 	vtlb_virt_t vmv = vtlbdata.vmap[addr >> VTLB_PAGE_BITS];                   \
+ 	uptr p          = vmv + addr;                                              \
+                                                                                \
+--- a/libretro/main.c
++++ b/libretro/main.c
+@@ -1651,6 +1651,20 @@
+ 		s_option_config.Cpu.Recompiler.EnableVU0     = false;
+ 		s_option_config.Cpu.Recompiler.EnableVU1     = false;
+ 	}
++#ifdef REWIND_LAB
++	/* REWIND_PS2_INTERP=ee,iop,vu0,vu1 puts just those units on their interpreters, to find
++	 * which recompiler two machines disagree in. */
++	{
++		const char* interp = getenv("REWIND_PS2_INTERP");
++		if (interp)
++		{
++			if (strstr(interp, "ee"))  { s_option_config.Cpu.Recompiler.EnableEE = false; s_option_config.Cpu.Recompiler.EnableFastmem = false; }
++			if (strstr(interp, "iop")) s_option_config.Cpu.Recompiler.EnableIOP = false;
++			if (strstr(interp, "vu0")) s_option_config.Cpu.Recompiler.EnableVU0 = false;
++			if (strstr(interp, "vu1")) s_option_config.Cpu.Recompiler.EnableVU1 = false;
++		}
++	}
++#endif
+ 
+ 	var.key = "pcsx2_widescreen_hint";
+ 	if (environ_cb(RETRO_ENVIRONMENT_GET_VARIABLE, &var) && var.value)
+@@ -3275,6 +3289,17 @@
+ void retro_run(void)
+ {
+ 	bool updated = false;
++
++#ifdef REWIND_LAB
++	/* REWIND_PS2_CYCLES: the emulated clocks at every frame gate, to find where two machines part. */
++	{
++		static int lab_cycles = -1;
++		if (lab_cycles < 0)
++			lab_cycles = getenv("REWIND_PS2_CYCLES") != NULL;
++		if (lab_cycles)
++			fprintf(stderr, "cycles ee=%llu iop=%u pc=%08x\n", (unsigned long long)cpuRegs.cycle, psxRegs.cycle, cpuRegs.pc);
++	}
++#endif
+ 
+ 	/* Before anything that can wait on the GS: check_variables and
+ 	 * update_av_info below both do. */

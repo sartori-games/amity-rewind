@@ -34,6 +34,9 @@ const IDLE_WAIT: Duration = Duration::from_millis(5);
 const SPIN_MARGIN: Duration = Duration::from_micros(1500);
 /// Falling further behind than this resets the clock instead of racing to catch up.
 const MAX_LAG_FRAMES: u32 = 3;
+/// A frame held for a peer's pad is tried again this soon, not a whole frame later: in lockstep
+/// every pad that lands just after a tick would otherwise cost a frame, halving the frame rate.
+const STALL_RETRY: Duration = Duration::from_millis(1);
 
 fn check_token(token: &str) -> impl FnOnce(&Request, Response) -> Result<Response, ErrorResponse> + '_ {
     move |request, response| {
@@ -76,6 +79,8 @@ struct Host {
     audio_buf: Vec<i16>,
     last_picture: u64,
     stats: Stats,
+    /// The current frame has waited for a peer: counted once in `stats.stalled`, however many tries it takes.
+    waiting: bool,
     open: bool,
 }
 
@@ -83,6 +88,7 @@ struct Host {
 struct Stats {
     since: Option<Instant>,
     frames: u32,
+    /// Frames that waited for a peer at least once.
     stalled: u32,
     rollback_max: usize,
 }
@@ -148,7 +154,7 @@ impl Host {
                     net.relay.borrow_mut().receive(from, payload);
                 }
             }
-            Some(Inbound::State(body)) => match (wire::decode_state(body), &mut self.session) {
+            Some(Inbound::State(body)) => match (wire::decode_state(body, self.console.state_max_bytes), &mut self.session) {
                 (Some(state), Some(session)) => session.pending_state = Some(state),
                 (None, _) => self.error(None, "malformed machine state"),
                 (_, None) => self.error(None, "no console booted"),
@@ -161,7 +167,7 @@ impl Host {
         match command {
             Command::Identify { id, bios: Some(bios), disc: None } => {
                 match media::identify_bios(self.console, Path::new(&bios)) {
-                    Ok(known) => self.send_event(&Event::Identity { id, bios: Some(known.label), disc: None }),
+                    Ok(known) => self.send_event(&Event::Identity { id, bios: Some(&known.label), disc: None }),
                     Err(e) => self.error(Some(id), e.to_string()),
                 }
             }
@@ -172,9 +178,9 @@ impl Host {
                 }
             }
             Command::Identify { id, .. } => self.error(Some(id), "identify takes exactly one of bios or disc"),
-            Command::Boot { bios, disc, players, card } => self.boot(&bios, &disc, players, card),
+            Command::Boot { bios, disc, players, card, clock } => self.boot(&bios, &disc, players, card, clock),
             Command::Play { match_id, players, local, online, input_delay, from_state } => {
-                self.play(Roster { match_id, players, local, input_delay, fps: 0 }, online, from_state)
+                self.play(Roster { match_id, players, local, input_delay, fps: 0, netcode: self.console.netcode }, online, from_state)
             }
             Command::Snapshot => self.snapshot(),
             Command::Pause => self.with_session(|s| s.paused = true),
@@ -222,7 +228,7 @@ impl Host {
         }
     }
 
-    fn boot(&mut self, bios: &str, disc: &str, players: usize, card: Option<String>) {
+    fn boot(&mut self, bios: &str, disc: &str, players: usize, card: Option<String>, clock: Option<u64>) {
         // Booting twice would load a second core into this process; the window starts a new host instead.
         if self.session.is_some() {
             return self.error(None, "already booted");
@@ -232,6 +238,7 @@ impl Host {
             bios: Path::new(bios),
             disc: Path::new(disc),
             players,
+            clock: clock.unwrap_or_else(unix_now),
             work_dir: &self.work_dir,
         });
         let mut machine = match booted {
@@ -254,10 +261,10 @@ impl Host {
             }
             card_written = ram.to_vec();
         }
-        let label = machine.bios_label;
         let fps = machine.core.fps;
+        let booted = Event::Booted { bios: &machine.bios_label, fps };
+        self.send_event(&booted);
         self.session = Some(Session { machine, mode: None, paused: false, card_path, card_written, pending_state: None, disc_id: card });
-        self.send_event(&Event::Booted { bios: label, fps });
     }
 
     fn play(&mut self, mut roster: Roster, online: bool, from_state: bool) {
@@ -428,8 +435,17 @@ impl Host {
             };
             if self.tick() {
                 self.stats.frames += 1;
+                self.waiting = false;
             } else {
-                self.stats.stalled += 1;
+                if !self.waiting {
+                    self.stats.stalled += 1;
+                    self.waiting = true;
+                }
+                // The frame is still owed: its deadline stays, and the next try comes soon.
+                let _ = self.socket.flush();
+                self.report_stats(Instant::now());
+                std::thread::sleep(STALL_RETRY);
+                continue;
             }
             // Flush errors other than WouldBlock surface on the next read.
             let _ = self.socket.flush();
@@ -495,10 +511,16 @@ pub fn run(console: &'static Console, token: &str) -> Result<(), String> {
         audio_buf: Vec::new(),
         last_picture: 0,
         stats: Stats::default(),
+        waiting: false,
         open: true,
     };
     host.run();
     // Best effort: the directory holds only a link to the BIOS and an empty save folder.
     let _ = std::fs::remove_dir_all(work_dir);
     Ok(())
+}
+
+/// This machine's clock in Unix seconds, for a window that names no boot clock.
+fn unix_now() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs())
 }

@@ -17,6 +17,7 @@ mod netplay;
 mod pad;
 mod server;
 mod store;
+mod trace;
 mod wire;
 
 use std::collections::HashMap;
@@ -69,7 +70,7 @@ impl Args {
 
 fn run() -> Result<(), String> {
     let mut argv = std::env::args().skip(1);
-    let command = argv.next().ok_or("usage: rewind-host <serve|bench|identify> [--flags]")?;
+    let command = argv.next().ok_or("usage: rewind-host <serve|bench|trace|identify> [--flags]")?;
     let args = Args::parse(argv)?;
     match command.as_str() {
         "bench" => bench::run(
@@ -80,6 +81,23 @@ fn run() -> Result<(), String> {
             args.count("warmup", bench::DEFAULT_WARMUP_FRAMES)?,
             args.count("players", bench::DEFAULT_PLAYERS)?,
             args.get("dump").map(std::path::Path::new),
+        ),
+        "trace" => trace::run(
+            args.console()?,
+            &args.path("bios")?,
+            &args.path("disc")?,
+            args.count("frames", bench::DEFAULT_FRAMES)?,
+            args.count("players", bench::DEFAULT_PLAYERS)?,
+            match args.get("from") {
+                Some(path) => Some(trace::Resume { frame: args.count("start", 0)?, path: path.as_ref() }),
+                None => None,
+            },
+            match (args.get("dump"), args.get("dump-ram")) {
+                (Some(path), None) => Some(trace::Dump { frame: args.count("dump-at", 0)?, path: path.as_ref(), ram_only: false }),
+                (None, Some(path)) => Some(trace::Dump { frame: args.count("dump-at", 0)?, path: path.as_ref(), ram_only: true }),
+                (None, None) => None,
+                (Some(_), Some(_)) => return Err("trace takes one of --dump or --dump-ram".into()),
+            },
         ),
         "serve" => server::run(args.console()?, args.required("token")?),
         "identify" => {

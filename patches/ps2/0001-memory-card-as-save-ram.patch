@@ -1,0 +1,68 @@
+diff --git a/libretro/main.c b/libretro/main.c
+index bdc23b7..b915f08 100644
+--- a/libretro/main.c
++++ b/libretro/main.c
+@@ -3936,15 +3936,24 @@ bool retro_unserialize(const void* data, size_t size)
+ size_t retro_get_memory_size(unsigned id)
+ {
+ 	/* Expose only contiguous active RAM; Scratch follows the 128MB backing. */
++	size_t card_size;
++
+ 	if (RETRO_MEMORY_SYSTEM_RAM == id)
+ 		return ps2_exposed_ram;
++	/* Port 1's card, so a frontend can keep it and hand it to netplay peers. */
++	if (RETRO_MEMORY_SAVE_RAM == id && FileMcd_SlotData(0, &card_size))
++		return card_size;
+ 	return 0;
+ }
+ 
+ void* retro_get_memory_data(unsigned id)
+ {
++	size_t card_size;
++
+ 	if (RETRO_MEMORY_SYSTEM_RAM == id)
+ 		return eeMem->Main;
++	if (RETRO_MEMORY_SAVE_RAM == id)
++		return FileMcd_SlotData(0, &card_size);
+ 	return 0;
+ }
+ 
+diff --git a/pcsx2/MemoryCardFile.c b/pcsx2/MemoryCardFile.c
+index 01c9dec..fb72f2c 100644
+--- a/pcsx2/MemoryCardFile.c
++++ b/pcsx2/MemoryCardFile.c
+@@ -445,6 +445,22 @@ s32 FileMcd_EraseBlock(uint port, uint slot, u32 adr)
+ 	return filestream_write(c->file, c->data + adr, MC2_ERASE_SIZE) == (int64_t)MC2_ERASE_SIZE;
+ }
+ 
++/* The open image of a combined slot, as libretro's save RAM: a frontend
++ * reads it to keep the card and writes it to put another card in. NULL when
++ * the slot holds no card. Writes through `data` reach the file only when the
++ * game next writes that block; the frontend owns persistence. */
++u8* FileMcd_SlotData(uint slot, size_t* size)
++{
++	mcd_card* c = slot < MCD_SLOTS ? &s_cards[slot] : NULL;
++	if (!c || !c->filename || !c->data)
++	{
++		*size = 0;
++		return NULL;
++	}
++	*size = c->size;
++	return c->data;
++}
++
+ u64 FileMcd_GetCRC(uint port, uint slot)
+ {
+ 	const mcd_card* c = card(port, slot);
+diff --git a/pcsx2/MemoryCardFile.h b/pcsx2/MemoryCardFile.h
+index ec85eb4..c88ed5d 100644
+--- a/pcsx2/MemoryCardFile.h
++++ b/pcsx2/MemoryCardFile.h
+@@ -55,6 +55,7 @@ s32 FileMcd_Read(uint port, uint slot, u8* dest, u32 adr, int size);
+ s32 FileMcd_Save(uint port, uint slot, const u8* src, u32 adr, int size);
+ s32 FileMcd_EraseBlock(uint port, uint slot, u32 adr);
+ u64 FileMcd_GetCRC(uint port, uint slot);
++u8* FileMcd_SlotData(uint slot, size_t* size);
+ bool FileMcd_ReIndex(uint port, uint slot, const char* filter);
+ 
+ /* What the configuration says (Pcsx2Config.c). A combined slot's card:

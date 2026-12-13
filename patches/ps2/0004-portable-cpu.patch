@@ -1,0 +1,36 @@
+Portable CPU: the pcsx2_portable_cpu option puts the EE, IOP, VU0 and VU1 on their interpreters.
+The arm64 and x86-64 recompilers compute different machines; the interpreters compute the same one,
+so peers of either kind stay in step. arm64 also forced the IOP recompiler, ignoring the setting.
+
+--- a/pcsx2/VMManager.c
++++ b/pcsx2/VMManager.c
+@@ -1065,7 +1065,7 @@
+ 	psxCpu = CHECK_IOPREC ? &psxRec : &psxInt;
+ #else
+ 	Cpu    = CHECK_EEREC ? &recCpu : &intCpu;
+-	psxCpu = &psxRec;
++	psxCpu = CHECK_IOPREC ? &psxRec : &psxInt;
+ #endif
+ 
+ 	CpuVU0 = &vucpu_interp_vu0;
+--- a/libretro/main.c
++++ b/libretro/main.c
+@@ -1639,6 +1639,18 @@
+ 	if (environ_cb(RETRO_ENVIRONMENT_GET_VARIABLE, &var) && var.value)
+ 		cdvdBootTime = strtoll(var.value, NULL, 10);
+ 
++	/* Portable CPU: every processor on its interpreter. The recompilers differ between x86-64 and
++	 * arm64 in what they compute, the interpreters do not, so machines of either kind that must
++	 * stay in step (netplay) run this. */
++	var.key = "pcsx2_portable_cpu";
++	if (environ_cb(RETRO_ENVIRONMENT_GET_VARIABLE, &var) && var.value && !strcmp(var.value, "enabled"))
++	{
++		s_option_config.Cpu.Recompiler.EnableEE      = false;
++		s_option_config.Cpu.Recompiler.EnableFastmem = false;
++		s_option_config.Cpu.Recompiler.EnableIOP     = false;
++		s_option_config.Cpu.Recompiler.EnableVU0     = false;
++		s_option_config.Cpu.Recompiler.EnableVU1     = false;
++	}
+ 
+ 	var.key = "pcsx2_widescreen_hint";
+ 	if (environ_cb(RETRO_ENVIRONMENT_GET_VARIABLE, &var) && var.value)

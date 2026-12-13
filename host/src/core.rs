@@ -1,12 +1,16 @@
 //! A libretro core loaded into this process, and the frontend side of its callbacks.
 //!
-//! libretro callbacks carry no user pointer, so the frontend's state lives in a thread-local:
-//! a process hosts one core, on the thread that opened it, for its whole life.
+//! libretro callbacks carry no user pointer, so the frontend's state lives in globals: a process
+//! hosts one core for its whole life. What changes as it runs (pictures, sound, pads) lives in a
+//! thread-local of the thread that opened the core, which runs it. The fixed settings (directories,
+//! options) are shared, because some cores ask for them from threads of their own: LRPS2 reads
+//! options on its emulated CPU's thread.
 
 use std::cell::RefCell;
 use std::ffi::{c_char, c_uint, c_void, CStr, CString};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::RwLock;
 
 use libloading::Library;
 
@@ -42,10 +46,16 @@ pub struct Picture {
     pub serial: u64,
 }
 
-struct Frontend {
+/// What the core may ask from any thread; fixed from `Core::open` until the core is dropped.
+struct Settings {
     system_dir: CString,
     save_dir: CString,
     options: Vec<(CString, CString)>,
+}
+
+static SETTINGS: RwLock<Option<Settings>> = RwLock::new(None);
+
+struct Frontend {
     pixel_format: PixelFormat,
     av_enable: i32,
     pads: [Pad; MAX_PORTS],
@@ -63,6 +73,12 @@ static CORE_OPEN: AtomicBool = AtomicBool::new(false);
 
 fn with_frontend<R>(f: impl FnOnce(&mut Frontend) -> R) -> R {
     FRONTEND.with(|cell| f(cell.borrow_mut().as_mut().expect("core callback outside an open core")))
+}
+
+/// For callbacks: `f` on the frontend when called on the core's own thread, None on another
+/// (a panic can't unwind out of a C callback, it would abort the process).
+fn on_core_thread<R>(f: impl FnOnce(&mut Frontend) -> R) -> Option<R> {
+    FRONTEND.with(|cell| cell.try_borrow_mut().ok()?.as_mut().map(f))
 }
 
 #[derive(Debug)]
@@ -144,11 +160,10 @@ impl Core {
             .into_iter()
             .map(|(k, v)| (CString::new(k).expect("option key"), CString::new(v).expect("option value")))
             .collect();
+        *SETTINGS.write().expect("settings lock") =
+            Some(Settings { system_dir: c_path(setup.system_dir), save_dir: c_path(setup.save_dir), options });
         FRONTEND.with(|cell| {
             *cell.borrow_mut() = Some(Frontend {
-                system_dir: c_path(setup.system_dir),
-                save_dir: c_path(setup.save_dir),
-                options,
                 pixel_format: PixelFormat::Rgb1555,
                 av_enable: lr::AV_ENABLE_VIDEO | lr::AV_ENABLE_AUDIO,
                 pads: [Pad::default(); MAX_PORTS],
@@ -284,6 +299,19 @@ impl Core {
         }
     }
 
+    /// The console's main RAM (`RETRO_MEMORY_SYSTEM_RAM`), empty if the core exposes none.
+    pub fn system_ram(&self) -> &[u8] {
+        // SAFETY: as for `save_ram`; shared, since nothing here writes it.
+        unsafe {
+            let size = (self.api.get_memory_size)(lr::MEMORY_SYSTEM_RAM);
+            let data = (self.api.get_memory_data)(lr::MEMORY_SYSTEM_RAM);
+            if data.is_null() || size == 0 {
+                return &[];
+            }
+            std::slice::from_raw_parts(data.cast(), size)
+        }
+    }
+
     pub fn with_picture<R>(&self, f: impl FnOnce(&Picture) -> R) -> R {
         with_frontend(|front| f(&front.picture))
     }
@@ -307,21 +335,17 @@ impl Drop for Core {
             (self.api.deinit)();
         }
         FRONTEND.with(|cell| *cell.borrow_mut() = None);
+        *SETTINGS.write().expect("settings lock") = None;
         CORE_OPEN.store(false, Ordering::Release);
     }
 }
 
 unsafe extern "C" fn environment(cmd: c_uint, data: *mut c_void) -> bool {
-    with_frontend(|f| match cmd {
-        lr::ENV_GET_SYSTEM_DIRECTORY => {
-            // SAFETY: the core passes a `const char **` for this command; the string lives in `f`.
-            unsafe { *data.cast::<*const c_char>() = f.system_dir.as_ptr() };
-            true
-        }
-        lr::ENV_GET_SAVE_DIRECTORY => {
-            unsafe { *data.cast::<*const c_char>() = f.save_dir.as_ptr() };
-            true
-        }
+    // SAFETY: `data` is what libretro.h defines for each command.
+    if let Some(answered) = unsafe { shared_setting(cmd, data) } {
+        return answered;
+    }
+    on_core_thread(|f| match cmd {
         lr::ENV_SET_PIXEL_FORMAT => {
             let format = match unsafe { *data.cast::<c_uint>() } {
                 lr::PIXEL_FORMAT_0RGB1555 => PixelFormat::Rgb1555,
@@ -332,10 +356,36 @@ unsafe extern "C" fn environment(cmd: c_uint, data: *mut c_void) -> bool {
             f.pixel_format = format;
             true
         }
+        lr::ENV_GET_AUDIO_VIDEO_ENABLE => {
+            if !data.is_null() {
+                unsafe { *data.cast::<i32>() = f.av_enable };
+            }
+            true
+        }
+        _ => false,
+    })
+    // Another thread asking for per-frame state: there is none for it.
+    .unwrap_or(false)
+}
+
+/// The commands answered from the fixed settings, on any thread; None for every other command.
+unsafe fn shared_setting(cmd: c_uint, data: *mut c_void) -> Option<bool> {
+    let settings = SETTINGS.read().ok()?;
+    let s = settings.as_ref()?;
+    Some(match cmd {
+        lr::ENV_GET_SYSTEM_DIRECTORY => {
+            // SAFETY: the core passes a `const char **`; the string lives until the core is dropped.
+            unsafe { *data.cast::<*const c_char>() = s.system_dir.as_ptr() };
+            true
+        }
+        lr::ENV_GET_SAVE_DIRECTORY => {
+            unsafe { *data.cast::<*const c_char>() = s.save_dir.as_ptr() };
+            true
+        }
         lr::ENV_GET_VARIABLE => {
             let var = unsafe { &mut *data.cast::<lr::Variable>() };
             let key = unsafe { CStr::from_ptr(var.key) };
-            match f.options.iter().find(|(k, _)| k.as_c_str() == key) {
+            match s.options.iter().find(|(k, _)| k.as_c_str() == key) {
                 Some((_, value)) => {
                     var.value = value.as_ptr();
                     true
@@ -357,18 +407,12 @@ unsafe extern "C" fn environment(cmd: c_uint, data: *mut c_void) -> bool {
             }
             true
         }
-        lr::ENV_GET_AUDIO_VIDEO_ENABLE => {
-            if !data.is_null() {
-                unsafe { *data.cast::<i32>() = f.av_enable };
-            }
-            true
-        }
         // Version 0: the core registers its options with SET_VARIABLES, which we ignore (ours are fixed).
         lr::ENV_GET_CORE_OPTIONS_VERSION => {
             unsafe { *data.cast::<c_uint>() = 0 };
             true
         }
-        _ => false,
+        _ => return None,
     })
 }
 
@@ -377,7 +421,7 @@ unsafe extern "C" fn video_refresh(data: *const c_void, width: c_uint, height: c
     if data.is_null() {
         return;
     }
-    with_frontend(|f| {
+    on_core_thread(|f| {
         let bpp = f.pixel_format.bytes_per_pixel();
         let row = width as usize * bpp;
         let pic = &mut f.picture;
@@ -395,11 +439,11 @@ unsafe extern "C" fn video_refresh(data: *const c_void, width: c_uint, height: c
 }
 
 unsafe extern "C" fn audio_sample(left: i16, right: i16) {
-    with_frontend(|f| f.audio.extend_from_slice(&[left, right]));
+    on_core_thread(|f| f.audio.extend_from_slice(&[left, right]));
 }
 
 unsafe extern "C" fn audio_sample_batch(data: *const i16, frames: usize) -> usize {
-    with_frontend(|f| {
+    on_core_thread(|f| {
         // SAFETY: the core hands `frames` interleaved stereo frames.
         f.audio.extend_from_slice(unsafe { std::slice::from_raw_parts(data, frames * 2) });
     });
@@ -409,7 +453,7 @@ unsafe extern "C" fn audio_sample_batch(data: *const i16, frames: usize) -> usiz
 unsafe extern "C" fn input_poll() {}
 
 unsafe extern "C" fn input_state(port: c_uint, device: c_uint, index: c_uint, id: c_uint) -> i16 {
-    with_frontend(|f| {
+    on_core_thread(|f| {
         let Some(pad) = f.pads.get(port as usize) else { return 0 };
         match device & 0xff {
             lr::DEVICE_JOYPAD if id == lr::DEVICE_ID_JOYPAD_MASK => pad.buttons as i16,
@@ -420,4 +464,6 @@ unsafe extern "C" fn input_state(port: c_uint, device: c_uint, index: c_uint, id
             _ => 0,
         }
     })
+    // Pads are polled from retro_run, on the core's thread; anywhere else they read as idle.
+    .unwrap_or(0)
 }

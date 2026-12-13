@@ -2,8 +2,8 @@
 // Plays an online match between N local `rewind-host` processes, standing in for the game windows
 // and for the Amity call between them, with simulated latency and loss. Fails on any desync.
 //
-//   node tools/netplay-sim.mjs --bios <file> --disc <file> [--players 2] [--seconds 20]
-//                              [--latency-ms 40] [--jitter-ms 10] [--loss 0.02] [--host <binary>]
+//   node tools/netplay-sim.mjs --bios <file> --disc <file> [--console ps1] [--players 2] [--seconds 20]
+//                              [--latency-ms 40] [--jitter-ms 10] [--loss 0.02] [--input-delay 2] [--host <binary>]
 //
 // Halfway through, seat 0 sends its machine to everyone and the match restarts from it, the
 // path a player joining mid-match or a desync repair takes.
@@ -26,6 +26,7 @@ const MIN_FPS = 50
 
 const { values: opt } = parseArgs({
   options: {
+    console: { type: 'string', default: 'ps1' },
     bios: { type: 'string' },
     disc: { type: 'string' },
     players: { type: 'string', default: '2' },
@@ -33,6 +34,7 @@ const { values: opt } = parseArgs({
     'latency-ms': { type: 'string', default: '40' },
     'jitter-ms': { type: 'string', default: '10' },
     loss: { type: 'string', default: '0.02' },
+    'input-delay': { type: 'string', default: '2' },
     host: { type: 'string', default: resolve(import.meta.dirname, '../host/target/release/rewind-host') },
   },
 })
@@ -44,7 +46,7 @@ const loss = Number(opt.loss)
 
 function startHost(seat) {
   const token = randomBytes(16).toString('hex')
-  const child = spawn(opt.host, ['serve', '--token', token, 'ps1'], { stdio: ['pipe', 'pipe', 'inherit'] })
+  const child = spawn(opt.host, ['serve', '--token', token, opt.console], { stdio: ['pipe', 'pipe', 'inherit'] })
   return new Promise((done, fail) => {
     child.once('error', fail)
     child.stdout.once('data', (chunk) => {
@@ -115,7 +117,7 @@ let matchId = 0
 function play(fromState) {
   matchId++
   for (const host of hosts) {
-    send(host, { type: 'play', matchId, players, local: [host.seat], online: true, inputDelay: 2, fromState })
+    send(host, { type: 'play', matchId, players, local: [host.seat], online: true, inputDelay: Number(opt['input-delay']), fromState })
   }
 }
 play(false)

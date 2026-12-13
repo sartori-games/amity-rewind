@@ -1,0 +1,52 @@
+Fixes the console's clock at power on from a frontend option, pcsx2_boot_time (Unix seconds).
+Games seed their randomness from the RTC, so peers that must stay in step boot with the same time.
+
+--- a/pcsx2/CDVD/CDVD.c
++++ b/pcsx2/CDVD/CDVD.c
+@@ -895,6 +895,10 @@
+ 	cdvdReadNVM(ids->console_id, getNvmLayout()->consoleId, 8);
+ 	cdvdReadNVM(ids->ilink_id, getNvmLayout()->ilinkId, 8);
+ }
++
++/* The host clock's reading at power on unless the frontend fixes it: machines that must stay in
++ * step boot with the same time, since games seed their randomness from the RTC. */
++s64 cdvdBootTime = -1;
+ 
+ void cdvdReset(void)
+ {
+@@ -916,7 +920,7 @@
+ 	{
+ 		/* CDVD internally uses GMT+9.  If you think the time's wrong, you're wrong. */
+ 		/* Set up your time zone and winter/summer in the BIOS.  No PS2 BIOS I know of features automatic DST. */
+-		const time_t utc_time  = time(NULL);
++		const time_t utc_time  = cdvdBootTime >= 0 ? (time_t)cdvdBootTime : time(NULL);
+ 		const time_t gmt9_time = (utc_time + (60 * 60 * 9));
+ 		struct tm curtime;
+ 		memset(&curtime, 0, sizeof(curtime));
+--- a/pcsx2/CDVD/CDVD.h
++++ b/pcsx2/CDVD/CDVD.h
+@@ -193,6 +193,9 @@
+ 
+ extern char DiscSerial[];
+ 
++/* Unix seconds the RTC starts from at reset; -1 reads the host clock. */
++extern s64 cdvdBootTime;
++
+ #ifdef __cplusplus
+ }
+ #endif
+--- a/libretro/main.c
++++ b/libretro/main.c
+@@ -1633,6 +1633,12 @@
+ 			}
+ 		}
+ 	}
++
++	/* A frontend that keeps machines in step (netplay) fixes the console's clock at power on. */
++	var.key = "pcsx2_boot_time";
++	if (environ_cb(RETRO_ENVIRONMENT_GET_VARIABLE, &var) && var.value)
++		cdvdBootTime = strtoll(var.value, NULL, 10);
++
+ 
+ 	var.key = "pcsx2_widescreen_hint";
+ 	if (environ_cb(RETRO_ENVIRONMENT_GET_VARIABLE, &var) && var.value)

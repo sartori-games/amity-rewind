@@ -1,5 +1,8 @@
 //! The consoles Rewind emulates. A new console plugs in as one more `Console` in `CONSOLES`:
-//! its core, the BIOS dumps it accepts, the disc formats it opens and its core options.
+//! its core, the BIOS dumps it accepts, the disc formats it opens, its core options and the
+//! netcode its machine can afford.
+
+use std::ops::RangeInclusive;
 
 /// A BIOS dump the console accepts, recognised by the MD5 of the whole file.
 /// Rewind never ships a BIOS: the player points at their own dump and it is checked against this list.
@@ -11,14 +14,41 @@ pub struct KnownBios {
     pub core_file_name: &'static str,
 }
 
+/// How a console's BIOS dump is recognised.
+pub enum BiosCheck {
+    /// One of a fixed list of dumps, by MD5.
+    Known(&'static [KnownBios]),
+    /// Any PS2 BIOS: there are hundreds of revisions, so the ROM's own directory and version
+    /// string identify it (`media::read_ps2_rom`), as PCSX2 does.
+    Ps2Rom,
+}
+
+/// How peers stay in step.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Netcode {
+    /// Predict late input, then load a saved state and replay: needs states that save, load and
+    /// replay well inside one frame.
+    Rollback,
+    /// Wait for every peer's input before running a frame, hiding latency behind input delay.
+    /// For machines whose state is too big to save every frame.
+    Lockstep,
+}
+
 pub struct Console {
     /// Stable id used on the wire and in the game window (`ps1`).
     pub id: &'static str,
     /// The core library's stem: `<stem>.dylib`, `.so` or `.dll` next to the host binary.
     pub core_stem: &'static str,
-    pub bios: &'static [KnownBios],
-    /// Exact size of every accepted dump, checked before hashing so a wrong file fails fast.
-    pub bios_bytes: u64,
+    pub bios: BiosCheck,
+    /// Sizes an accepted dump may have, checked before reading so a wrong file fails fast.
+    pub bios_bytes: RangeInclusive<u64>,
+    /// Where under the system directory the core looks for its BIOS.
+    pub bios_dir: &'static str,
+    /// The option that names the BIOS file, for cores that don't look for a fixed name.
+    pub bios_option: Option<&'static str>,
+    /// The core option that sets the console's clock at power on, for cores that read the host's
+    /// clock otherwise: every peer must boot at the same time, since games seed randomness from it.
+    pub clock_option: Option<&'static str>,
     /// Lower-case extensions the player can open; the first ones are listed first in the picker.
     pub disc_extensions: &'static [&'static str],
     /// Core options fixed for every session; rollback needs them identical on every peer.
@@ -26,6 +56,9 @@ pub struct Console {
     /// The option that turns on the four-player adapter, and its values.
     pub multitap: Option<Multitap>,
     pub max_players: usize,
+    pub netcode: Netcode,
+    /// The largest machine state or memory card a peer may send, uncompressed.
+    pub state_max_bytes: usize,
 }
 
 pub struct Multitap {
@@ -70,16 +103,69 @@ const PS1_OPTIONS: &[(&str, &str)] = &[
     ("pcsx_rearmed_show_overscan", "disabled"),
 ];
 
-pub const CONSOLES: &[Console] = &[Console {
-    id: "ps1",
-    core_stem: "pcsx_rearmed_libretro",
-    bios: PS1_BIOS,
-    bios_bytes: PS1_BIOS_BYTES,
-    disc_extensions: &["cue", "chd", "m3u", "bin"],
-    options: PS1_OPTIONS,
-    multitap: Some(Multitap { key: "pcsx_rearmed_multitap", off: "disabled", on: "port 1", players_without: 2 }),
-    max_players: 4,
-}];
+/// 4 to 8 MiB: a retail PS2 BIOS is one 32 Mbit ROM; some dumps carry more. LRPS2 lists the same range.
+const PS2_BIOS_BYTES: RangeInclusive<u64> = 4 * 1024 * 1024..=8 * 1024 * 1024;
+
+/// LRPS2 with every option that can make two machines disagree pinned: the software renderer
+/// (a GPU renderer's readbacks differ between GPUs and drivers), VU1 on the EE's thread (MTVU
+/// races it), no cheats, no game patches, no HLE shortcuts and the nominal EE clock.
+/// Fast boot skips the BIOS's intro, which also makes a match start sooner.
+const PS2_OPTIONS: &[(&str, &str)] = &[
+    ("pcsx2_renderer", "Software (SW)"),
+    ("pcsx2_fastboot", "enabled"),
+    ("pcsx2_fastcdvd", "disabled"),
+    ("pcsx2_mtvu", "disabled"),
+    ("pcsx2_ee_cycle_rate", "100% (Normal Speed)"),
+    ("pcsx2_ee_cycle_skip", "disabled"),
+    ("pcsx2_hle_emulation", "disabled"),
+    ("pcsx2_enable_cheats", "disabled"),
+    ("pcsx2_game_enhancements_hint", "disabled"),
+    ("pcsx2_uncapped_framerate_hint", "disabled"),
+    ("pcsx2_widescreen_hint", "disabled"),
+    ("pcsx2_shared_memory_cards", "enabled"),
+    ("pcsx2_use_external_gameindex", "disabled"),
+    // Every processor on its interpreter (patches/ps2/0004): LRPS2's arm64 and x86-64 recompilers
+    // compute different machines, its interpreters the same one, so a Mac and a PC stay in step.
+    ("pcsx2_portable_cpu", "enabled"),
+];
+
+/// Bytes of a PS1 state are about 4.3 MB and a card 128 KiB; 16 MiB leaves room.
+const PS1_STATE_MAX_BYTES: usize = 16 << 20;
+/// A PS2 state is about 50 MB (32 MiB of EE RAM, the GS's 4 MiB, the rest) and a card 8.25 MiB.
+const PS2_STATE_MAX_BYTES: usize = 96 << 20;
+
+pub const CONSOLES: &[Console] = &[
+    Console {
+        id: "ps1",
+        core_stem: "pcsx_rearmed_libretro",
+        bios: BiosCheck::Known(PS1_BIOS),
+        bios_bytes: PS1_BIOS_BYTES..=PS1_BIOS_BYTES,
+        bios_dir: "",
+        bios_option: None,
+        clock_option: None,
+        disc_extensions: &["cue", "chd", "m3u", "bin"],
+        options: PS1_OPTIONS,
+        multitap: Some(Multitap { key: "pcsx_rearmed_multitap", off: "disabled", on: "port 1", players_without: 2 }),
+        max_players: 4,
+        netcode: Netcode::Rollback,
+        state_max_bytes: PS1_STATE_MAX_BYTES,
+    },
+    Console {
+        id: "ps2",
+        core_stem: "pcsx2_libretro",
+        bios: BiosCheck::Ps2Rom,
+        bios_bytes: PS2_BIOS_BYTES,
+        bios_dir: "pcsx2/bios",
+        bios_option: Some("pcsx2_bios"),
+        clock_option: Some("pcsx2_boot_time"),
+        disc_extensions: &["iso", "chd", "cso", "cue", "m3u", "bin"],
+        options: PS2_OPTIONS,
+        multitap: Some(Multitap { key: "pcsx2_multitap", off: "disabled", on: "port 1", players_without: 2 }),
+        max_players: 4,
+        netcode: Netcode::Lockstep,
+        state_max_bytes: PS2_STATE_MAX_BYTES,
+    },
+];
 
 pub fn console(id: &str) -> Option<&'static Console> {
     CONSOLES.iter().find(|c| c.id == id)

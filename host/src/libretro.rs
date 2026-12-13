@@ -35,6 +35,7 @@ pub const DEVICE_INDEX_ANALOG_LEFT: c_uint = 0;
 pub const DEVICE_INDEX_ANALOG_RIGHT: c_uint = 1;
 
 pub const MEMORY_SAVE_RAM: c_uint = 0;
+pub const MEMORY_SYSTEM_RAM: c_uint = 2;
 
 #[repr(C)]
 pub struct Variable {
