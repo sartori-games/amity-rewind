@@ -52,6 +52,9 @@ if [ "$console" = ps2 ]; then
     darwin-arm64) cmake_args+=(-DCMAKE_OSX_ARCHITECTURES=arm64); lib=pcsx2_libretro.dylib ;;
     darwin-x64) cmake_args+=(-DCMAKE_OSX_ARCHITECTURES=x86_64); lib=pcsx2_libretro.dylib ;;
     linux-x64) lib=pcsx2_libretro.so ;;
+    # The interpreters and the C rasterizer only, SIMD through emscripten's SSE headers, threads on
+    # (patches/ps2/0011): a static archive build-web.sh links into the browser's rewind-host.
+    web) lib=pcsx2_libretro.a ;;
     win32-x64)
       lib=pcsx2_libretro.dll
       if [ "$(uname -s)" = Darwin ]; then
@@ -99,7 +102,9 @@ jobs="$(getconf _NPROCESSORS_ONLN 2>/dev/null || echo 4)"
 mkdir -p "$out"
 if [ "$console" = ps2 ]; then
   build="$src/build-$target"
-  cmake -S "$src" -B "$build" "${cmake_args[@]}" >/dev/null
+  configure=(cmake)
+  [ "$target" = web ] && configure=(emcmake cmake)
+  "${configure[@]}" -S "$src" -B "$build" "${cmake_args[@]}" >/dev/null
   cmake --build "$build" -j"$jobs" >/dev/null
   # The library lands in libretro/ on Apple and Windows builds, in bin/ on Linux.
   cp "$(find "$build" -name "$lib" -type f | head -n 1)" "$out/"
