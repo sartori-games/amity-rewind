@@ -3,21 +3,27 @@
 //! ```text
 //! rewind-host serve --token <hex> [console]           talk to the game window over a loopback WebSocket
 //! rewind-host bench --console ps1 --bios <file> --disc <file> [--frames N] [--warmup N] [--players N] [--dump <file>]
+//! rewind-host trace --console ps1 --bios <file> --disc <file> [--frames N] [--hash ram|state] [--from <state> --start N] [--dump <file> --dump-at N]
 //! rewind-host identify --console ps1 --bios <file> | --disc <file>
 //! ```
 
+#[cfg(not(target_os = "emscripten"))]
 mod audio;
 mod bench;
 mod consoles;
 mod core;
+mod host;
 mod libretro;
 mod machine;
 mod media;
 mod netplay;
 mod pad;
+#[cfg(not(target_os = "emscripten"))]
 mod server;
 mod store;
 mod trace;
+#[cfg(target_os = "emscripten")]
+mod web;
 mod wire;
 
 use std::collections::HashMap;
@@ -102,7 +108,13 @@ fn run() -> Result<(), String> {
                 Some(dir) => Some(trace::Shots { dir: dir.as_ref(), every: args.count("shot-every", 600)? }),
                 None => None,
             },
+            match args.get("hash") {
+                None | Some("ram") => trace::Hash::Ram,
+                Some("state") => trace::Hash::State,
+                Some(other) => return Err(format!("--hash takes ram or state, not {other}")),
+            },
         ),
+        #[cfg(not(target_os = "emscripten"))]
         "serve" => server::run(args.console()?, args.required("token")?),
         "identify" => {
             let console = args.console()?;

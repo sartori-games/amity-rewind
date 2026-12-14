@@ -32,10 +32,22 @@ pub struct Boot<'a> {
 }
 
 /// The core library shipped next to this binary.
+#[cfg(not(target_os = "emscripten"))]
 fn core_library(console: &Console) -> Result<PathBuf, String> {
     let exe = std::env::current_exe().map_err(|e| format!("locating rewind-host: {e}"))?;
     let dir = exe.parent().ok_or("rewind-host has no parent directory")?;
     Ok(dir.join(format!("{}.{}", console.core_stem, std::env::consts::DLL_EXTENSION)))
+}
+
+/// The web build carries one core, linked in (`build.rs`): any other console is refused here,
+/// before its options reach a core that doesn't know them.
+#[cfg(target_os = "emscripten")]
+fn core_library(console: &Console) -> Result<PathBuf, String> {
+    let linked = env!("REWIND_LINKED_CORE");
+    if console.core_stem != linked {
+        return Err(format!("this build runs {linked}, not {}", console.id));
+    }
+    Ok(PathBuf::from(linked))
 }
 
 impl Machine {
