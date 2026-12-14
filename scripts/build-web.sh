@@ -53,7 +53,11 @@ common=("${threaded[@]}" -sALLOW_MEMORY_GROWTH=1 -sSTACK_SIZE=1048576 -sMODULARI
 # The Worker mounts the player's files (WORKERFS) and the saves' folder (IDBFS) itself, so it needs both.
 worker=("${common[@]}" -sENVIRONMENT=worker -sINVOKE_RUN=0 -sFORCE_FILESYSTEM=1 -lworkerfs.js -lidbfs.js
   -sEXPORTED_RUNTIME_METHODS=FS,ENV,HEAPU8,HEAPU32,callMain,IDBFS,WORKERFS)
-node=("${common[@]}" -sENVIRONMENT=node -sNODERAWFS=1 -sINVOKE_RUN=0 -sEXIT_RUNTIME=1)
+# No EXIT_RUNTIME: with it the runtime ends the first time Node's event loop runs a callback for the module
+# with nothing keeping it alive, which in PS2's threaded build is the first message from a core thread once
+# a driver (tools/web-peer.mjs) returns between frames. That stops every thread, and each tick after waits
+# out the GS's one-second wedge. The command line exits itself instead.
+node=("${common[@]}" -sENVIRONMENT=node -sNODERAWFS=1 -sINVOKE_RUN=0)
 
 build() {
   local name="$1"; shift
@@ -73,8 +77,9 @@ cat >"$out/node/rewind-host" <<WRAPPER
 // The browser's rewind-host as a command line: \`rewind-host trace ...\` as the desktop's binary takes it.
 import { dirname, join } from 'node:path'
 const { default: createRewindHost } = await import(join(dirname(import.meta.filename), '$module'))
-const host = await createRewindHost({ onExit: (code) => process.exit(code) })
-process.exitCode = host.callMain(process.argv.slice(2))
+const host = await createRewindHost()
+// main's status, or the one it gave exit(); the core's threads would keep Node running otherwise.
+process.exit(host.callMain(process.argv.slice(2)))
 WRAPPER
 chmod +x "$out/node/rewind-host"
 rm "$archive"
