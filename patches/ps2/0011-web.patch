@@ -1,0 +1,731 @@
+Web: builds the core for wasm32 (emscripten) as a static archive, interpreters only, for the browser host.
+The x86 paths take wasm (SSE through -msimd128), the FPU control word is a no-op (ps2float does the PS2's
+arithmetic in integers), the memory map is the Switch 2's plain one (no fastmem, no code map), the GS draws
+through its interpreter, and wasm/NoRec.c stands in for every recompiler entry point, aborting if one is
+ever reached. Its microVU1 reserve opens the VU1 thread, as x86's does, and its microVU pipeline states
+freeze as zeros, the bytes the desktop's interpreters save, so states move between the two.
+
+diff --git a/cmake/BuildParameters.cmake b/cmake/BuildParameters.cmake
+index 30b2d30..382a22c 100644
+--- a/cmake/BuildParameters.cmake
++++ b/cmake/BuildParameters.cmake
+@@ -160,6 +160,15 @@ elseif(${PCSX2_TARGET_ARCHITECTURES} MATCHES "aarch64")
+ 	list(APPEND PCSX2_DEFS _ARCH_64=1)
+ 	set(_ARCH_64 1)
+ 	set(_M_ARM64 1)
++elseif(${PCSX2_TARGET_ARCHITECTURES} MATCHES "wasm32")
++	# A browser (emscripten): the x86 SIMD code through emscripten's SSE 4.1 headers on wasm SIMD, no
++	# code generator of any kind (the interpreters run every processor, the rasterizer interprets), and
++	# 32-bit pointers.
++	set(ARCH_FLAG "-msse4.1 -msimd128 -pthread -sSUPPORT_LONGJMP=wasm")
++	# One copy of the GS's memory, addresses wrapped by masks (what a mirrored mapping does on the
++	# desktop), and the main map in plain memory: a browser has no shared mappings to mirror with.
++	list(APPEND PCSX2_DEFS GS_DS_INTERPRET=1 GS_TEST_SINGLE_VRAM=1)
++	set(_M_WASM 1)
+ else()
+ 	message(FATAL_ERROR "Unsupported architecture: ${PCSX2_TARGET_ARCHITECTURES}")
+ endif()
+diff --git a/cmake/TargetArch.cmake b/cmake/TargetArch.cmake
+index 5decf47..0c0a43a 100644
+--- a/cmake/TargetArch.cmake
++++ b/cmake/TargetArch.cmake
+@@ -59,6 +59,8 @@ set(archdetect_c_code "
+ 	#error cmake_ARCH i386
+ #elif defined(__x86_64) || defined(__x86_64__) || defined(__amd64) || defined(_M_X64)
+ 	#error cmake_ARCH x86_64
++#elif defined(__wasm32__)
++	#error cmake_ARCH wasm32
+ #elif defined(__ia64) || defined(__ia64__) || defined(_M_IA64)
+ 	#error cmake_ARCH ia64
+ #elif defined(__ppc__) || defined(__ppc) || defined(__powerpc__) \\
+diff --git a/common/FPControl.h b/common/FPControl.h
+index 045d094..7cb9adf 100644
+--- a/common/FPControl.h
++++ b/common/FPControl.h
+@@ -21,7 +21,26 @@ enum FPRoundMode
+ 	FPROUND_COUNT
+ };
+ 
+-#if defined(_M_X86) || defined(_M_X64) || defined(_M_AMD64) || defined(__amd64__) || defined(__x86_64__) || defined(__x86_64)
++#if defined(__wasm__)
++
++/* wasm has one floating-point environment: nearest rounding, no flush to zero, no traps. The register
++ * is kept so the configuration code reads what it wrote; the PS2's own arithmetic is ps2float's, in
++ * integers, so nothing the machine computes depends on it. */
++typedef struct FPControlRegister
++{
++	u32 bitmask;
++} FPControlRegister;
++
++static PCSX2_INLINE FPControlRegister fpcr_get_current(void) { FPControlRegister r; r.bitmask = 0; return r; }
++static PCSX2_INLINE void fpcr_set_current(FPControlRegister r) { (void)r; }
++static PCSX2_INLINE FPControlRegister fpcr_default(void) { FPControlRegister r; r.bitmask = 0; return r; }
++static PCSX2_INLINE FPControlRegister fpcr_disable_exceptions(FPControlRegister r) { return r; }
++static PCSX2_INLINE enum FPRoundMode fpcr_round_mode(FPControlRegister r) { return (enum FPRoundMode)(r.bitmask & 3u); }
++static PCSX2_INLINE FPControlRegister fpcr_set_round_mode(FPControlRegister r, enum FPRoundMode mode) { r.bitmask = (r.bitmask & ~3u) | (u32)mode; return r; }
++static PCSX2_INLINE FPControlRegister fpcr_set_denormals_are_zero(FPControlRegister r, bool on) { r.bitmask = on ? (r.bitmask | 4u) : (r.bitmask & ~4u); return r; }
++static PCSX2_INLINE FPControlRegister fpcr_set_flush_to_zero(FPControlRegister r, bool on) { r.bitmask = on ? (r.bitmask | 8u) : (r.bitmask & ~8u); return r; }
++
++#elif defined(_M_X86) || defined(_M_X64) || defined(_M_AMD64) || defined(__amd64__) || defined(__x86_64__) || defined(__x86_64)
+ 
+ typedef struct FPControlRegister
+ {
+diff --git a/common/Pcsx2Defs.h b/common/Pcsx2Defs.h
+index 17dfc1e..0fe6335 100644
+--- a/common/Pcsx2Defs.h
++++ b/common/Pcsx2Defs.h
+@@ -49,7 +49,8 @@
+ /* tree so the arm64 GSVector headers can be shared. */
+ #if (defined(_M_ARM64) || defined(__aarch64__)) || defined(__aarch64__)
+ 	#define ARCH_ARM64
+-#elif defined(_M_X86) || defined(__x86_64__) || defined(__i386__)
++#elif defined(_M_X86) || defined(__x86_64__) || defined(__i386__) || defined(__wasm__)
++	/* wasm: the SSE code, through emscripten's SSE headers on wasm SIMD */
+ 	#define ARCH_X86
+ #else
+ 	#error Unsupported architecture
+diff --git a/common/SingleRegisterTypes.h b/common/SingleRegisterTypes.h
+index 645b1ab..00fbbef 100644
+--- a/common/SingleRegisterTypes.h
++++ b/common/SingleRegisterTypes.h
+@@ -27,7 +27,7 @@
+ 
+ #include <string.h>
+ 
+-#if defined(_M_X86) || defined(_M_X64) || defined(_M_AMD64) || defined(__amd64__) || defined(__x86_64__) || defined(__x86_64)
++#if defined(_M_X86) || defined(_M_X64) || defined(_M_AMD64) || defined(__amd64__) || defined(__x86_64__) || defined(__x86_64) || defined(__wasm__)
+ 
+ /* Can't stick them in structs because it breaks calling convention things, yay */
+ typedef __m128i r128;
+diff --git a/common/VectorIntrin.h b/common/VectorIntrin.h
+index b601747..da3acad 100644
+--- a/common/VectorIntrin.h
++++ b/common/VectorIntrin.h
+@@ -24,7 +24,7 @@
+ #include <intrin.h>
+ #endif
+ 
+-#if defined(_M_X86) || defined(_M_X64) || defined(_M_AMD64) || defined(__amd64__) || defined(__x86_64__) || defined(__x86_64)
++#if defined(_M_X86) || defined(_M_X64) || defined(_M_AMD64) || defined(__amd64__) || defined(__x86_64__) || defined(__x86_64) || defined(__wasm__)
+ 
+ #if defined(__AVX2__)
+ #define _M_SSE 0x501
+diff --git a/libretro/CMakeLists.txt b/libretro/CMakeLists.txt
+index 4883bb6..3811117 100644
+--- a/libretro/CMakeLists.txt
++++ b/libretro/CMakeLists.txt
+@@ -8,7 +8,12 @@ if(MSVC AND CMAKE_SIZEOF_VOID_P EQUAL 8)
+ 	enable_language(ASM_MASM)
+ endif()
+ 
+-add_library(pcsx2_libretro SHARED)
++if(EMSCRIPTEN)
++	# Linked into the browser's rewind-host, which is one wasm module.
++	add_library(pcsx2_libretro STATIC)
++else()
++	add_library(pcsx2_libretro SHARED)
++endif()
+ 
+ target_sources(pcsx2_libretro PRIVATE
+    ${CMAKE_SOURCE_DIR}/libretro/audio_queue.c
+diff --git a/libretro/libretro-common/encodings/encoding_deflate.c b/libretro/libretro-common/encodings/encoding_deflate.c
+index 1d5ae6b..c784a5d 100644
+--- a/libretro/libretro-common/encodings/encoding_deflate.c
++++ b/libretro/libretro-common/encodings/encoding_deflate.c
+@@ -145,7 +145,10 @@ static void rd_adler_blocks(uint32_t *pa, uint32_t *pb,
+  * up differently, so NMAX holds as it is. AVX-512 on x86-64 only, as the
+  * other AVX-512 paths are; clang for PlayStation and clang-cl declare
+  * the intrinsics only where the whole build has them. */
+-#  if defined(__clang__) && (defined(__SCE__) || defined(_MSC_VER))
++#  if defined(__EMSCRIPTEN__)
++     /* wasm SIMD is 128 bits wide: the SSE2 loop alone. */
++#    define RD_TARGET(t)
++#  elif defined(__clang__) && (defined(__SCE__) || defined(_MSC_VER))
+ #    if defined(__AVX2__)
+ #      define RD_ADLER_AVX2 1
+ #    endif
+diff --git a/libretro/libretro-common/include/compat/ifaddrs.h b/libretro/libretro-common/include/compat/ifaddrs.h
+index 58346ee..fca0ddd 100644
+--- a/libretro/libretro-common/include/compat/ifaddrs.h
++++ b/libretro/libretro-common/include/compat/ifaddrs.h
+@@ -51,7 +51,9 @@ struct ifaddrs
+ #define	ifa_broadaddr	ifa_dstaddr	/* broadcast address interface */
+ #endif
+ 
++#ifndef __EMSCRIPTEN__ /* musl has none, and nothing below needs it */
+ #include <sys/cdefs.h>
++#endif
+ 
+ /* C linkage, since a C++ caller -- a core's network layer, say -- must
+  * resolve these against compat_ifaddrs.c. */
+diff --git a/patch_manager/ttt/native_pose.c b/patch_manager/ttt/native_pose.c
+index 98d8958..3cae99e 100644
+--- a/patch_manager/ttt/native_pose.c
++++ b/patch_manager/ttt/native_pose.c
+@@ -8,8 +8,9 @@
+ #include "pose/generated_jp3.h"
+ #include "pose/generated_korea.h"
+ #include <math.h>
+-#if defined(__SSE2__) || defined(_M_X64) ||                                    \
+-    (defined(_M_IX86_FP) && _M_IX86_FP >= 2)
++/* Not on wasm: it has no MXCSR to save and restore, and its one rounding mode is the nearest. */
++#if (defined(__SSE2__) || defined(_M_X64) ||                                   \
++    (defined(_M_IX86_FP) && _M_IX86_FP >= 2)) && !defined(__EMSCRIPTEN__)
+ #include <emmintrin.h>
+ #define POSE_NATIVE_SSE 1
+ #endif
+diff --git a/pcsx2/CMakeLists.txt b/pcsx2/CMakeLists.txt
+index 6e14d08..49ca2eb 100644
+--- a/pcsx2/CMakeLists.txt
++++ b/pcsx2/CMakeLists.txt
+@@ -955,7 +955,11 @@ set(pcsx2ZipToolsSources)
+ set(pcsx2ZipToolsHeaders)
+ 
+ # Select the ARM64 recompilers and NEON VIF unpack sources.
+-if(NOT _M_X86 AND NOT NINTENDO_SWITCH2)
++if(_M_WASM)
++	# No recompiler: the register state and the JIT hash stub only.
++	set(pcsx2x86Sources x86/CpuState.c x86/JitHash.c wasm/NoRec.c)
++	set(pcsx2x86Headers)
++elseif(NOT _M_X86 AND NOT NINTENDO_SWITCH2)
+ 	# CpuState.c lives under x86/ but only defines the EE/IOP/FPU register
+ 	# state (cpuRegs/psxRegs/fpuRegs) that the interpreter needs too, so keep it.
+ 	# JitHash.c is portable: on non-x86 it compiles to the exported
+diff --git a/pcsx2/GS/GSVector4.h b/pcsx2/GS/GSVector4.h
+index bb32418..46affe8 100644
+--- a/pcsx2/GS/GSVector4.h
++++ b/pcsx2/GS/GSVector4.h
+@@ -215,7 +215,7 @@ public:
+ 	__forceinline GSVector4 noopt()
+ 	{
+ 		// Note: Clang is currently the only compiler that attempts to optimize vector intrinsics, if that changes in the future the implementation should be updated
+-#ifdef __clang__
++#if defined(__clang__) && !defined(__wasm__)
+ 		__asm__("":"+x"(m)::);
+ #endif
+ 		return *this;
+diff --git a/pcsx2/GS/Renderers/Common/gs_vertex.h b/pcsx2/GS/Renderers/Common/gs_vertex.h
+index 98a2aec..d8246b4 100644
+--- a/pcsx2/GS/Renderers/Common/gs_vertex.h
++++ b/pcsx2/GS/Renderers/Common/gs_vertex.h
+@@ -50,7 +50,7 @@
+ /* ------------------------------------------------------------------ */
+ 
+ #if defined(__x86_64__) || defined(_M_X64) || defined(_M_AMD64) || \
+-    defined(__i386__) || defined(_M_IX86)
++    defined(__i386__) || defined(_M_IX86) || defined(__wasm__)
+ #define GS_VERTEX_X86 1
+ #if defined(_MSC_VER)
+ #include <intrin.h>
+diff --git a/pcsx2/GS/Renderers/SW/GSDrawScanline.c b/pcsx2/GS/Renderers/SW/GSDrawScanline.c
+index 61a86c0..f008fb1 100644
+--- a/pcsx2/GS/Renderers/SW/GSDrawScanline.c
++++ b/pcsx2/GS/Renderers/SW/GSDrawScanline.c
+@@ -39,9 +39,9 @@
+ #include "common/CpuFeatures.h"
+ #include "../Common/GSCodeReserve.h"
+ #include "GSSwJit.h"
+-#endif
+ /* (the generated code's offsets, held to these structs) */
+ #include "GSSwJitLayout.h"
++#endif
+ 
+ #if _M_SSE >= 0x501
+ #include <immintrin.h>
+diff --git a/pcsx2/GS/gs_vector.h b/pcsx2/GS/gs_vector.h
+index ce9641b..6cabdb5 100644
+--- a/pcsx2/GS/gs_vector.h
++++ b/pcsx2/GS/gs_vector.h
+@@ -44,7 +44,7 @@
+ /* ------------------------------------------------------------------ */
+ 
+ #if defined(__x86_64__) || defined(_M_X64) || defined(_M_AMD64) || \
+-    defined(__i386__) || defined(_M_IX86)
++    defined(__i386__) || defined(_M_IX86) || defined(__wasm__)
+ #define GS_VEC_X86 1
+ #if defined(_MSC_VER)
+ #include <intrin.h>
+diff --git a/pcsx2/Memory.c b/pcsx2/Memory.c
+index a396d80..e8ffdd7 100644
+--- a/pcsx2/Memory.c
++++ b/pcsx2/Memory.c
+@@ -127,7 +127,7 @@ static bool place_maps_in_image(SysMainMemory* m)
+  * -------------------------------------------------------------------------- */
+ #define EE_MEMORY_RESERVE_SIZE pcsx2_page_align(sizeof(EEVM_MemoryAllocMess))
+ 
+-#if defined(__SWITCH2__)
++#if (defined(__SWITCH2__) || defined(__EMSCRIPTEN__))
+ PCSX2_STATIC_ASSERT(sizeof(EEVM_MemoryAllocMess) <= HOSTMEM_IOPMEM_OFFSET, "EE memory overlaps IOP");
+ PCSX2_STATIC_ASSERT(sizeof(IopVM_MemoryAllocMess) <= HOSTMEM_VUMEM_OFFSET - HOSTMEM_IOPMEM_OFFSET, "IOP memory overlaps VU");
+ PCSX2_STATIC_ASSERT(VU_MEMORY_RESERVE_SIZE <= HOSTMEM_BUMP_OFFSET - HOSTMEM_VUMEM_OFFSET, "VU memory overlaps bump");
+@@ -164,7 +164,7 @@ static void ee_memory_reset(void);
+  * -------------------------------------------------------------------------- */
+ bool sys_memory_init(SysMainMemory* m)
+ {
+-#if defined(__SWITCH2__)
++#if (defined(__SWITCH2__) || defined(__EMSCRIPTEN__))
+ 	if (!vmm_init(&m->main, NULL, HOSTMEM_MAIN_SIZE) || !vmm_map(&m->main, 0))
+ 	{
+ 		log_cb(RETRO_LOG_ERROR, "Could not allocate Switch 2 host memory.\n");
+@@ -190,7 +190,7 @@ bool sys_memory_init(SysMainMemory* m)
+ #endif
+ 
+ 	vmm_bump_init(&m->bump, &m->main, HOSTMEM_BUMP_OFFSET, HOSTMEM_MAIN_SIZE - HOSTMEM_BUMP_OFFSET);
+-#if defined(__SWITCH2__)
++#if (defined(__SWITCH2__) || defined(__EMSCRIPTEN__))
+ 	return vmm_is_ok(&m->main);
+ #else
+ 	return vmm_is_ok(&m->main) && vmm_is_ok(&m->code);
+diff --git a/pcsx2/Memory.h b/pcsx2/Memory.h
+index b106ea3..b520def 100644
+--- a/pcsx2/Memory.h
++++ b/pcsx2/Memory.h
+@@ -53,7 +53,7 @@
+ 
+ /* The host memory map: where each piece sits in the main and code maps. */
+ #define HOSTMEM_EEMEM_OFFSET        0x00000000 /* EE RAM backing, SPR and ROMs (less than 144MB) */
+-#if defined(__SWITCH2__)
++#if (defined(__SWITCH2__) || defined(__EMSCRIPTEN__))
+ #define HOSTMEM_IOPMEM_OFFSET       0x09000000
+ #define HOSTMEM_VUMEM_OFFSET        0x09c00000
+ #define HOSTMEM_BUMP_OFFSET         0x0a000000
+diff --git a/pcsx2/VMManager.c b/pcsx2/VMManager.c
+index d904d0a..ede85a6 100644
+--- a/pcsx2/VMManager.c
++++ b/pcsx2/VMManager.c
+@@ -1022,7 +1022,7 @@ static void InitializeCPUProviders(void)
+ 	dVifReserve(1);
+ #endif
+ 
+-#if !defined(__SWITCH2__)
++#if !(defined(__SWITCH2__) || defined(__EMSCRIPTEN__))
+ 	/* (Switch 2 has no code map: its JIT is Switch2Jit's) */
+ 	gs_code_reserve_assign(&s_vm_memory.code);
+ #endif
+@@ -1031,7 +1031,7 @@ static void InitializeCPUProviders(void)
+ 
+ static void ShutdownCPUProviders(void)
+ {
+-#if !defined(__SWITCH2__)
++#if !(defined(__SWITCH2__) || defined(__EMSCRIPTEN__))
+ 	gs_code_reserve_release();
+ #endif
+ 
+diff --git a/pcsx2/Vif_Unpack.c b/pcsx2/Vif_Unpack.c
+index 339c025..fa36a9b 100644
+--- a/pcsx2/Vif_Unpack.c
++++ b/pcsx2/Vif_Unpack.c
+@@ -491,7 +491,7 @@ static __fi void nvif_unpack_loop(int idx, bool doMode, bool isFill, const u8* d
+ 		else
+ 		{
+ 			const u32 cl3 = pcsx2_min_i(vif->cl, 3);
+-#if defined(ARCH_ARM64) || defined(__SWITCH2__)
++#if defined(ARCH_ARM64) || (defined(__SWITCH2__) || defined(__EMSCRIPTEN__))
+ 			/* nVifUpk holds the NEON kernels; it is all NULL when the
+ 			 * dynarec code region failed to map, and the C table handles
+ 			 * the same no-mode case then. */
+diff --git a/pcsx2/VirtualMemory.c b/pcsx2/VirtualMemory.c
+index 7793b87..7880fea 100644
+--- a/pcsx2/VirtualMemory.c
++++ b/pcsx2/VirtualMemory.c
+@@ -18,7 +18,7 @@
+ #include <string.h>
+ 
+ #include <retro_atomic.h>
+-#if defined(__SWITCH2__)
++#if (defined(__SWITCH2__) || defined(__EMSCRIPTEN__))
+ #include <memalign.h>
+ #endif
+ #include "common/Pcsx2Defs.h"
+@@ -47,7 +47,7 @@ bool vmm_init(VirtualMemoryManager* m, const char* file_mapping_name, size_t siz
+ 	if (!m->pageuse)
+ 		return false;
+ 
+-#if defined(__SWITCH2__)
++#if (defined(__SWITCH2__) || defined(__EMSCRIPTEN__))
+ 	(void)file_mapping_name;
+ #else
+ 	if (file_mapping_name && file_mapping_name[0])
+@@ -68,7 +68,7 @@ bool vmm_init(VirtualMemoryManager* m, const char* file_mapping_name, size_t siz
+ 
+ /* Exactly at base, or NULL. Where the kernel can refuse an occupied range
+  * outright that is one call; elsewhere the hint is checked and undone. */
+-#if !defined(__SWITCH2__)
++#if !(defined(__SWITCH2__) || defined(__EMSCRIPTEN__))
+ static u8* vmm_map_at(const VirtualMemoryManager* m, uptr base)
+ {
+ 	void* p;
+@@ -107,7 +107,7 @@ bool vmm_map(VirtualMemoryManager* m, uptr base)
+ {
+ 	if (m->baseptr || !m->pageuse)
+ 		return false;
+-#if defined(__SWITCH2__)
++#if (defined(__SWITCH2__) || defined(__EMSCRIPTEN__))
+ 	if (base)
+ 		return false;
+ 	m->baseptr = (u8*)memalign_alloc(__pagesize, m->size);
+@@ -124,7 +124,7 @@ bool vmm_map(VirtualMemoryManager* m, uptr base)
+ 
+ bool vmm_map_in_room(VirtualMemoryManager* m, uptr base)
+ {
+-#if defined(NEAR_HAVE_ROOM) && !defined(__SWITCH2__)
++#if defined(NEAR_HAVE_ROOM) && !(defined(__SWITCH2__) || defined(__EMSCRIPTEN__))
+ 	void* p;
+ 	if (m->baseptr || !m->pageuse)
+ 		return false;
+@@ -154,7 +154,7 @@ void vmm_unmap(VirtualMemoryManager* m)
+ {
+ 	if (!m->baseptr)
+ 		return;
+-#if defined(__SWITCH2__)
++#if (defined(__SWITCH2__) || defined(__EMSCRIPTEN__))
+ 	memalign_free(m->baseptr);
+ #else
+ 	if (m->in_room)
+diff --git a/pcsx2/wasm/NoRec.c b/pcsx2/wasm/NoRec.c
+new file mode 100644
+index 0000000..481e0a3
+--- /dev/null
++++ b/pcsx2/wasm/NoRec.c
+@@ -0,0 +1,341 @@
++/* The browser's build has no recompiler: the pcsx2_portable_cpu option puts every processor on its
++ * interpreter, which is what makes it compute the desktop's machine. These are the symbols the
++ * interpreters' tables and the CPU providers' setup still name. Setting up and tearing down a
++ * provider does nothing; running recompiled code cannot happen, and aborts if it ever does. */
++
++#include <stdio.h>
++#include <stdlib.h>
++#include <time.h>
++
++#include "common/Pcsx2Defs.h"
++#include "R5900.h"
++#include "R3000A.h"
++#include "VUmicro.h"
++#include "SaveState.h"
++#include "Vif.h"
++#include "Vif_Unpack.h"
++#include "MTVU.h"
++#include "microVU/microVU_Types.h"
++
++static void norec(void)
++{
++	fprintf(stderr, "pcsx2: a recompiler ran in a build without one\n");
++	abort();
++}
++
++static void nothing(void) {}
++static void nothing_clear(u32 addr, u32 size) { (void)addr; (void)size; }
++static void norec_set_start_pc(u32 pc) { (void)pc; norec(); }
++static void norec_execute(u32 cycles) { (void)cycles; norec(); }
++static s32 norec_execute_block(s32 cycles) { (void)cycles; norec(); return 0; }
++
++R5900cpu recCpu = { nothing, nothing, norec, norec, norec, norec, nothing_clear };
++R3000Acpu psxRec = { nothing, norec, norec_execute_block, nothing_clear, nothing };
++const struct VUmicroCpu vucpu_rec_vu0 = { 0, 0, nothing, norec, norec_set_start_pc, norec_execute, nothing_clear, NULL };
++const struct VUmicroCpu vucpu_rec_vu1 = { 1, 0, nothing, norec, norec_set_start_pc, norec_execute, nothing_clear, NULL };
++void vucpu_rec_vu0_reserve(void) {}
++/* microVU1's Reserve opens the VU1 thread on x86, which the interpreter runs on too. */
++void vucpu_rec_vu1_reserve(void) { mtvu_open(); }
++
++/* The microVUs' pipeline states, which a state carries: the desktop's stay zero under the
++ * interpreters, so these are the same bytes. */
++static microRegInfo lp_state_vu0, lp_state_vu1;
++
++bool vuJITFreeze(SaveStateBase *s)
++{
++	SaveState_Freeze(s, lp_state_vu0);
++	SaveState_Freeze(s, lp_state_vu1);
++	return SaveState_IsOkay(s);
++}
++
++/* VIF unpack: the interpreted loop, the one the dynarecs fall back to. */
++void dVifReserve(int idx) { (void)idx; }
++void dVifRelease(int idx) { (void)idx; }
++void dVifReset(int idx) { (void)idx; }
++void VifUnpackSSE_Init(void) {}
++void VifUnpackSSE_Destroy(void) {}
++void dvif_unpack(int idx, const u8* data, int isFill)
++{
++	_nVifUnpack(idx, data, vifXRegs.mode, isFill);
++}
++
++void vtlb_DynBackpatchLoadStore(uptr code_address, u32 code_size, u32 guest_pc, u32 guest_addr, u32 gpr_bitmask,
++	u32 fpr_bitmask, u8 address_register, u8 data_register, u8 size_in_bits, int is_signed, int is_load, int is_fpr,
++	u32 exc_site)
++{
++	norec();
++}
++
++/* libretro-common leaves it to the frontend on emscripten. */
++void retro_sleep(unsigned msec)
++{
++	struct timespec t;
++	t.tv_sec  = msec / 1000;
++	t.tv_nsec = (long)(msec % 1000) * 1000000L;
++	nanosleep(&t, NULL);
++}
++
++void recABS_S(void) { norec(); }
++void recADD(void) { norec(); }
++void recADDA_S(void) { norec(); }
++void recADDI(void) { norec(); }
++void recADDIU(void) { norec(); }
++void recADDU(void) { norec(); }
++void recADD_S(void) { norec(); }
++void recAND(void) { norec(); }
++void recANDI(void) { norec(); }
++void recBC0F(void) { norec(); }
++void recBC0FL(void) { norec(); }
++void recBC0T(void) { norec(); }
++void recBC0TL(void) { norec(); }
++void recBC1F(void) { norec(); }
++void recBC1FL(void) { norec(); }
++void recBC1T(void) { norec(); }
++void recBC1TL(void) { norec(); }
++void recBEQ(void) { norec(); }
++void recBEQL(void) { norec(); }
++void recBGEZ(void) { norec(); }
++void recBGEZAL(void) { norec(); }
++void recBGEZALL(void) { norec(); }
++void recBGEZL(void) { norec(); }
++void recBGTZ(void) { norec(); }
++void recBGTZL(void) { norec(); }
++void recBLEZ(void) { norec(); }
++void recBLEZL(void) { norec(); }
++void recBLTZ(void) { norec(); }
++void recBLTZAL(void) { norec(); }
++void recBLTZALL(void) { norec(); }
++void recBLTZL(void) { norec(); }
++void recBNE(void) { norec(); }
++void recBNEL(void) { norec(); }
++void recBREAK(void) { norec(); }
++void recCACHE(void) { norec(); }
++void recCFC1(void) { norec(); }
++void recCOP0_Unknown(void) { norec(); }
++void recCOP1_Unknown(void) { norec(); }
++void recCOP2(void) { norec(); }
++void recCTC1(void) { norec(); }
++void recCVT_S(void) { norec(); }
++void recCVT_W(void) { norec(); }
++void recC_EQ(void) { norec(); }
++void recC_F(void) { norec(); }
++void recC_LE(void) { norec(); }
++void recC_LT(void) { norec(); }
++void recDADD(void) { norec(); }
++void recDADDI(void) { norec(); }
++void recDADDIU(void) { norec(); }
++void recDADDU(void) { norec(); }
++void recDI(void) { norec(); }
++void recDIV(void) { norec(); }
++void recDIV1(void) { norec(); }
++void recDIVU(void) { norec(); }
++void recDIVU1(void) { norec(); }
++void recDIV_S(void) { norec(); }
++void recDSLL(void) { norec(); }
++void recDSLL32(void) { norec(); }
++void recDSLLV(void) { norec(); }
++void recDSRA(void) { norec(); }
++void recDSRA32(void) { norec(); }
++void recDSRAV(void) { norec(); }
++void recDSRL(void) { norec(); }
++void recDSRL32(void) { norec(); }
++void recDSRLV(void) { norec(); }
++void recDSUB(void) { norec(); }
++void recDSUBU(void) { norec(); }
++void recEI(void) { norec(); }
++void recERET(void) { norec(); }
++void recJ(void) { norec(); }
++void recJAL(void) { norec(); }
++void recJALR(void) { norec(); }
++void recJR(void) { norec(); }
++void recLB(void) { norec(); }
++void recLBU(void) { norec(); }
++void recLD(void) { norec(); }
++void recLDL(void) { norec(); }
++void recLDR(void) { norec(); }
++void recLH(void) { norec(); }
++void recLHU(void) { norec(); }
++void recLQ(void) { norec(); }
++void recLQC2(void) { norec(); }
++void recLUI(void) { norec(); }
++void recLW(void) { norec(); }
++void recLWC1(void) { norec(); }
++void recLWL(void) { norec(); }
++void recLWR(void) { norec(); }
++void recLWU(void) { norec(); }
++void recMADD(void) { norec(); }
++void recMADD1(void) { norec(); }
++void recMADDA_S(void) { norec(); }
++void recMADDU(void) { norec(); }
++void recMADDU1(void) { norec(); }
++void recMADD_S(void) { norec(); }
++void recMAX_S(void) { norec(); }
++void recMFC0(void) { norec(); }
++void recMFC1(void) { norec(); }
++void recMFHI(void) { norec(); }
++void recMFHI1(void) { norec(); }
++void recMFLO(void) { norec(); }
++void recMFLO1(void) { norec(); }
++void recMFSA(void) { norec(); }
++void recMIN_S(void) { norec(); }
++void recMMI_Unknown(void) { norec(); }
++void recMOVN(void) { norec(); }
++void recMOVZ(void) { norec(); }
++void recMOV_S(void) { norec(); }
++void recMSUBA_S(void) { norec(); }
++void recMSUB_S(void) { norec(); }
++void recMTC0(void) { norec(); }
++void recMTC1(void) { norec(); }
++void recMTHI(void) { norec(); }
++void recMTHI1(void) { norec(); }
++void recMTLO(void) { norec(); }
++void recMTLO1(void) { norec(); }
++void recMTSA(void) { norec(); }
++void recMTSAB(void) { norec(); }
++void recMTSAH(void) { norec(); }
++void recMULA_S(void) { norec(); }
++void recMULT(void) { norec(); }
++void recMULT1(void) { norec(); }
++void recMULTU(void) { norec(); }
++void recMULTU1(void) { norec(); }
++void recMUL_S(void) { norec(); }
++void recNEG_S(void) { norec(); }
++void recNOR(void) { norec(); }
++void recOR(void) { norec(); }
++void recORI(void) { norec(); }
++void recPABSH(void) { norec(); }
++void recPABSW(void) { norec(); }
++void recPADDB(void) { norec(); }
++void recPADDH(void) { norec(); }
++void recPADDSB(void) { norec(); }
++void recPADDSH(void) { norec(); }
++void recPADDSW(void) { norec(); }
++void recPADDUB(void) { norec(); }
++void recPADDUH(void) { norec(); }
++void recPADDUW(void) { norec(); }
++void recPADDW(void) { norec(); }
++void recPADSBH(void) { norec(); }
++void recPAND(void) { norec(); }
++void recPCEQB(void) { norec(); }
++void recPCEQH(void) { norec(); }
++void recPCEQW(void) { norec(); }
++void recPCGTB(void) { norec(); }
++void recPCGTH(void) { norec(); }
++void recPCGTW(void) { norec(); }
++void recPCPYH(void) { norec(); }
++void recPCPYLD(void) { norec(); }
++void recPCPYUD(void) { norec(); }
++void recPDIVBW(void) { norec(); }
++void recPDIVUW(void) { norec(); }
++void recPDIVW(void) { norec(); }
++void recPEXCH(void) { norec(); }
++void recPEXCW(void) { norec(); }
++void recPEXEH(void) { norec(); }
++void recPEXEW(void) { norec(); }
++void recPEXT5(void) { norec(); }
++void recPEXTLB(void) { norec(); }
++void recPEXTLH(void) { norec(); }
++void recPEXTLW(void) { norec(); }
++void recPEXTUB(void) { norec(); }
++void recPEXTUH(void) { norec(); }
++void recPEXTUW(void) { norec(); }
++void recPHMADH(void) { norec(); }
++void recPHMSBH(void) { norec(); }
++void recPINTEH(void) { norec(); }
++void recPINTH(void) { norec(); }
++void recPLZCW(void) { norec(); }
++void recPMADDH(void) { norec(); }
++void recPMADDUW(void) { norec(); }
++void recPMADDW(void) { norec(); }
++void recPMAXH(void) { norec(); }
++void recPMAXW(void) { norec(); }
++void recPMFHI(void) { norec(); }
++void recPMFHL(void) { norec(); }
++void recPMFLO(void) { norec(); }
++void recPMINH(void) { norec(); }
++void recPMINW(void) { norec(); }
++void recPMSUBH(void) { norec(); }
++void recPMSUBW(void) { norec(); }
++void recPMTHI(void) { norec(); }
++void recPMTHL(void) { norec(); }
++void recPMTLO(void) { norec(); }
++void recPMULTH(void) { norec(); }
++void recPMULTUW(void) { norec(); }
++void recPMULTW(void) { norec(); }
++void recPNOR(void) { norec(); }
++void recPOR(void) { norec(); }
++void recPPAC5(void) { norec(); }
++void recPPACB(void) { norec(); }
++void recPPACH(void) { norec(); }
++void recPPACW(void) { norec(); }
++void recPREF(void) { norec(); }
++void recPREVH(void) { norec(); }
++void recPROT3W(void) { norec(); }
++void recPSLLH(void) { norec(); }
++void recPSLLVW(void) { norec(); }
++void recPSLLW(void) { norec(); }
++void recPSRAH(void) { norec(); }
++void recPSRAVW(void) { norec(); }
++void recPSRAW(void) { norec(); }
++void recPSRLH(void) { norec(); }
++void recPSRLVW(void) { norec(); }
++void recPSRLW(void) { norec(); }
++void recPSUBB(void) { norec(); }
++void recPSUBH(void) { norec(); }
++void recPSUBSB(void) { norec(); }
++void recPSUBSH(void) { norec(); }
++void recPSUBSW(void) { norec(); }
++void recPSUBUB(void) { norec(); }
++void recPSUBUH(void) { norec(); }
++void recPSUBUW(void) { norec(); }
++void recPSUBW(void) { norec(); }
++void recPXOR(void) { norec(); }
++void recQFSRV(void) { norec(); }
++void recRSQRT_S(void) { norec(); }
++void recSB(void) { norec(); }
++void recSD(void) { norec(); }
++void recSDL(void) { norec(); }
++void recSDR(void) { norec(); }
++void recSH(void) { norec(); }
++void recSLL(void) { norec(); }
++void recSLLV(void) { norec(); }
++void recSLT(void) { norec(); }
++void recSLTI(void) { norec(); }
++void recSLTIU(void) { norec(); }
++void recSLTU(void) { norec(); }
++void recSQ(void) { norec(); }
++void recSQC2(void) { norec(); }
++void recSQRT_S(void) { norec(); }
++void recSRA(void) { norec(); }
++void recSRAV(void) { norec(); }
++void recSRL(void) { norec(); }
++void recSRLV(void) { norec(); }
++void recSUB(void) { norec(); }
++void recSUBA_S(void) { norec(); }
++void recSUBU(void) { norec(); }
++void recSUB_S(void) { norec(); }
++void recSW(void) { norec(); }
++void recSWC1(void) { norec(); }
++void recSWL(void) { norec(); }
++void recSWR(void) { norec(); }
++void recSYNC(void) { norec(); }
++void recSYSCALL(void) { norec(); }
++void recTEQ(void) { norec(); }
++void recTEQI(void) { norec(); }
++void recTGE(void) { norec(); }
++void recTGEI(void) { norec(); }
++void recTGEIU(void) { norec(); }
++void recTGEU(void) { norec(); }
++void recTLBP(void) { norec(); }
++void recTLBR(void) { norec(); }
++void recTLBWI(void) { norec(); }
++void recTLBWR(void) { norec(); }
++void recTLT(void) { norec(); }
++void recTLTI(void) { norec(); }
++void recTLTIU(void) { norec(); }
++void recTLTU(void) { norec(); }
++void recTNE(void) { norec(); }
++void recTNEI(void) { norec(); }
++void recUnknown(void) { norec(); }
++void recXOR(void) { norec(); }
++void recXORI(void) { norec(); }

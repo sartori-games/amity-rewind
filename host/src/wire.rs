@@ -16,6 +16,9 @@ pub const TAG_PAD: u8 = 1;
 pub const TAG_NET: u8 = 2;
 pub const TAG_STATE: u8 = 3;
 pub const TAG_PICTURE: u8 = 4;
+/// Sound, host to window, for the browser's build only: the desktop's helper plays its own (`audio.rs`).
+#[cfg(any(target_os = "emscripten", test))]
+pub const TAG_SOUND: u8 = 5;
 
 #[derive(Debug, Deserialize)]
 #[serde(tag = "type", rename_all = "kebab-case")]
@@ -101,6 +104,18 @@ pub fn picture_message(width: u32, height: u32, format: u8, pixels: &[u8]) -> Ve
     out
 }
 
+/// `[TAG_SOUND][rate u32][interleaved stereo i16 samples]`, little-endian.
+#[cfg(any(target_os = "emscripten", test))]
+pub fn sound_message(rate: f64, samples: &[i16]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(5 + samples.len() * 2);
+    out.push(TAG_SOUND);
+    out.extend_from_slice(&(rate.round() as u32).to_le_bytes());
+    for sample in samples {
+        out.extend_from_slice(&sample.to_le_bytes());
+    }
+    out
+}
+
 /// A machine as peers exchange it: the core's state and the memory card, each LZ4-compressed.
 /// `[magic][state lz4 with size][card lz4 with size]`, the lengths as u32 before each part.
 const STATE_MAGIC: &[u8; 4] = b"RWS1";
@@ -146,6 +161,12 @@ mod tests {
 
     /// The PS1's cap, for tests that need one.
     const STATE_MAX_BYTES: usize = 16 << 20;
+
+    #[test]
+    fn sound_carries_its_rate_and_samples_little_endian() {
+        let message = sound_message(44_100.0, &[1, -2]);
+        assert_eq!(message, [TAG_SOUND, 0x44, 0xac, 0, 0, 1, 0, 0xfe, 0xff]);
+    }
 
     #[test]
     fn a_state_survives_the_trip() {
