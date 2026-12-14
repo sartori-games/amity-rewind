@@ -15,7 +15,7 @@
 import { spawn } from 'node:child_process'
 import { Worker } from 'node:worker_threads'
 import { randomBytes } from 'node:crypto'
-import { mkdtempSync } from 'node:fs'
+import { existsSync, mkdtempSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
@@ -102,7 +102,9 @@ const isWebSeat = (seat) => (opt['web-at'] === 'first' ? seat < webSeats : seat 
 
 /// A browser's peer: the web build in a worker thread (web-peer.mjs), behind a WebSocket's face.
 function startWebHost(seat) {
-  const module = pathToFileURL(join(resolve(opt.web), 'rewind-host.js')).href
+  // build-web.sh names a threaded build's module rewind_host.js (PS2's), any other rewind-host.js.
+  const dir = resolve(opt.web)
+  const module = pathToFileURL(join(dir, existsSync(join(dir, 'rewind_host.js')) ? 'rewind_host.js' : 'rewind-host.js')).href
   const worker = new Worker(new URL('./web-peer.mjs', import.meta.url), { workerData: { module, console: opt.console } })
   const socket = {
     readyState: WebSocket.OPEN,
