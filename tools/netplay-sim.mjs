@@ -4,7 +4,7 @@
 //
 //   node tools/netplay-sim.mjs --bios <file> --disc <file> [--console ps1] [--players 2] [--seconds 20]
 //                              [--latency-ms 40] [--jitter-ms 10] [--loss 0.02] [--input-delay 2] [--host <binary>]
-//                              [--web-seats 1 --web <dist/web-ps1/node>]
+//                              [--web-seats 1 --web <dist/web-ps1/node>] [--min-fps 50]
 //
 // `--web-seats N` puts the browser's build (scripts/build-web.sh) in the last N seats, so a match between
 // the desktop's helper and the browser's runs here exactly as it would between a desktop and a browser.
@@ -28,7 +28,8 @@ const TAG_STATE = 3
 const PAD_CHANGE_MS = 50
 /// Below this the match is not keeping real time. The average includes the restart halfway,
 /// whose resynchronisation (a few round trips) holds every seat for about half a second.
-const MIN_FPS = 50
+/// `--min-fps` lowers it for a build that is known not to: PS2 on the browser's interpreters.
+const DEFAULT_MIN_FPS = 50
 
 const { values: opt } = parseArgs({
   options: {
@@ -46,6 +47,7 @@ const { values: opt } = parseArgs({
     // Which end of the table the browser's seats take: `last`, or `first` (seat 0 then owns the card and the restart state).
     'web-at': { type: 'string', default: 'last' },
     web: { type: 'string', default: resolve(import.meta.dirname, '../dist/web-ps1/node') },
+    'min-fps': { type: 'string', default: String(DEFAULT_MIN_FPS) },
   },
 })
 if (!opt.bios || !opt.disc) throw new Error('--bios and --disc are required')
@@ -54,6 +56,7 @@ const latency = Number(opt['latency-ms'])
 const jitter = Number(opt['jitter-ms'])
 const loss = Number(opt.loss)
 const webSeats = Number(opt['web-seats'])
+const minFps = Number(opt['min-fps'])
 
 function receive(host, data) {
   if (typeof data === 'string') {
@@ -188,7 +191,7 @@ for (const [seat, series] of stats.entries()) {
   const stalled = steady.reduce((sum, s) => sum + s.stalledFrames, 0)
   const kind = hosts[seat].web ? 'web' : 'desktop'
   console.log(`seat ${seat} (${kind}): ${fps.toFixed(1)} fps, rollback up to ${rollback} frames, ${stalled} stalled frames`)
-  if (fps < MIN_FPS) failures.push(`seat ${seat}: ${fps.toFixed(1)} fps`)
+  if (fps < minFps) failures.push(`seat ${seat}: ${fps.toFixed(1)} fps`)
 }
 if (failures.length > 0) {
   console.error(failures.join('\n'))
