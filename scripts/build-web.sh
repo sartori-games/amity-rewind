@@ -27,7 +27,9 @@ archive="$("$root/scripts/build-core.sh" "$console" web "$out")"
 common=(-sALLOW_MEMORY_GROWTH=1 -sSTACK_SIZE=1048576 -sMODULARIZE=1 -sEXPORT_ES6=1 -sEXPORT_NAME=createRewindHost
   -sEXPORTED_FUNCTIONS=_main,_rewind_open,_rewind_inbox,_rewind_text,_rewind_binary,_rewind_frame_ms,_rewind_tick,_rewind_flush_card,_rewind_is_open,_rewind_next,_malloc,_free
   -sEXPORTED_RUNTIME_METHODS=FS,ENV,HEAPU8,HEAPU32,callMain)
-worker=("${common[@]}" -sENVIRONMENT=worker -sINVOKE_RUN=0 -sFORCE_FILESYSTEM=1 -lworkerfs.js -lidbfs.js)
+# The Worker mounts the player's files (WORKERFS) and the saves' folder (IDBFS) itself, so it needs both.
+worker=("${common[@]}" -sENVIRONMENT=worker -sINVOKE_RUN=0 -sFORCE_FILESYSTEM=1 -lworkerfs.js -lidbfs.js
+  -sEXPORTED_RUNTIME_METHODS=FS,ENV,HEAPU8,HEAPU32,callMain,IDBFS,WORKERFS)
 node=("${common[@]}" -sENVIRONMENT=node -sNODERAWFS=1 -sINVOKE_RUN=0 -sEXIT_RUNTIME=1)
 
 build() {
