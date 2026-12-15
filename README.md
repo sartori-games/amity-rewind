@@ -57,6 +57,33 @@ network and fails on any desync. A homebrew program (a PS-EXE) works as the disc
 On an Apple M-series machine a PS1 frame takes about 1.1 ms (interpreter), a save or load about
 0.07 ms, a state 4.3 MB: a rollback of 8 frames fits inside one 60 Hz frame.
 
+## In the browser
+
+The same `rewind-host`, compiled to WebAssembly, runs in a Worker of a browser's game window. It is the
+same code down to the core: PCSX-ReARMed at the same commit with the same patches, the same session
+(`host/src/host.rs`) and the same GGRS (vendored for the emscripten target, `host/vendor/ggrs/REWIND.md`).
+Only the edges differ: the desktop's helper talks over a loopback WebSocket and plays its own sound
+(`server.rs`, `audio.rs`); the browser's build hands its messages and sound to the Worker (`web.rs`).
+A browser and a desktop therefore play the same match, peer to peer.
+
+```bash
+brew install emscripten && rustup target add wasm32-unknown-emscripten
+scripts/build-web.sh ps1                  # dist/web-ps1/{worker,node}
+scripts/parity.sh <desktop build> dist/web-ps1/node --console ps1 --bios <your bios> --disc <your disc> --frames 3600 --hash state
+node tools/netplay-sim.mjs --bios <your bios> --disc <your disc> --players 4 --web-seats 2 --web dist/web-ps1/node
+```
+
+`--hash state` compares the whole machine every frame (video memory, sound chip and coprocessors as
+well as RAM), and `--from`/`--dump-at` resume one build from the other's state: a browser joining a
+desktop's match mid-way loads the desktop's state. `--web-seats` seats the browser's build in a match
+against desktop helpers, the way a game window's Worker drives it (`tools/web-peer.mjs`).
+
+Measured on an Apple M5 (2026-12-14), four homebrew programs (PeterLemon/PSX: PSXNICCC, Cube, an MDEC
+and a GPU test), 4 players: the desktop's arm64 build and the browser's build identical for 3600
+frames, the state dumped at frame 1800 equal byte for byte and resumed across in both directions for
+1800 more; online, 2 desktops and 2 browsers at 60±20 ms and 3 % loss, no desync. A PS1 frame takes
+about 3.9 ms in the browser's build (1.3 ms native).
+
 ## The PS2 determinism lab
 
 Every PS2 in a match must compute the same machine, a Mac's arm64 and a PC's x86-64 alike. The

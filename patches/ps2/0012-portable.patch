@@ -1,0 +1,186 @@
+Portable states: one layout on every target. Fields a state saves whole that were pointers or size_t (the GIF
+paths' buffer, the PS1 CD's transfer cursor, the SPU2's voice cache and DMA pointers, SIO2's counters) are 8 bytes
+everywhere, so a 64-bit desktop's state loads in 32-bit wasm and back; a state holds no host address. On 64-bit
+targets the layout and the machine are unchanged.
+
+diff --git a/pcsx2/CDVD/Ps1CD.c b/pcsx2/CDVD/Ps1CD.c
+index 4643a64..336d16d 100644
+--- a/pcsx2/CDVD/Ps1CD.c
++++ b/pcsx2/CDVD/Ps1CD.c
+@@ -1045,9 +1045,8 @@ bool cdrFreeze(SaveStateBase *s)
+ 	 * rather than believed. */
+ 	if (SaveState_IsSaving(s))
+ 	{
+-		saved_transfer = cdr.pTransfer;
+-		cdr.pTransfer  = (u8 *)(uintptr_t)(saved_transfer
+-			? (size_t)(saved_transfer - cdr.Transfer) : 0);
++		saved_transfer    = cdr.pTransfer;
++		cdr.pTransferSlot = saved_transfer ? (u64)(saved_transfer - cdr.Transfer) : 0;
+ 	}
+ 
+ 	SaveState_Freeze(s, cdr);
+@@ -1056,7 +1055,7 @@ bool cdrFreeze(SaveStateBase *s)
+ 		cdr.pTransfer = saved_transfer;
+ 	else
+ 	{
+-		size_t off = (size_t)(uintptr_t)cdr.pTransfer;
++		u64 off = cdr.pTransferSlot;
+ 
+ 		if (off > sizeof(cdr.Transfer))
+ 			off = 0;
+diff --git a/pcsx2/CDVD/Ps1CD.h b/pcsx2/CDVD/Ps1CD.h
+index a46c21b..d1fb5a2 100644
+--- a/pcsx2/CDVD/Ps1CD.h
++++ b/pcsx2/CDVD/Ps1CD.h
+@@ -50,7 +50,11 @@ typedef struct cdrStruct
+ 	u8 StatP;
+ 
+ 	u8 Transfer[2352];
+-	u8* pTransfer;
++	union
++	{
++		u8* pTransfer;
++		u64 pTransferSlot; /* 8 bytes on every target, and the state's offset into Transfer (cdrFreeze) */
++	};
+ 
+ 	u8 Prev[4];
+ 	u8 Param[8];
+diff --git a/pcsx2/Gif_Unit.c b/pcsx2/Gif_Unit.c
+index 09ecd85..c575153 100644
+--- a/pcsx2/Gif_Unit.c
++++ b/pcsx2/Gif_Unit.c
+@@ -1005,6 +1005,7 @@ static bool gif_path_save(SaveStateBase* s, Gif_Path* path)
+ 	saved.curSize       = path->curSize - offset;
+ 	saved.curOffset     = path->gsPack.size;
+ 	saved.gsPack.offset = 0;
++	saved.bufferSlot    = 0; /* a state holds no host address: the load keeps its own buffer */
+ 	SaveState_Freeze(s, path->mtvu.fakePackets);
+ 	SaveState_FreezeMem(s, &saved, sizeof(saved) - sizeof(saved.mtvu));
+ 	SaveState_FreezeMem(s, path->buffer + offset, saved.curSize);
+diff --git a/pcsx2/Gif_Unit.h b/pcsx2/Gif_Unit.h
+index 2902103..270d4ae 100644
+--- a/pcsx2/Gif_Unit.h
++++ b/pcsx2/Gif_Unit.h
+@@ -137,7 +137,11 @@ PCSX2_ALIGN(64) extern Gif_Path_ReadAmount gifPathReadAmount[3];
+ typedef struct Gif_Path
+ {
+ 	retro_atomic_int_t readAmount; /* Always zero, for the saved state's layout: see gifPathReadAmount */
+-	u8* buffer;                    /* Path packet buffer */
++	union
++	{
++		u8* buffer;                /* Path packet buffer */
++		u64 bufferSlot;            /* 8 bytes on every target: the struct is saved whole, one layout for all */
++	};
+ 	u32 buffSize;                  /* Full size of buffer */
+ 	u32 buffLimit;                 /* Cut off limit to wrap around */
+ 	u32 curSize;                   /* Used buffer in bytes */
+diff --git a/pcsx2/SPU2/defs.h b/pcsx2/SPU2/defs.h
+index d17b802..c4e1247 100644
+--- a/pcsx2/SPU2/defs.h
++++ b/pcsx2/SPU2/defs.h
+@@ -281,7 +281,11 @@ void ADSR_UpdateCache(V_ADSR *v);
+ typedef struct V_Voice
+ {
+ 	V_ADSR ADSR;        /* 56 bytes: Phase(+52) checked first for stopped-voice early exit */
+-	s16* SBuffer;        /* ADPCM cache entry pointer */
++	union
++	{
++		s16* SBuffer;    /* ADPCM cache entry pointer */
++		u64 SBufferSlot; /* 8 bytes on every target: a state has one layout */
++	};
+ 
+ 	/* --- Cache line 1: per-sample mixer fields --- */
+ 
+@@ -422,8 +426,17 @@ typedef struct V_Core
+ 	u32 AutoDmaFree;
+ 
+ 	/* old dma only */
+-	u16* DMAPtr;
+-	u16* DMARPtr; /* Mem pointer for DMA Reads */
++	/* Each 8 bytes on every target; a state carries the IOP RAM offset in the slot. */
++	union
++	{
++		u16* DMAPtr;
++		u64 DMAPtrSlot;
++	};
++	union
++	{
++		u16* DMARPtr; /* Mem pointer for DMA Reads */
++		u64 DMARPtrSlot;
++	};
+ 	u32 ReadSize;
+ 	bool IsDMARead;
+ 
+diff --git a/pcsx2/SPU2/spu2freeze.c b/pcsx2/SPU2/spu2freeze.c
+index 9582348..e74d69a 100644
+--- a/pcsx2/SPU2/spu2freeze.c
++++ b/pcsx2/SPU2/spu2freeze.c
+@@ -78,14 +78,17 @@ static_assert(alignof(struct SPU2Savestate_DataBlock) == SPU2_SAVE_ALIGN,
+ 	SPU2_AT(next) - SPU2_AT(field) - sizeof(((struct SPU2Savestate_DataBlock *)0)->field))
+ 
+ /* A DMA pointer as an offset into IOP memory, -1 for none; and back. */
+-static u16 *spu2_ptr_to_offset(const u16 *p)
++/* What a state carries for no pointer: all ones, which is no offset into IOP RAM. */
++#define SPU2_NO_OFFSET UINT64_MAX
++
++static u64 spu2_ptr_to_offset(const u16 *p)
+ {
+-	return p ? (u16 *)(uintptr_t)((const u8 *)p - &iopMem->Main[0]) : (u16 *)(uintptr_t)-1;
++	return p ? (u64)((const u8 *)p - &iopMem->Main[0]) : SPU2_NO_OFFSET;
+ }
+ 
+-static u16 *spu2_offset_to_ptr(const u16 *x)
++static u16 *spu2_offset_to_ptr(u64 x)
+ {
+-	return (x == (const u16 *)(uintptr_t)-1) ? NULL : (u16 *)(&iopMem->Main[0] + (size_t)(uintptr_t)x);
++	return x == SPU2_NO_OFFSET ? NULL : (u16 *)(&iopMem->Main[0] + x);
+ }
+ 
+ void SPU2Savestate_FreezeIt(struct SPU2Savestate_DataBlock *spud)
+@@ -108,9 +111,9 @@ void SPU2Savestate_FreezeIt(struct SPU2Savestate_DataBlock *spud)
+ 	for (i = 0; i < 2; i++)
+ 	{
+ 		u8 *core      = b + SPU2_AT(Cores) + i * sizeof(V_Core);
+-		u16 *dma      = spu2_ptr_to_offset(Cores[i].DMAPtr);
+-		u16 *dmar     = spu2_ptr_to_offset(Cores[i].DMARPtr);
+-		s16 *none     = NULL;
++		u64 dma       = spu2_ptr_to_offset(Cores[i].DMAPtr);
++		u64 dmar      = spu2_ptr_to_offset(Cores[i].DMARPtr);
++		u64 none      = 0;
+ 		u32 v;
+ 		memcpy(core + offsetof(V_Core, DMAPtr),  &dma,  sizeof(dma));
+ 		memcpy(core + offsetof(V_Core, DMARPtr), &dmar, sizeof(dmar));
+@@ -177,8 +180,8 @@ s32 SPU2Savestate_ThawIt(struct SPU2Savestate_DataBlock *spud)
+ 	SPU2_GET(Cores, b, Cores);
+ 	for (i = 0; i < 2; i++)
+ 	{
+-		Cores[i].DMAPtr  = spu2_offset_to_ptr(Cores[i].DMAPtr);
+-		Cores[i].DMARPtr = spu2_offset_to_ptr(Cores[i].DMARPtr);
++		Cores[i].DMAPtr  = spu2_offset_to_ptr(Cores[i].DMAPtrSlot);
++		Cores[i].DMARPtr = spu2_offset_to_ptr(Cores[i].DMARPtrSlot);
+ 	}
+ 
+ 	SPU2_GET(&Spdif, b, Spdif);
+diff --git a/pcsx2/Sio.h b/pcsx2/Sio.h
+index f2b373e..365e865 100644
+--- a/pcsx2/Sio.h
++++ b/pcsx2/Sio.h
+@@ -94,12 +94,14 @@ typedef struct Sio2
+ 	/* Where in SEND3, the 16 command descriptors (port and length), the
+ 	 * transfer is. */
+ 	bool send3Read;
+-	size_t send3Position;
+-	size_t commandLength;
+-	size_t processedLength;
++	/* u64, not size_t: the struct is saved whole, and a state has one
++	 * layout on every target, 32-bit wasm's included. */
++	u64 send3Position;
++	u64 commandLength;
++	u64 processedLength;
+ 	/* One DMA11/DMA12 block's size: psxDma11 sets it before its writes,
+ 	 * a SEND3 write clears it so a direct write does not count by it. */
+-	size_t dmaBlockSize;
++	u64 dmaBlockSize;
+ 	bool send3Complete;
+ } Sio2;
+ 

@@ -1,0 +1,406 @@
+Host float rounding on wasm. The EFU's ESADD, ERSADD, ELENG, ERLENG, ESUM, EATAN* and ESIN and the EE's CVT.S
+compute in host float, and the desktop runs them under the EE's or the VU's control register (round toward zero,
+denormals flushed). wasm has no such register and rounds to nearest, so the browser's machine drifted from the
+desktop's by an ULP (GTA LCS, frame 1003). On wasm the register is kept per thread and those operations round in
+software to the mode it holds (pcsx2/HostFloatRounding.h); everywhere else they are the plain operators.
+
+diff --git a/common/FPControl.h b/common/FPControl.h
+index 7cb9adf..b9a220c 100644
+--- a/common/FPControl.h
++++ b/common/FPControl.h
+@@ -24,21 +24,30 @@ enum FPRoundMode
+ #if defined(__wasm__)
+ 
+ /* wasm has one floating-point environment: nearest rounding, no flush to zero, no traps. The register
+- * is kept so the configuration code reads what it wrote; the PS2's own arithmetic is ps2float's, in
+- * integers, so nothing the machine computes depends on it. */
++ * is kept per thread, as the hardware's is, so the configuration code reads what it wrote and the few
++ * host-float instructions round the way the desktop's register would make them (pcsx2/HostFloatRounding.h); the
++ * rest of the PS2's arithmetic is ps2float's, in integers, and never reads it. */
+ typedef struct FPControlRegister
+ {
+ 	u32 bitmask;
+ } FPControlRegister;
+ 
+-static PCSX2_INLINE FPControlRegister fpcr_get_current(void) { FPControlRegister r; r.bitmask = 0; return r; }
+-static PCSX2_INLINE void fpcr_set_current(FPControlRegister r) { (void)r; }
++/* Defined in Pcsx2Config.c. */
++#ifdef __cplusplus
++extern "C" PCSX2_THREAD_LOCAL u32 wasm_fpcr_bitmask;
++#else
++extern PCSX2_THREAD_LOCAL u32 wasm_fpcr_bitmask;
++#endif
++
++static PCSX2_INLINE FPControlRegister fpcr_get_current(void) { FPControlRegister r; r.bitmask = wasm_fpcr_bitmask; return r; }
++static PCSX2_INLINE void fpcr_set_current(FPControlRegister r) { wasm_fpcr_bitmask = r.bitmask; }
+ static PCSX2_INLINE FPControlRegister fpcr_default(void) { FPControlRegister r; r.bitmask = 0; return r; }
+ static PCSX2_INLINE FPControlRegister fpcr_disable_exceptions(FPControlRegister r) { return r; }
+ static PCSX2_INLINE enum FPRoundMode fpcr_round_mode(FPControlRegister r) { return (enum FPRoundMode)(r.bitmask & 3u); }
+ static PCSX2_INLINE FPControlRegister fpcr_set_round_mode(FPControlRegister r, enum FPRoundMode mode) { r.bitmask = (r.bitmask & ~3u) | (u32)mode; return r; }
+ static PCSX2_INLINE FPControlRegister fpcr_set_denormals_are_zero(FPControlRegister r, bool on) { r.bitmask = on ? (r.bitmask | 4u) : (r.bitmask & ~4u); return r; }
+ static PCSX2_INLINE FPControlRegister fpcr_set_flush_to_zero(FPControlRegister r, bool on) { r.bitmask = on ? (r.bitmask | 8u) : (r.bitmask & ~8u); return r; }
++static PCSX2_INLINE bool fpcr_flushes_to_zero(FPControlRegister r) { return (r.bitmask & 8u) != 0; }
+ 
+ #elif defined(_M_X86) || defined(_M_X64) || defined(_M_AMD64) || defined(__amd64__) || defined(__x86_64__) || defined(__x86_64)
+ 
+diff --git a/pcsx2/FPU.c b/pcsx2/FPU.c
+index 44fd231..639fc19 100644
+--- a/pcsx2/FPU.c
++++ b/pcsx2/FPU.c
+@@ -15,6 +15,9 @@
+ 
+ #include "Common.h"
+ #include "ps2float.h"
++#if defined(__wasm__)
++#include "HostFloatRounding.h"
++#endif
+ 
+ /* Helper Macros */
+ 
+@@ -305,7 +308,13 @@ void intCTC1(void) {
+ }
+ 
+ void intCVT_S(void) {
++#if defined(__wasm__)
++	/* A word past 2^24 rounds, and the EE's control register says which way (HostFloatRounding.h). */
++	const FPControlRegister fpcr = fpcr_get_current();
++	_FdValf_ = hfr_to_float((double)_FsValSl_, 0, fpcr_round_mode(fpcr), fpcr_flushes_to_zero(fpcr));
++#else
+ 	_FdValf_ = (float)_FsValSl_;
++#endif
+ 	_FdValf_ = fpuDouble(_FdValUl_);
+ }
+ 
+diff --git a/pcsx2/HostFloatRounding.h b/pcsx2/HostFloatRounding.h
+new file mode 100644
+index 0000000..46ad9e1
+--- /dev/null
++++ b/pcsx2/HostFloatRounding.h
+@@ -0,0 +1,140 @@
++/* Host float arithmetic under a rounding mode wasm does not have.
++ *
++ * A few instructions compute in host float and double rather than in ps2float's integers: the EFU's
++ * ESADD, ERSADD, ELENG, ERLENG, ESUM, EATAN* and ESIN, and the EE's CVT.S. The desktop runs them with
++ * the EE's or the VU's control register live, by default rounding toward zero with denormals flushed
++ * (fpcr_emu_default). wasm rounds to nearest and has no control register, so the browser's machine
++ * would drift from the desktop's by an ULP the first time a game ran one of them. Here each operation
++ * is computed exactly, as a rounded value and the sign of its error (TwoSum, an exact product, a
++ * correctly rounded quotient or root), and then stepped one ULP the way the requested mode rounds.
++ * Measured against an M-series Mac's FPCR set to the VU's register: every one of 2.5 million random
++ * inputs per instruction, cancellations included, gave the same bits.
++ *
++ * Only built for wasm; everywhere else the plain operators run under the real register. */
++
++#ifndef PCSX2_HOST_FLOAT_ROUNDING_H
++#define PCSX2_HOST_FLOAT_ROUNDING_H
++
++#include "common/FPControl.h"
++
++#include <math.h>
++#include <float.h>
++
++/* Where the exact value lies from r, which it was rounded to nearest from: hi + lo is exact, and hi is
++ * the nearest double to it. -1 below, 1 above, 0 on it. */
++static PCSX2_INLINE int hfr_side(double hi, double lo, double r)
++{
++	if (hi != r)
++		return hi > r ? 1 : -1;
++	return lo > 0 ? 1 : lo < 0 ? -1 : 0;
++}
++
++static PCSX2_INLINE double hfr_step_double(double r, int side, enum FPRoundMode mode)
++{
++	if (side == 0)
++		return r;
++	switch (mode)
++	{
++		case FPROUND_CHOP:
++			return r != 0 && (side > 0) != (r > 0) ? nextafter(r, 0.0) : r;
++		case FPROUND_NEGATIVE_INFINITY:
++			return side < 0 ? nextafter(r, -INFINITY) : r;
++		case FPROUND_POSITIVE_INFINITY:
++			return side > 0 ? nextafter(r, INFINITY) : r;
++		default:
++			return r;
++	}
++}
++
++/* hi + lo exact, hi its nearest double: the float the mode rounds it to, with the flush to zero the
++ * VU's register also asks for. */
++static PCSX2_INLINE float hfr_to_float(double hi, double lo, enum FPRoundMode mode, bool ftz)
++{
++	float f = (float)hi;
++	const int side = hfr_side(hi, lo, (double)f);
++	if (side != 0)
++	{
++		switch (mode)
++		{
++			case FPROUND_CHOP:
++				if (f != 0 && (side > 0) != (f > 0))
++					f = nextafterf(f, 0.0f);
++				break;
++			case FPROUND_NEGATIVE_INFINITY:
++				if (side < 0)
++					f = nextafterf(f, -INFINITY);
++				break;
++			case FPROUND_POSITIVE_INFINITY:
++				if (side > 0)
++					f = nextafterf(f, INFINITY);
++				break;
++			default:
++				break;
++		}
++	}
++	if (ftz && f != 0 && fabsf(f) < FLT_MIN)
++		f = copysignf(0.0f, f);
++	return f;
++}
++
++/* Two floats' product is exact in double. */
++static PCSX2_INLINE float hfr_mulf(float a, float b, enum FPRoundMode mode, bool ftz)
++{
++	return hfr_to_float((double)a * (double)b, 0, mode, ftz);
++}
++
++static PCSX2_INLINE float hfr_addf(float a, float b, enum FPRoundMode mode, bool ftz)
++{
++	const double s = (double)a + (double)b;
++	const double bb = s - a;
++	return hfr_to_float(s, (a - (s - bb)) + (b - bb), mode, ftz);
++}
++
++/* A quotient or a root of floats that lands on a float in double is that float exactly: the nearest a
++ * non-exact one comes to a float is about 2^-48 of it, far outside a double's half ULP. So the double,
++ * rounded to nearest, carries the error's sign on its own, and a double step on the way changes nothing
++ * under a directed mode. */
++static PCSX2_INLINE float hfr_divf(float a, float b, enum FPRoundMode mode, bool ftz)
++{
++	return hfr_to_float((double)a / (double)b, 0, mode, ftz);
++}
++
++static PCSX2_INLINE float hfr_sqrtf(float a, enum FPRoundMode mode, bool ftz)
++{
++	return hfr_to_float(sqrt((double)a), 0, mode, ftz);
++}
++
++/* Doubles, for ESIN's polynomial. */
++static PCSX2_INLINE double hfr_mul(double a, double b, enum FPRoundMode mode)
++{
++	const double p = a * b;
++	return hfr_step_double(p, hfr_side(p, fma(a, b, -p), p), mode);
++}
++
++static PCSX2_INLINE double hfr_add(double a, double b, enum FPRoundMode mode)
++{
++	const double s = a + b;
++	const double bb = s - a;
++	return hfr_step_double(s, hfr_side(s, (a - (s - bb)) + (b - bb), s), mode);
++}
++
++/* x to the n as libm's pow() would give it under the mode if it rounded exactly: the power as a
++ * double-double (an error far below the result's ULP), then one directed rounding. macOS's pow() under
++ * chop agrees on 98% of ESIN's terms, and over 2.5 million inputs the term an ULP apart never moved
++ * ESIN's float. */
++static PCSX2_INLINE double hfr_pown(double x, int n, enum FPRoundMode mode)
++{
++	double hi = x, lo = 0;
++	int i;
++	for (i = 1; i < n; i++)
++	{
++		const double p = hi * x;
++		const double e = fma(hi, x, -p) + lo * x;
++		const double s = p + e;
++		lo = e - (s - p);
++		hi = s;
++	}
++	return hfr_step_double(hi, hfr_side(hi, lo, hi), mode);
++}
++
++#endif
+diff --git a/pcsx2/Pcsx2Config.c b/pcsx2/Pcsx2Config.c
+index 1417aaf..f75f594 100644
+--- a/pcsx2/Pcsx2Config.c
++++ b/pcsx2/Pcsx2Config.c
+@@ -254,6 +254,10 @@ void emu_config_disable_fastmem(void)
+ 	emu_config_sync_hot();
+ }
+ 
++#if defined(__wasm__)
++PCSX2_THREAD_LOCAL u32 wasm_fpcr_bitmask;
++#endif
++
+ u64 emu_fpcr_set_vu(int unit)
+ {
+ 	const FPControlRegister prev = fpcr_get_current();
+diff --git a/pcsx2/VUops.c b/pcsx2/VUops.c
+index ea544a5..f6d337e 100644
+--- a/pcsx2/VUops.c
++++ b/pcsx2/VUops.c
+@@ -2450,6 +2450,44 @@ static __ri void _vuMFP(VURegs* VU)
+ 	if (_W) VU->VF[_Ft_].i.w = VU->VI[REG_P].UL;
+ }
+ 
++/* The EFU instructions below that compute in host float run under the VU's control register on the
++ * desktop. On wasm, which has none, each operation goes through HostFloatRounding.h with the register this
++ * thread set; everywhere else these are the plain operators. */
++#if defined(__wasm__)
++#include "HostFloatRounding.h"
++
++static __fi enum FPRoundMode vuRoundMode(void) { return fpcr_round_mode(fpcr_get_current()); }
++static __fi bool vuFlushes(void) { return fpcr_flushes_to_zero(fpcr_get_current()); }
++static __fi float vuMulF(float a, float b) { return hfr_mulf(a, b, vuRoundMode(), vuFlushes()); }
++static __fi float vuAddF(float a, float b) { return hfr_addf(a, b, vuRoundMode(), vuFlushes()); }
++static __fi float vuSubF(float a, float b) { return hfr_addf(a, -b, vuRoundMode(), vuFlushes()); }
++static __fi float vuDivF(float a, float b) { return hfr_divf(a, b, vuRoundMode(), vuFlushes()); }
++static __fi float vuSqrtF(float a) { return hfr_sqrtf(a, vuRoundMode(), vuFlushes()); }
++static __fi double vuMulD(double a, double b) { return hfr_mul(a, b, vuRoundMode()); }
++static __fi double vuAddD(double a, double b) { return hfr_add(a, b, vuRoundMode()); }
++static __fi double vuPowN(double x, int n) { return hfr_pown(x, n, vuRoundMode()); }
++static __fi float vuToF(double d) { return hfr_to_float(d, 0, vuRoundMode(), vuFlushes()); }
++#else
++static __fi float vuMulF(float a, float b) { return a * b; }
++static __fi float vuAddF(float a, float b) { return a + b; }
++static __fi float vuSubF(float a, float b) { return a - b; }
++static __fi float vuDivF(float a, float b) { return a / b; }
++/* The root in double, then narrowed: what `p = sqrt(p)` on a float did. */
++static __fi float vuSqrtF(float a) { return (float)sqrt(a); }
++static __fi double vuMulD(double a, double b) { return a * b; }
++static __fi double vuAddD(double a, double b) { return a + b; }
++static __fi double vuPowN(double x, int n) { return pow(x, n); }
++static __fi float vuToF(double d) { return (float)d; }
++#endif
++
++static __fi float vuSumSquares(VURegs* VU)
++{
++	const float x = vuDouble(VU->VF[_Fs_].i.x);
++	const float y = vuDouble(VU->VF[_Fs_].i.y);
++	const float z = vuDouble(VU->VF[_Fs_].i.z);
++	return vuAddF(vuAddF(vuMulF(x, x), vuMulF(y, y)), vuMulF(z, z));
++}
++
+ /* AVX-512 was surveyed across the EFU and none of it earns a code path.
+  *
+  * An ESADD/ESUM path using mulss and addss with {rz-sae} was written, shipped
+@@ -2490,40 +2528,38 @@ static __ri void _vuMFP(VURegs* VU)
+  */
+ static __ri void _vuESADD(VURegs* VU)
+ {
+-	VU->p.F = vuDouble(VU->VF[_Fs_].i.x) * vuDouble(VU->VF[_Fs_].i.x)
+-	        + vuDouble(VU->VF[_Fs_].i.y) * vuDouble(VU->VF[_Fs_].i.y)
+-	        + vuDouble(VU->VF[_Fs_].i.z) * vuDouble(VU->VF[_Fs_].i.z);
++	VU->p.F = vuSumSquares(VU);
+ }
+ 
+ 
+ static __ri void _vuERSADD(VURegs* VU)
+ {
+-	float p = (vuDouble(VU->VF[_Fs_].i.x) * vuDouble(VU->VF[_Fs_].i.x)) + (vuDouble(VU->VF[_Fs_].i.y) * vuDouble(VU->VF[_Fs_].i.y)) + (vuDouble(VU->VF[_Fs_].i.z) * vuDouble(VU->VF[_Fs_].i.z));
++	float p = vuSumSquares(VU);
+ 
+ 	if (p != 0.0)
+-		p = 1.0f / p;
++		p = vuDivF(1.0f, p);
+ 
+ 	VU->p.F = p;
+ }
+ 
+ static __ri void _vuELENG(VURegs* VU)
+ {
+-	float p = vuDouble(VU->VF[_Fs_].i.x) * vuDouble(VU->VF[_Fs_].i.x) + vuDouble(VU->VF[_Fs_].i.y) * vuDouble(VU->VF[_Fs_].i.y) + vuDouble(VU->VF[_Fs_].i.z) * vuDouble(VU->VF[_Fs_].i.z);
++	float p = vuSumSquares(VU);
+ 
+ 	if (p >= 0)
+-		p = sqrt(p);
++		p = vuSqrtF(p);
+ 	VU->p.F = p;
+ }
+ 
+ static __ri void _vuERLENG(VURegs* VU)
+ {
+-	float p = vuDouble(VU->VF[_Fs_].i.x) * vuDouble(VU->VF[_Fs_].i.x) + vuDouble(VU->VF[_Fs_].i.y) * vuDouble(VU->VF[_Fs_].i.y) + vuDouble(VU->VF[_Fs_].i.z) * vuDouble(VU->VF[_Fs_].i.z);
++	float p = vuSumSquares(VU);
+ 
+ 	if (p >= 0)
+ 	{
+-		p = sqrt(p);
++		p = vuSqrtF(p);
+ 		if (p != 0)
+-			p = 1.0f / p;
++			p = vuDivF(1.0f, p);
+ 	}
+ 	VU->p.F = p;
+ }
+@@ -2577,24 +2613,24 @@ static __ri float _vuCalculateEATAN(float t)
+ 				 0.021861229091883f,
+ 				-0.004054057877511f,
+ 				 0.785398185253143f };
+-	const float t2 = t * t;
++	const float t2 = vuMulF(t, t);
+ 	float p = t;
+-	float result = eatanconst[0] * t;
++	float result = vuMulF(eatanconst[0], t);
+ 	int i;
+ 
+ 	for (i = 1; i < 8; i++)
+ 	{
+-		p *= t2;
+-		result += eatanconst[i] * p;
++		p = vuMulF(p, t2);
++		result = vuAddF(result, vuMulF(eatanconst[i], p));
+ 	}
+-	result += eatanconst[8];
++	result = vuAddF(result, eatanconst[8]);
+ 	return vuDouble(*(u32*)&result);
+ }
+ 
+ static __ri void _vuEATAN(VURegs* VU)
+ {
+ 	const float x = vuDouble(VU->VF[_Fs_].UL[_Fsf_]);
+-	VU->p.F = _vuCalculateEATAN((x - 1.0f) / (x + 1.0f));
++	VU->p.F = _vuCalculateEATAN(vuDivF(vuSubF(x, 1.0f), vuAddF(x, 1.0f)));
+ }
+ 
+ static __ri void _vuEATANxy(VURegs* VU)
+@@ -2604,7 +2640,7 @@ static __ri void _vuEATANxy(VURegs* VU)
+ 	{
+ 		const float x = vuDouble(VU->VF[_Fs_].i.x);
+ 		const float y = vuDouble(VU->VF[_Fs_].i.y);
+-		p = _vuCalculateEATAN((y - x) / (y + x));
++		p = _vuCalculateEATAN(vuDivF(vuSubF(y, x), vuAddF(y, x)));
+ 	}
+ 	VU->p.F = p;
+ }
+@@ -2616,15 +2652,15 @@ static __ri void _vuEATANxz(VURegs* VU)
+ 	{
+ 		const float x = vuDouble(VU->VF[_Fs_].i.x);
+ 		const float z = vuDouble(VU->VF[_Fs_].i.z);
+-		p = _vuCalculateEATAN((z - x) / (z + x));
++		p = _vuCalculateEATAN(vuDivF(vuSubF(z, x), vuAddF(z, x)));
+ 	}
+ 	VU->p.F = p;
+ }
+ 
+ static __ri void _vuESUM(VURegs* VU)
+ {
+-	VU->p.F = vuDouble(VU->VF[_Fs_].i.x) + vuDouble(VU->VF[_Fs_].i.y)
+-	        + vuDouble(VU->VF[_Fs_].i.z) + vuDouble(VU->VF[_Fs_].i.w);
++	VU->p.F = vuAddF(vuAddF(vuAddF(vuDouble(VU->VF[_Fs_].i.x), vuDouble(VU->VF[_Fs_].i.y)),
++	        vuDouble(VU->VF[_Fs_].i.z)), vuDouble(VU->VF[_Fs_].i.w));
+ }
+ 
+ 
+@@ -2648,7 +2684,13 @@ static __ri void _vuESIN(VURegs* VU)
+ 	float sinconsts[5] = {1.0f, -0.166666567325592f, 0.008333025500178f, -0.000198074136279f, 0.000002601886990f};
+ 	float p = vuDouble(VU->VF[_Fs_].UL[_Fsf_]);
+ 
+-	p = (sinconsts[0] * p) + (sinconsts[1] * pow(p, 3)) + (sinconsts[2] * pow(p, 5)) + (sinconsts[3] * pow(p, 7)) + (sinconsts[4] * pow(p, 9));
++	/* The first term in float, the rest in double, as C evaluates the sum written out. */
++	double sum = vuMulF(sinconsts[0], p);
++	sum = vuAddD(sum, vuMulD(sinconsts[1], vuPowN(p, 3)));
++	sum = vuAddD(sum, vuMulD(sinconsts[2], vuPowN(p, 5)));
++	sum = vuAddD(sum, vuMulD(sinconsts[3], vuPowN(p, 7)));
++	sum = vuAddD(sum, vuMulD(sinconsts[4], vuPowN(p, 9)));
++	p = vuToF(sum);
+ 	VU->p.F = vuDouble(*(u32*)&p);
+ }
+ 

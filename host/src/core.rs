@@ -12,6 +12,7 @@ use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::RwLock;
 
+#[cfg(not(target_os = "emscripten"))]
 use libloading::Library;
 
 use crate::libretro as lr;
@@ -84,7 +85,7 @@ fn on_core_thread<R>(f: impl FnOnce(&mut Frontend) -> R) -> Option<R> {
 #[derive(Debug)]
 pub enum CoreError {
     AlreadyOpen,
-    Library(libloading::Error),
+    Library(String),
     ApiVersion(u32),
     LoadGame,
     Serialize,
@@ -106,7 +107,16 @@ impl std::fmt::Display for CoreError {
 
 impl std::error::Error for CoreError {}
 
+/// The core's entry points, as libretro.h declares them.
 struct Api {
+    api_version: unsafe extern "C" fn() -> c_uint,
+    set_environment: unsafe extern "C" fn(lr::EnvironmentFn),
+    set_video_refresh: unsafe extern "C" fn(lr::VideoRefreshFn),
+    set_audio_sample: unsafe extern "C" fn(lr::AudioSampleFn),
+    set_audio_sample_batch: unsafe extern "C" fn(lr::AudioSampleBatchFn),
+    set_input_poll: unsafe extern "C" fn(lr::InputPollFn),
+    set_input_state: unsafe extern "C" fn(lr::InputStateFn),
+    init: unsafe extern "C" fn(),
     deinit: unsafe extern "C" fn(),
     run: unsafe extern "C" fn(),
     reset: unsafe extern "C" fn(),
@@ -121,17 +131,125 @@ struct Api {
     get_memory_size: unsafe extern "C" fn(c_uint) -> usize,
 }
 
+/// Where the entry points live: a shared library shipped next to the desktop's helper, which
+/// stays loaded while the core is open.
+#[cfg(not(target_os = "emscripten"))]
+type Linkage = Library;
+
+#[cfg(not(target_os = "emscripten"))]
+fn link(library: &Path) -> Result<(Api, Linkage), CoreError> {
+    let error = |e: libloading::Error| CoreError::Library(e.to_string());
+    // SAFETY: loading a core runs its static constructors; the library is one Rewind ships,
+    // verified against the release signature before this process was started.
+    let library = unsafe { Library::new(library) }.map_err(error)?;
+    // SAFETY: every symbol below is declared by libretro.h with exactly these signatures, and
+    // the pointers stay valid while `library`, returned alongside them, is loaded.
+    let api = unsafe {
+        macro_rules! sym {
+            ($name:literal) => {
+                *library.get(concat!($name, "\0").as_bytes()).map_err(error)?
+            };
+        }
+        Api {
+            api_version: sym!("retro_api_version"),
+            set_environment: sym!("retro_set_environment"),
+            set_video_refresh: sym!("retro_set_video_refresh"),
+            set_audio_sample: sym!("retro_set_audio_sample"),
+            set_audio_sample_batch: sym!("retro_set_audio_sample_batch"),
+            set_input_poll: sym!("retro_set_input_poll"),
+            set_input_state: sym!("retro_set_input_state"),
+            init: sym!("retro_init"),
+            deinit: sym!("retro_deinit"),
+            run: sym!("retro_run"),
+            reset: sym!("retro_reset"),
+            load_game: sym!("retro_load_game"),
+            unload_game: sym!("retro_unload_game"),
+            get_system_av_info: sym!("retro_get_system_av_info"),
+            set_controller_port_device: sym!("retro_set_controller_port_device"),
+            serialize_size: sym!("retro_serialize_size"),
+            serialize: sym!("retro_serialize"),
+            unserialize: sym!("retro_unserialize"),
+            get_memory_data: sym!("retro_get_memory_data"),
+            get_memory_size: sym!("retro_get_memory_size"),
+        }
+    };
+    Ok((api, library))
+}
+
+/// The web build links one console's core into the module (`build.rs`): a browser can't load a
+/// second library at run time, and a wasm module holds one set of `retro_*` symbols.
+#[cfg(target_os = "emscripten")]
+type Linkage = ();
+
+#[cfg(target_os = "emscripten")]
+mod linked {
+    use super::*;
+    unsafe extern "C" {
+        pub fn retro_api_version() -> c_uint;
+        pub fn retro_set_environment(f: lr::EnvironmentFn);
+        pub fn retro_set_video_refresh(f: lr::VideoRefreshFn);
+        pub fn retro_set_audio_sample(f: lr::AudioSampleFn);
+        pub fn retro_set_audio_sample_batch(f: lr::AudioSampleBatchFn);
+        pub fn retro_set_input_poll(f: lr::InputPollFn);
+        pub fn retro_set_input_state(f: lr::InputStateFn);
+        pub fn retro_init();
+        pub fn retro_deinit();
+        pub fn retro_run();
+        pub fn retro_reset();
+        pub fn retro_load_game(game: *const lr::GameInfo) -> bool;
+        pub fn retro_unload_game();
+        pub fn retro_get_system_av_info(info: *mut lr::SystemAvInfo);
+        pub fn retro_set_controller_port_device(port: c_uint, device: c_uint);
+        pub fn retro_serialize_size() -> usize;
+        pub fn retro_serialize(data: *mut c_void, size: usize) -> bool;
+        pub fn retro_unserialize(data: *const c_void, size: usize) -> bool;
+        pub fn retro_get_memory_data(id: c_uint) -> *mut c_void;
+        pub fn retro_get_memory_size(id: c_uint) -> usize;
+    }
+}
+
+#[cfg(target_os = "emscripten")]
+fn link(_library: &Path) -> Result<(Api, Linkage), CoreError> {
+    use linked::*;
+    Ok((
+        Api {
+            api_version: retro_api_version,
+            set_environment: retro_set_environment,
+            set_video_refresh: retro_set_video_refresh,
+            set_audio_sample: retro_set_audio_sample,
+            set_audio_sample_batch: retro_set_audio_sample_batch,
+            set_input_poll: retro_set_input_poll,
+            set_input_state: retro_set_input_state,
+            init: retro_init,
+            deinit: retro_deinit,
+            run: retro_run,
+            reset: retro_reset,
+            load_game: retro_load_game,
+            unload_game: retro_unload_game,
+            get_system_av_info: retro_get_system_av_info,
+            set_controller_port_device: retro_set_controller_port_device,
+            serialize_size: retro_serialize_size,
+            serialize: retro_serialize,
+            unserialize: retro_unserialize,
+            get_memory_data: retro_get_memory_data,
+            get_memory_size: retro_get_memory_size,
+        },
+        (),
+    ))
+}
+
 pub struct Core {
     api: Api,
     game_loaded: bool,
     pub fps: f64,
     pub sample_rate: f64,
     pad_device: c_uint,
-    /// Kept last: the function pointers above point into it.
-    _library: Library,
+    /// Kept last: the function pointers above may point into it.
+    _linkage: Linkage,
 }
 
 pub struct CoreSetup<'a> {
+    /// The shared library to load; the web build ignores it (its core is linked in).
     pub library: &'a Path,
     /// Where the core looks for its BIOS; holds only the player's dump under the core's file name.
     pub system_dir: &'a Path,
@@ -176,51 +294,22 @@ impl Core {
             })
         });
 
-        // SAFETY: loading a core runs its static constructors; the library is one Rewind ships,
-        // verified against the release signature before this process was started.
-        let library = unsafe { Library::new(setup.library) }.map_err(CoreError::Library)?;
-        // SAFETY: every symbol below is declared by libretro.h with exactly these signatures.
+        let (api, linkage) = link(setup.library)?;
+        // SAFETY: plain calls into the core, in libretro's order: callbacks before init.
         unsafe {
-            let api_version: unsafe extern "C" fn() -> c_uint = *library.get(b"retro_api_version\0").map_err(CoreError::Library)?;
-            let version = api_version();
+            let version = (api.api_version)();
             if version != lr::API_VERSION {
                 return Err(CoreError::ApiVersion(version));
             }
-            macro_rules! sym {
-                ($name:literal) => {
-                    *library.get(concat!($name, "\0").as_bytes()).map_err(CoreError::Library)?
-                };
-            }
-            let set_environment: unsafe extern "C" fn(lr::EnvironmentFn) = sym!("retro_set_environment");
-            let set_video_refresh: unsafe extern "C" fn(lr::VideoRefreshFn) = sym!("retro_set_video_refresh");
-            let set_audio_sample: unsafe extern "C" fn(lr::AudioSampleFn) = sym!("retro_set_audio_sample");
-            let set_audio_sample_batch: unsafe extern "C" fn(lr::AudioSampleBatchFn) = sym!("retro_set_audio_sample_batch");
-            let set_input_poll: unsafe extern "C" fn(lr::InputPollFn) = sym!("retro_set_input_poll");
-            let set_input_state: unsafe extern "C" fn(lr::InputStateFn) = sym!("retro_set_input_state");
-            let init: unsafe extern "C" fn() = sym!("retro_init");
-            let api = Api {
-                deinit: sym!("retro_deinit"),
-                run: sym!("retro_run"),
-                reset: sym!("retro_reset"),
-                load_game: sym!("retro_load_game"),
-                unload_game: sym!("retro_unload_game"),
-                get_system_av_info: sym!("retro_get_system_av_info"),
-                set_controller_port_device: sym!("retro_set_controller_port_device"),
-                serialize_size: sym!("retro_serialize_size"),
-                serialize: sym!("retro_serialize"),
-                unserialize: sym!("retro_unserialize"),
-                get_memory_data: sym!("retro_get_memory_data"),
-                get_memory_size: sym!("retro_get_memory_size"),
-            };
-            set_environment(environment);
-            set_video_refresh(video_refresh);
-            set_audio_sample(audio_sample);
-            set_audio_sample_batch(audio_sample_batch);
-            set_input_poll(input_poll);
-            set_input_state(input_state);
-            init();
-            Ok(Core { api, game_loaded: false, fps: 0.0, sample_rate: 0.0, pad_device, _library: library })
+            (api.set_environment)(environment);
+            (api.set_video_refresh)(video_refresh);
+            (api.set_audio_sample)(audio_sample);
+            (api.set_audio_sample_batch)(audio_sample_batch);
+            (api.set_input_poll)(input_poll);
+            (api.set_input_state)(input_state);
+            (api.init)();
         }
+        Ok(Core { api, game_loaded: false, fps: 0.0, sample_rate: 0.0, pad_device, _linkage: linkage })
     }
 
     /// Loads a disc by path (the core streams it from disk; it is never read whole into memory).

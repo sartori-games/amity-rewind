@@ -28,6 +28,15 @@ pub struct Dump<'a> {
     pub ram_only: bool,
 }
 
+/// What each line's hash covers: the system RAM, which two CPUs compare (state layouts differ
+/// between builds of a core), or the whole saved state, which peers of one core compare: it holds
+/// the video memory, the sound chip and the coprocessors too.
+#[derive(Clone, Copy)]
+pub enum Hash {
+    Ram,
+    State,
+}
+
 /// Where `--shots` writes a picture every `every` frames, to see where the scripted pads took the game.
 pub struct Shots<'a> {
     pub dir: &'a Path,
@@ -43,6 +52,7 @@ pub fn run(
     resume: Option<Resume<'_>>,
     dump: Option<Dump<'_>>,
     shots: Option<Shots<'_>>,
+    hash: Hash,
 ) -> Result<(), String> {
     let work_dir = std::env::temp_dir().join(format!("rewind-trace-{}", std::process::id()));
     let mut machine = Machine::boot(Boot { console, bios, disc, players, clock: crate::machine::FIXED_CLOCK, work_dir: &work_dir })?;
@@ -61,7 +71,14 @@ pub fn run(
         scripted_pads(&mut pads, players, frame, 1);
         core.set_pads(&pads);
         core.run_frame(true);
-        println!("{frame} {:032x}", xxhash_rust::xxh3::xxh3_128(core.system_ram()));
+        let digest = match hash {
+            Hash::Ram => xxhash_rust::xxh3::xxh3_128(core.system_ram()),
+            Hash::State => {
+                core.save_state(&mut state).map_err(|e| e.to_string())?;
+                crate::machine::state_checksum(&state)
+            }
+        };
+        println!("{frame} {digest:032x}");
         if let Some(s) = shots.as_ref().filter(|s| s.every > 0 && frame % s.every == 0) {
             let path = s.dir.join(format!("{frame:06}.ppm"));
             core.with_picture(|p| std::fs::write(&path, ppm(p))).map_err(|e| format!("writing {}: {e}", path.display()))?;
