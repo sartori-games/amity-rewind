@@ -4,7 +4,8 @@
 #   scripts/build-core.sh ps1|ps2 [target] [out-dir]
 #
 # target: darwin-arm64, darwin-x64 (from a Mac), linux-x64 (on Linux), win32-x64 (MinGW, on Windows or as a
-# cross build from a Mac with mingw-w64); default: this machine. The upstream checkout lives in .cache/ (ignored);
+# cross build from a Mac with mingw-w64), web (emscripten: a static archive scripts/build-web.sh links into
+# the browser's rewind-host); default: this machine. The upstream checkout lives in .cache/ (ignored);
 # the core lands in out-dir, next to rewind-host (default: host/target/release).
 # REWIND_LAB=1 builds the PS2 core with the determinism lab's probes (patches/ps2/0005); never ship one.
 set -euo pipefail
@@ -51,6 +52,9 @@ if [ "$console" = ps2 ]; then
     darwin-arm64) cmake_args+=(-DCMAKE_OSX_ARCHITECTURES=arm64); lib=pcsx2_libretro.dylib ;;
     darwin-x64) cmake_args+=(-DCMAKE_OSX_ARCHITECTURES=x86_64); lib=pcsx2_libretro.dylib ;;
     linux-x64) lib=pcsx2_libretro.so ;;
+    # The interpreters and the C rasterizer only, SIMD through emscripten's SSE headers, threads on
+    # (patches/ps2/0011): a static archive build-web.sh links into the browser's rewind-host.
+    web) lib=pcsx2_libretro.a ;;
     win32-x64)
       lib=pcsx2_libretro.dll
       if [ "$(uname -s)" = Darwin ]; then
@@ -70,6 +74,9 @@ case "$console:$target" in
   # The Makefile detects the architecture from the compiler's first word, which on a Mac is the host's: name it.
   *:darwin-x64) make_args=(platform=osx ARCH=x86_64 ARCH_DETECTED=x86_64 "CC=clang -arch x86_64" "CXX=clang++ -arch x86_64" "ARCHFLAGS=-arch x86_64"); lib="${name}_libretro.dylib" ;;
   *:linux-x64) make_args=(platform=unix); lib="${name}_libretro.so" ;;
+  # The same source and patches as the desktop's core, as wasm objects: no dynarec (the options pin the
+  # interpreter everywhere anyway) and no threads, so the browser's machine is the desktop's, byte for byte.
+  *:web) make_args=(platform=emscripten); lib="${name}_libretro_emscripten.bc" ;;
   *:win32-x64)
     make_args=(platform=win64)
     if command -v x86_64-w64-mingw32-gcc >/dev/null && [ "$(uname -s)" = Darwin ]; then
@@ -95,12 +102,21 @@ jobs="$(getconf _NPROCESSORS_ONLN 2>/dev/null || echo 4)"
 mkdir -p "$out"
 if [ "$console" = ps2 ]; then
   build="$src/build-$target"
-  cmake -S "$src" -B "$build" "${cmake_args[@]}" >/dev/null
+  configure=(cmake)
+  [ "$target" = web ] && configure=(emcmake cmake)
+  "${configure[@]}" -S "$src" -B "$build" "${cmake_args[@]}" >/dev/null
   cmake --build "$build" -j"$jobs" >/dev/null
   # The library lands in libretro/ on Apple and Windows builds, in bin/ on Linux.
   cp "$(find "$build" -name "$lib" -type f | head -n 1)" "$out/"
 else
-  make -C "$src" -f Makefile.libretro "${make_args[@]}" -j"$jobs" >/dev/null
-  cp "$src/$lib" "$out/"
+  if [ "$target" = web ]; then
+    emmake make -C "$src" -f Makefile.libretro "${make_args[@]}" -j"$jobs" >/dev/null
+    # The Makefile names the archive .bc, which emcc would take for one bitcode file.
+    cp "$src/$lib" "$out/${name}_libretro.a"
+    lib="${name}_libretro.a"
+  else
+    make -C "$src" -f Makefile.libretro "${make_args[@]}" -j"$jobs" >/dev/null
+    cp "$src/$lib" "$out/"
+  fi
 fi
 echo "$out/$lib"
