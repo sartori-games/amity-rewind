@@ -64,6 +64,18 @@ pub struct Console {
     pub netcode: Netcode,
     /// The largest machine state or memory card a peer may send, uncompressed.
     pub state_max_bytes: usize,
+    /// Bytes of the console's memory card: an imported card of any other size is refused.
+    pub card_bytes: usize,
+    /// How far back an offline console can rewind; none when its state is too big to capture every few frames.
+    pub rewind: Option<RewindSpec>,
+}
+
+/// How an offline console keeps its recent past (history.rs).
+pub struct RewindSpec {
+    /// Frames between two captures: the step a rewind goes back by.
+    pub every_frames: u32,
+    /// The ring the captures share; the oldest go first when it fills.
+    pub bytes_max: usize,
 }
 
 pub struct Multitap {
@@ -139,6 +151,19 @@ const PS1_STATE_MAX_BYTES: usize = 16 << 20;
 /// A PS2 state is about 50 MB (32 MiB of EE RAM, the GS's 4 MiB, the rest) and a card 8.25 MiB.
 const PS2_STATE_MAX_BYTES: usize = 96 << 20;
 
+/// A PS1 memory card: 128 KiB, the format every PS1 emulator reads.
+const PS1_CARD_BYTES: usize = 128 * 1024;
+/// A PS2 memory card as LRPS2 keeps it: 8 MiB of pages and their ECC, 8.25 MiB.
+const PS2_CARD_BYTES: usize = 8_650_752;
+
+/// The PS1's past: a capture every other frame (a state is 4.3 MB, a save 0.07 ms), in a ring that holds tens of
+/// seconds of play in a few hundred kilobytes a second of deltas.
+const PS1_REWIND: RewindSpec = RewindSpec { every_frames: 2, bytes_max: 64 << 20 };
+/// The PS2's, sparse: a 49 MB state takes 5.5 ms to capture and 21 ms to step back to (Apple M-series, `bench` on a
+/// retail disc), so one capture every ten frames costs about half a millisecond a frame. Sixty captures fit in well
+/// under the ring, at most 1.6 MB a delta.
+const PS2_REWIND: RewindSpec = RewindSpec { every_frames: 10, bytes_max: 96 << 20 };
+
 pub const CONSOLES: &[Console] = &[
     Console {
         id: "ps1",
@@ -155,6 +180,8 @@ pub const CONSOLES: &[Console] = &[
         max_players: 4,
         netcode: Netcode::Rollback,
         state_max_bytes: PS1_STATE_MAX_BYTES,
+        card_bytes: PS1_CARD_BYTES,
+        rewind: Some(PS1_REWIND),
     },
     Console {
         id: "ps2",
@@ -171,6 +198,8 @@ pub const CONSOLES: &[Console] = &[
         max_players: 4,
         netcode: Netcode::Lockstep,
         state_max_bytes: PS2_STATE_MAX_BYTES,
+        card_bytes: PS2_CARD_BYTES,
+        rewind: Some(PS2_REWIND),
     },
 ];
 
