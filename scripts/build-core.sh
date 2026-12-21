@@ -48,6 +48,11 @@ if [ "$console" = ps2 ]; then
   cflags="-ffp-contract=off${REWIND_LAB:+ -DREWIND_LAB}"
   cmake_args=(-DCMAKE_BUILD_TYPE=Release -DLIBRETRO=ON -DUSE_VULKAN=OFF -DUSE_OPENGL=OFF
     "-DCMAKE_C_FLAGS=$cflags" "-DCMAKE_CXX_FLAGS=$cflags")
+  # LTO over the emulator's own sources on Apple (upstream's subset; patches/ps2/0016 makes it link on arm64):
+  # 3 % fewer instructions on the interpreter every online machine runs and 8 % fewer on the recompilers, GTA LCS
+  # gameplay on an M5, the machine itself identical. Not with GCC: it reads the GS format table through a C and a
+  # C++ type (GSState.c, GSLocalMemory.h) and warns its LTO may misoptimize that, untestable from a Mac.
+  case "$target" in darwin-*) cmake_args+=(-DLTO_PCSX2_CORE=ON) ;; esac
   case "$target" in
     darwin-arm64) cmake_args+=(-DCMAKE_OSX_ARCHITECTURES=arm64); lib=pcsx2_libretro.dylib ;;
     darwin-x64) cmake_args+=(-DCMAKE_OSX_ARCHITECTURES=x86_64); lib=pcsx2_libretro.dylib ;;
@@ -76,7 +81,9 @@ case "$console:$target" in
   *:linux-x64) make_args=(platform=unix); lib="${name}_libretro.so" ;;
   # The same source and patches as the desktop's core, as wasm objects: no dynarec (the options pin the
   # interpreter everywhere anyway) and no threads, so the browser's machine is the desktop's, byte for byte.
-  *:web) make_args=(platform=emscripten); lib="${name}_libretro_emscripten.bc" ;;
+  # -O3 as the desktop's clang build gets, and LTO, which lets the link inline the interpreter's per-branch
+  # event test into its loop (the Makefile's emscripten default is -O2): about 10 % off a browser's frame.
+  *:web) make_args=(platform=emscripten "CFLAGS_OPT=-O3 -flto"); lib="${name}_libretro_emscripten.bc" ;;
   *:win32-x64)
     make_args=(platform=win64)
     if command -v x86_64-w64-mingw32-gcc >/dev/null && [ "$(uname -s)" = Darwin ]; then

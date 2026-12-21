@@ -1,0 +1,14 @@
+LTO on arm64: LTO_PCSX2_CORE gives its sources the x86 multi-ISA define whenever DISABLE_ADVANCE_SIMD is on,
+which is the default on every architecture; on arm64 that asks for x86 GS tiers that are never built, so the
+core fails to link. Gate it on _M_X86, as the non-LTO path above already does.
+--- a/pcsx2/CMakeLists.txt
++++ b/pcsx2/CMakeLists.txt
+@@ -994,7 +994,7 @@
+ 	if (WIN32)
+ 		target_compile_definitions(PCSX2_LTO PRIVATE _M_SSE=0x401)
+ 	endif()
+-	if (DISABLE_ADVANCE_SIMD)
++	if (DISABLE_ADVANCE_SIMD AND _M_X86)
+ 		target_compile_definitions(PCSX2_LTO PRIVATE MULTI_ISA_SHARED_COMPILATION)
+ 	endif()
+ 	target_link_libraries(PCSX2_LTO PRIVATE PCSX2_FLAGS)

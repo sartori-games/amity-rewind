@@ -6,7 +6,9 @@
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-use crate::consoles::Console;
+use crate::consoles::{Console, RewindSpec};
+use crate::core::Core;
+use crate::history::History;
 use crate::machine::{state_checksum, Boot, Machine};
 use crate::pad::Pad;
 
@@ -18,6 +20,10 @@ pub const DEFAULT_WARMUP_FRAMES: usize = 600;
 const REPLAY_FRAMES: usize = 120;
 /// How long the third run plays elsewhere before loading: a few seconds of a different game.
 const WANDER_FRAMES: usize = 211;
+/// Frames played into the history before rewinding through it: ten seconds.
+const HISTORY_FRAMES: usize = 600;
+/// The history a console without one is measured with, to see what rewinding it would cost: the PS1's.
+const MEASURED_REWIND: RewindSpec = RewindSpec { every_frames: 2, bytes_max: 64 << 20 };
 
 fn percentile(sorted: &[Duration], p: f64) -> f64 {
     let i = ((sorted.len() as f64 - 1.0) * p).round() as usize;
@@ -45,10 +51,64 @@ pub fn scripted_pads(into: &mut Vec<Pad>, players: usize, frame: usize, seed: us
     }));
 }
 
+/// What rewinding costs, a capture into the history and a step back through it, and whether every step back lands
+/// exactly on the state it captured. A console without a history is measured with MEASURED_REWIND.
+fn measure_history(console: &Console, core: &mut Core, pads: &mut Vec<Pad>, players: usize) -> Result<(), String> {
+    let spec = console.rewind.as_ref().unwrap_or(&MEASURED_REWIND);
+    let mut history = History::new(spec, core.state_size());
+    let mut captures = Vec::new();
+    let mut captured = Vec::new();
+    for frame in 0..HISTORY_FRAMES {
+        scripted_pads(pads, players, frame, 3);
+        core.set_pads(pads);
+        core.run_frame(true);
+        if !history.frame_played() {
+            continue;
+        }
+        let t = Instant::now();
+        core.save_state(history.capture_buffer()).map_err(|e| e.to_string())?;
+        let saved = t.elapsed();
+        captured.push(state_checksum(history.capture_buffer()));
+        let t = Instant::now();
+        history.commit();
+        captures.push(saved + t.elapsed());
+    }
+    let depth = history.depth();
+    println!("history: {depth} of {} captures kept, one every {} frames, in {} MiB", captured.len(), spec.every_frames, spec.bytes_max >> 20);
+    let mut steps = Vec::with_capacity(depth);
+    let mut state = Vec::new();
+    // Two ways to miss: the history giving back other bytes than it was given, or the core not landing on the
+    // bytes it loads (a state loaded and saved again differs).
+    let mut kept = true;
+    let mut landed = true;
+    for back in 1..=depth {
+        let wanted = captured[captured.len() - 1 - back];
+        let t = Instant::now();
+        let past = history.step_back().ok_or("the history ended early")?;
+        kept &= state_checksum(past) == wanted;
+        core.load_state(past).map_err(|e| e.to_string())?;
+        steps.push(t.elapsed());
+        core.save_state(&mut state).map_err(|e| e.to_string())?;
+        landed &= state_checksum(&state) == wanted;
+    }
+    report("history capture", captures);
+    if !steps.is_empty() {
+        report("history step", steps);
+    }
+    if !kept {
+        return Err("the history gave back other states than it captured".into());
+    }
+    if !landed {
+        return Err("the core did not land on the states it loaded: a state loaded and saved again differs".into());
+    }
+    println!("rewind: every step back landed on the state it captured");
+    Ok(())
+}
+
 /// `dump`: where to write the state after the scripted run, to compare two machines byte by byte when they disagree.
-pub fn run(console: &'static Console, bios: &Path, disc: &Path, frames: usize, warmup: usize, players: usize, dump: Option<&Path>) -> Result<(), String> {
+pub fn run(console: &'static Console, bios: &Path, disc: &Path, frames: usize, warmup: usize, players: usize, dump: Option<&Path>, solo: bool) -> Result<(), String> {
     let work_dir = std::env::temp_dir().join(format!("rewind-bench-{}", std::process::id()));
-    let mut machine = Machine::boot(Boot { console, bios, disc, players, clock: crate::machine::FIXED_CLOCK, work_dir: &work_dir })?;
+    let mut machine = Machine::boot(Boot { console, bios, disc, players, clock: crate::machine::FIXED_CLOCK, solo, work_dir: &work_dir })?;
     let core = &mut machine.core;
     let mut pads = Vec::with_capacity(players);
     println!("{}: BIOS {}, {:.3} fps, {} Hz audio", console.id, machine.bios_label, core.fps, core.sample_rate);
@@ -86,6 +146,7 @@ pub fn run(console: &'static Console, bios: &Path, disc: &Path, frames: usize, w
     report("frame (replay)", replayed);
     report("save state", saves);
     report("load state", loads);
+    measure_history(console, core, &mut pads, players)?;
 
     core.save_state(&mut state).map_err(|e| e.to_string())?;
     let start = state.clone();

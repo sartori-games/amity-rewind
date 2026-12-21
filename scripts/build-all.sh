@@ -19,7 +19,10 @@ for t in darwin-arm64:aarch64-apple-darwin darwin-x64:x86_64-apple-darwin win32-
   RELEASE_DIR="$stage" scripts/package.sh "$target"
 done
 
-docker run --rm --platform linux/amd64 -v "$root":/src -w /src rust:1-bookworm bash -c '
+# In a git worktree, .git names the main repository's directory by its absolute path: mount it there too, or git
+# fails inside the container (a plain clone's is already under /src; the second mount is harmless).
+git_dir="$(git rev-parse --path-format=absolute --git-common-dir)"
+docker run --rm --platform linux/amd64 -v "$root":/src -v "$git_dir":"$git_dir":ro -w /src rust:1-bookworm bash -c '
   set -e; git config --global --add safe.directory "*"
   apt-get update -qq && apt-get install -y -qq libasound2-dev cmake >/dev/null
   CARGO_TARGET_DIR=/src/host/target/linux cargo build --release --quiet --manifest-path host/Cargo.toml
