@@ -21,7 +21,8 @@ set -euo pipefail
 root="$(cd "$(dirname "$0")/.." && pwd)"
 console="${1:?usage: build-web.sh <console> [out-dir]}"
 out="${2:-$root/dist/web-$console}"
-# threaded: the console's extra link flags; cargo_args and rustflags how rust-std is built for them.
+# threaded: the console's extra link flags; cargo_args and rustflags how rust-std is built for them. PS1 leaves
+# them empty, so they expand as ${a[@]+"${a[@]}"}: macOS's bash 3.2 calls an empty array unbound under `set -u`.
 threaded=()
 module=rewind-host.js
 toolchain=()
@@ -47,7 +48,7 @@ mkdir -p "$out/worker" "$out/node"
 archive="$("$root/scripts/build-core.sh" "$console" web "$out")"
 
 # Both builds link the same objects; only how the module starts and reaches files differs.
-common=("${threaded[@]}" -sALLOW_MEMORY_GROWTH=1 -sSTACK_SIZE=1048576 -sMODULARIZE=1 -sEXPORT_ES6=1 -sEXPORT_NAME=createRewindHost
+common=(${threaded[@]+"${threaded[@]}"} -sALLOW_MEMORY_GROWTH=1 -sSTACK_SIZE=1048576 -sMODULARIZE=1 -sEXPORT_ES6=1 -sEXPORT_NAME=createRewindHost
   -sEXPORTED_FUNCTIONS=_main,_rewind_open,_rewind_inbox,_rewind_text,_rewind_binary,_rewind_frame_ms,_rewind_tick,_rewind_flush_card,_rewind_is_open,_rewind_next,_malloc,_free
   -sEXPORTED_RUNTIME_METHODS=FS,ENV,HEAPU8,HEAPU32,callMain)
 # The Worker mounts the player's files (WORKERFS) and the saves' folder (IDBFS) itself, so it needs both.
@@ -61,11 +62,11 @@ node=("${common[@]}" -sENVIRONMENT=node -sNODERAWFS=1 -sINVOKE_RUN=0)
 
 build() {
   local name="$1"; shift
-  local flags=("${rustflags[@]}")
+  local flags=(${rustflags[@]+"${rustflags[@]}"})
   for flag in "$@"; do flags+=("-C" "link-arg=$flag"); done
   local target_dir="$root/host/target/web-$console-$name"
   (cd "$root/host" && REWIND_CORE_ARCHIVE="$archive" CARGO_TARGET_DIR="$target_dir" \
-    RUSTFLAGS="${flags[*]}" cargo "${toolchain[@]}" build --quiet --release --target wasm32-unknown-emscripten "${cargo_args[@]}")
+    RUSTFLAGS="${flags[*]}" cargo ${toolchain[@]+"${toolchain[@]}"} build --quiet --release --target wasm32-unknown-emscripten ${cargo_args[@]+"${cargo_args[@]}"})
   local built="$target_dir/wasm32-unknown-emscripten/release"
   cp "$built/rewind-host.js" "$out/$name/$module"
   cp "$built/rewind_host.wasm" "$out/$name/"

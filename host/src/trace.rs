@@ -53,9 +53,10 @@ pub fn run(
     dump: Option<Dump<'_>>,
     shots: Option<Shots<'_>>,
     hash: Hash,
+    solo: bool,
 ) -> Result<(), String> {
     let work_dir = std::env::temp_dir().join(format!("rewind-trace-{}", std::process::id()));
-    let mut machine = Machine::boot(Boot { console, bios, disc, players, clock: crate::machine::FIXED_CLOCK, work_dir: &work_dir })?;
+    let mut machine = Machine::boot(Boot { console, bios, disc, players, clock: crate::machine::FIXED_CLOCK, solo, work_dir: &work_dir })?;
     let core = &mut machine.core;
     let mut pads = Vec::with_capacity(players);
     let mut state = Vec::new();
