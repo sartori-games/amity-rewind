@@ -1,0 +1,108 @@
+diff --git a/libpcsxcore/psxevents.c b/libpcsxcore/psxevents.c
+index 4f2d5cd2..731195c7 100644
+--- a/libpcsxcore/psxevents.c
++++ b/libpcsxcore/psxevents.c
+@@ -61,20 +61,49 @@ static irq_func * const irq_funcs[] = {
+ 	[PSXINT_RCNT] = psxRcntUpdate,
+ };
+ 
+-void irq_test(psxCP0Regs *cp0)
++u32 events_due_cycle;
++
++// The earliest pending event's cycle, at most a second away. An event already due (one a
++// handler scheduled for a bit the scan had passed) makes it `cycle` or earlier.
++static u32 earliest_event(const psxRegisters *regs, u32 cycle)
+ {
+-	psxRegisters *regs = cp0TOpsxRegs(cp0);
+-	u32 cycle = regs->cycle;
+ 	u32 irq, irq_bits;
++	s32 min = PSXCLK;
+ 
+ 	for (irq = 0, irq_bits = regs->interrupt; irq_bits != 0; irq++, irq_bits >>= 1) {
+ 		if (!(irq_bits & 1))
+ 			continue;
+-		if ((s32)(cycle - regs->event_cycles[irq]) >= 0) {
+-			// note: irq_funcs() also modify regs->interrupt
+-			regs->interrupt &= ~(1u << irq);
+-			irq_funcs[irq]();
++		s32 dif = regs->event_cycles[irq] - cycle;
++		if (dif < min)
++			min = dif;
++	}
++	return cycle + min;
++}
++
++void events_invalidate(void)
++{
++	events_due_cycle = psxRegs.cycle;
++}
++
++void irq_test(psxCP0Regs *cp0)
++{
++	psxRegisters *regs = cp0TOpsxRegs(cp0);
++	u32 cycle = regs->cycle;
++	u32 irq, irq_bits;
++
++	// The interpreter tests after every branch, and until an event is due the scan fires
++	// nothing: skipping it was a quarter of a WebAssembly frame.
++	if ((s32)(cycle - events_due_cycle) >= 0) {
++		for (irq = 0, irq_bits = regs->interrupt; irq_bits != 0; irq++, irq_bits >>= 1) {
++			if (!(irq_bits & 1))
++				continue;
++			if ((s32)(cycle - regs->event_cycles[irq]) >= 0) {
++				// note: irq_funcs() also modify regs->interrupt
++				regs->interrupt &= ~(1u << irq);
++				irq_funcs[irq]();
++			}
+ 		}
++		events_due_cycle = earliest_event(regs, cycle);
+ 	}
+ 
+ 	cp0->n.Cause &= ~0x400;
+@@ -107,4 +136,5 @@ void events_restore(void)
+ 	psxRegs.event_cycles[PSXINT_RCNT] = psxRegs.psxNextsCounter + psxRegs.psxNextCounter;
+ 	psxRegs.interrupt |=  1 << PSXINT_RCNT;
+ 	psxRegs.interrupt &= (1 << PSXINT_COUNT) - 1;
++	events_invalidate();
+ }
+diff --git a/libpcsxcore/psxevents.h b/libpcsxcore/psxevents.h
+index 543f8fc4..07683e30 100644
+--- a/libpcsxcore/psxevents.h
++++ b/libpcsxcore/psxevents.h
+@@ -22,10 +22,16 @@ enum {
+ 	PSXINT_COUNT
+ };
+ 
++// The earliest cycle any pending event may be due: irq_test skips its scan before it.
++// Kept outside psxRegs so that a state's bytes don't change; every scheduling lowers it.
++extern u32 events_due_cycle;
++
+ #define set_event_raw_abs(e, abs) { \
+ 	u32 abs_ = abs; \
+ 	s32 di_ = psxRegs.next_interupt - abs_; \
+ 	psxRegs.event_cycles[e] = abs_; \
++	if ((s32)(events_due_cycle - abs_) > 0) \
++		events_due_cycle = abs_; \
+ 	if (di_ > 0) { \
+ 		/*printf("%u: next_interupt %u -> %u\n", psxRegs.cycle, psxRegs.next_interupt, abs_);*/ \
+ 		psxRegs.next_interupt = abs_; \
+@@ -46,5 +52,7 @@ u32  schedule_timeslice(struct psxRegisters *regs);
+ void irq_test(union psxCP0Regs_ *cp0);
+ void gen_interupt(union psxCP0Regs_ *cp0);
+ void events_restore(void);
++// After the events change wholesale (a reset, a loaded state): the next irq_test scans.
++void events_invalidate(void);
+ 
+ #endif // __PSXEVENTS_H__
+diff --git a/libpcsxcore/r3000a.c b/libpcsxcore/r3000a.c
+index 288ea9aa..54509c52 100644
+--- a/libpcsxcore/r3000a.c
++++ b/libpcsxcore/r3000a.c
+@@ -67,6 +67,7 @@ void psxReset() {
+ 	psxMemReset();
+ 
+ 	memset(&psxRegs, 0, offsetof(psxRegisters, ptrs));
++	events_invalidate();
+ 
+ 	psxRegs.pc = 0xbfc00000; // Start in bootstrap
+ 

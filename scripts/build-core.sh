@@ -76,7 +76,9 @@ case "$console:$target" in
   *:linux-x64) make_args=(platform=unix); lib="${name}_libretro.so" ;;
   # The same source and patches as the desktop's core, as wasm objects: no dynarec (the options pin the
   # interpreter everywhere anyway) and no threads, so the browser's machine is the desktop's, byte for byte.
-  *:web) make_args=(platform=emscripten); lib="${name}_libretro_emscripten.bc" ;;
+  # -O3 as the desktop's clang build gets, and LTO, which lets the link inline the interpreter's per-branch
+  # event test into its loop (the Makefile's emscripten default is -O2): about 10 % off a browser's frame.
+  *:web) make_args=(platform=emscripten "CFLAGS_OPT=-O3 -flto"); lib="${name}_libretro_emscripten.bc" ;;
   *:win32-x64)
     make_args=(platform=win64)
     if command -v x86_64-w64-mingw32-gcc >/dev/null && [ "$(uname -s)" = Darwin ]; then

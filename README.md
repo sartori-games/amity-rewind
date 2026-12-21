@@ -84,6 +84,13 @@ frames, the state dumped at frame 1800 equal byte for byte and resumed across in
 1800 more; online, 2 desktops and 2 browsers at 60±20 ms and 3 % loss, no desync. A PS1 frame takes
 about 3.9 ms in the browser's build (1.3 ms native).
 
+Since then (2026-12-21, same machine, PSXNICCC, 4 players) the browser's core is built at -O3 with LTO and
+`patches/pcsx_rearmed/0002` stops the interpreter scanning every pending event after each branch while none
+is due: a browser's frame went from 2.6 to 2.2 ms, a desktop's from 1.14 to 1.02 ms. The patch keeps its
+bookkeeping out of the saved state, so states stay byte for byte those of v0.2.0's helper: the five
+homebrew programs identical to it for 3600 frames (RAM every frame, the whole state at the end), and 2
+v0.2.0 desktops with 2 patched browsers at 60±20 ms and 3 % loss, no desync.
+
 ## The PS2 determinism lab
 
 Every PS2 in a match must compute the same machine, a Mac's arm64 and a PC's x86-64 alike. The
