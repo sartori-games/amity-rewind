@@ -166,7 +166,8 @@ const PS1_REWIND: RewindSpec = RewindSpec { every_frames: 2, bytes_max: 64 << 20
 const PS2_REWIND: Option<RewindSpec> = Some(RewindSpec { every_frames: 10, bytes_max: 96 << 20 });
 /// None in the browser. There (the web build's `bench` under Node, Apple M-series, same disc) a frame on the
 /// interpreters already takes 28 to 45 ms against 16.7, a capture 17 to 19 ms more and a step back 33 to 39 ms; and
-/// the threaded core doesn't land exactly on a state it loads, so a step back wouldn't be the moment it captured.
+/// the threaded core doesn't always land exactly on a state it loads (two runs of three missed), so a step back may
+/// not be the moment it captured.
 #[cfg(target_os = "emscripten")]
 const PS2_REWIND: Option<RewindSpec> = None;
 
