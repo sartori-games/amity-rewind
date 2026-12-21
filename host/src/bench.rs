@@ -77,21 +77,29 @@ fn measure_history(console: &Console, core: &mut Core, pads: &mut Vec<Pad>, play
     println!("history: {depth} of {} captures kept, one every {} frames, in {} MiB", captured.len(), spec.every_frames, spec.bytes_max >> 20);
     let mut steps = Vec::with_capacity(depth);
     let mut state = Vec::new();
-    let mut exact = true;
+    // Two ways to miss: the history giving back other bytes than it was given, or the core not landing on the
+    // bytes it loads (a state loaded and saved again differs).
+    let mut kept = true;
+    let mut landed = true;
     for back in 1..=depth {
+        let wanted = captured[captured.len() - 1 - back];
         let t = Instant::now();
         let past = history.step_back().ok_or("the history ended early")?;
+        kept &= state_checksum(past) == wanted;
         core.load_state(past).map_err(|e| e.to_string())?;
         steps.push(t.elapsed());
         core.save_state(&mut state).map_err(|e| e.to_string())?;
-        exact &= state_checksum(&state) == captured[captured.len() - 1 - back];
+        landed &= state_checksum(&state) == wanted;
     }
     report("history capture", captures);
     if !steps.is_empty() {
         report("history step", steps);
     }
-    if !exact {
-        return Err("rewinding did not land on the states it captured".into());
+    if !kept {
+        return Err("the history gave back other states than it captured".into());
+    }
+    if !landed {
+        return Err("the core did not land on the states it loaded: a state loaded and saved again differs".into());
     }
     println!("rewind: every step back landed on the state it captured");
     Ok(())
