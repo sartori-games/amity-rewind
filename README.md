@@ -31,6 +31,14 @@ leaves the machine.
     match's host picks, and to run every processor on its interpreter: LRPS2's arm64 and x86-64
     recompilers compute different machines, its interpreters the same one. Making a recompiler
     match the interpreter is how it speeds up later, proven with the determinism lab below.
+    A solo game is the exception: nobody has to compute its machine, so it boots on the recompilers
+    (`Console::solo_options`, the window's `boot { solo }`) and the helper refuses to take it online.
+- **The helper runs as the game in front** (`host/src/priority.rs`): the desktop starts it without a
+  window, which macOS and Windows read as background work. It asks for the user-interactive QoS on
+  macOS (the core's threads inherit it, patches/ps2/0014) and opts out of power throttling (EcoQoS)
+  on Windows.
+- **The macOS PS2 core is built with LTO** (`scripts/build-core.sh`, patches/ps2/0016): fewer instructions
+  per frame on both machines, the same machine bit for bit. GCC's builds (Windows, Linux) stay without it.
 
 ## Build
 
@@ -52,7 +60,8 @@ node tools/netplay-sim.mjs --console ps2 --bios <your bios> --disc <your disc> -
 
 `bench` measures a frame, a replayed frame, a save and a load, and fails if replaying from a state
 ever lands somewhere else. `netplay-sim` plays a match between local processes over a simulated
-network and fails on any desync. A homebrew program (a PS-EXE) works as the disc.
+network and fails on any desync. A homebrew program (a PS-EXE) works as the disc. `bench` and `trace` take
+`--machine solo` to run the machine a solo game plays (the PS2's recompilers) instead of the portable one.
 
 On an Apple M-series machine a PS1 frame takes about 1.1 ms (interpreter), a save or load about
 0.07 ms, a state 4.3 MB: a rollback of 8 frames fits inside one 60 Hz frame.
@@ -94,7 +103,7 @@ v0.2.0 desktops with 2 patched browsers at 60±20 ms and 3 % loss, no desync.
 ## The PS2 determinism lab
 
 Every PS2 in a match must compute the same machine, a Mac's arm64 and a PC's x86-64 alike. The
-interpreters do; the recompilers don't yet, so Rewind ships every processor on its interpreter
+interpreters do; the recompilers don't yet, so a PS2 that can play online runs every processor on its interpreter
 (`pcsx2_portable_cpu`), with idle loops skipped to the next event, the same way everywhere
 (patches/ps2/0007: GTA Liberty City Stories went from 18 to under 4 ms a frame on an M-series Mac). Each core patch is checked by running the same scripted session on two
 builds and comparing a hash of the console's RAM every frame:

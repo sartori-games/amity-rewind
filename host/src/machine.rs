@@ -27,6 +27,8 @@ pub struct Boot<'a> {
     pub players: usize,
     /// The console's clock at power on, in Unix seconds: the same on every peer of a match.
     pub clock: u64,
+    /// A machine that never plays with another: it boots on the console's `solo_options`.
+    pub solo: bool,
     /// Private scratch directory for this process (the BIOS link, the core's save directory).
     pub work_dir: &'a Path,
 }
@@ -64,6 +66,12 @@ impl Machine {
 
         let mut options: Vec<(String, String)> =
             console.options.iter().map(|(k, v)| ((*k).to_owned(), (*v).to_owned())).collect();
+        if boot.solo {
+            for (key, value) in console.solo_options {
+                options.retain(|(k, _)| k != key);
+                options.push(((*key).to_owned(), (*value).to_owned()));
+            }
+        }
         if let Some(key) = console.bios_option {
             options.push((key.to_owned(), bios.file_name.to_owned()));
         }

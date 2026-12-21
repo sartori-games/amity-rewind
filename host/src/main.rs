@@ -2,8 +2,8 @@
 //!
 //! ```text
 //! rewind-host serve --token <hex> [console]           talk to the game window over a loopback WebSocket
-//! rewind-host bench --console ps1 --bios <file> --disc <file> [--frames N] [--warmup N] [--players N] [--dump <file>]
-//! rewind-host trace --console ps1 --bios <file> --disc <file> [--frames N] [--hash ram|state] [--from <state> --start N] [--dump <file> --dump-at N]
+//! rewind-host bench --console ps1 --bios <file> --disc <file> [--frames N] [--warmup N] [--players N] [--dump <file>] [--machine solo]
+//! rewind-host trace --console ps1 --bios <file> --disc <file> [--frames N] [--hash ram|state] [--from <state> --start N] [--dump <file> --dump-at N] [--machine solo]
 //! rewind-host identify --console ps1 --bios <file> | --disc <file>
 //! ```
 
@@ -12,12 +12,15 @@ mod audio;
 mod bench;
 mod consoles;
 mod core;
+mod history;
 mod host;
 mod libretro;
 mod machine;
 mod media;
 mod netplay;
 mod pad;
+mod priority;
+mod savefile;
 #[cfg(not(target_os = "emscripten"))]
 mod server;
 mod store;
@@ -67,6 +70,16 @@ impl Args {
         self.required(key).map(PathBuf::from)
     }
 
+    /// `--machine solo` boots the machine a solo session plays (`Console::solo_options`); the default
+    /// `portable` one is what every online peer runs.
+    fn solo(&self) -> Result<bool, String> {
+        match self.get("machine") {
+            None | Some("portable") => Ok(false),
+            Some("solo") => Ok(true),
+            Some(other) => Err(format!("--machine takes portable or solo, not {other}")),
+        }
+    }
+
     /// `--console <id>`, or the first plain word.
     fn console(&self) -> Result<&'static Console, String> {
         let id = self.get("console").or(self.1.first().map(String::as_str)).ok_or("missing the console")?;
@@ -87,6 +100,7 @@ fn run() -> Result<(), String> {
             args.count("warmup", bench::DEFAULT_WARMUP_FRAMES)?,
             args.count("players", bench::DEFAULT_PLAYERS)?,
             args.get("dump").map(std::path::Path::new),
+            args.solo()?,
         ),
         "trace" => trace::run(
             args.console()?,
@@ -113,6 +127,7 @@ fn run() -> Result<(), String> {
                 Some("state") => trace::Hash::State,
                 Some(other) => return Err(format!("--hash takes ram or state, not {other}")),
             },
+            args.solo()?,
         ),
         #[cfg(not(target_os = "emscripten"))]
         "serve" => server::run(args.console()?, args.required("token")?),
@@ -136,6 +151,7 @@ fn run() -> Result<(), String> {
 }
 
 fn main() -> ExitCode {
+    priority::raise();
     match run() {
         Ok(()) => ExitCode::SUCCESS,
         Err(message) => {
