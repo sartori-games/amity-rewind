@@ -81,10 +81,11 @@ impl History {
         // `head` holds the delta now; the new state becomes the head once the delta is packed.
         let packed = lz4_flex::block::compress_into(&self.head, &mut self.packed);
         std::mem::swap(&mut self.head, &mut self.scratch);
-        // `packed` is sized for LZ4's worst case, so this never fails; a delta that won't fit the ring is skipped,
-        // which only makes the next delta span two captures.
-        if let Ok(len) = packed {
-            self.push(len);
+        // `packed` is sized for LZ4's worst case, so compressing never fails. A delta the ring can't hold is the only
+        // way from the new head to the state before it: without it, the past behind the head is out of reach.
+        match packed {
+            Ok(len) if len <= self.ring.len() => self.push(len),
+            _ => self.clear(),
         }
     }
 
@@ -116,11 +117,9 @@ impl History {
         self.write = 0;
     }
 
-    /// Copies the first `len` bytes of `packed` in after the newest delta, dropping the oldest ones in its way.
+    /// Copies the first `len` bytes of `packed` (no more than the ring holds) in after the newest delta, dropping the
+    /// oldest ones in its way.
     fn push(&mut self, len: usize) {
-        if len > self.ring.len() {
-            return;
-        }
         if self.entries.len() == ENTRIES_MAX {
             self.entries.pop_front();
         }
@@ -201,6 +200,25 @@ mod tests {
         assert_eq!(history.step_back(), Some(state_at(101).as_slice()));
         assert_eq!(history.step_back(), Some(state_at(100).as_slice()));
         assert_eq!(history.step_back(), Some(state_at(7).as_slice()));
+    }
+
+    #[test]
+    fn a_delta_too_big_for_the_ring_forgets_the_past_behind_it() {
+        let mut history = History::new(&RewindSpec { every_frames: 1, bytes_max: STATE_BYTES / 2 }, STATE_BYTES);
+        record(&mut history, 0..5);
+        assert!(history.depth() > 0);
+        // Noise shares nothing with the state before it: its delta packs to about the whole state.
+        let mut noise = 0x9e37_79b9_u32;
+        *history.capture_buffer() = (0..STATE_BYTES)
+            .map(|_| {
+                noise ^= noise << 13;
+                noise ^= noise >> 17;
+                noise ^= noise << 5;
+                noise as u8
+            })
+            .collect();
+        history.commit();
+        assert_eq!(history.step_back(), None);
     }
 
     #[test]
