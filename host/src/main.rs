@@ -12,6 +12,7 @@ mod audio;
 mod bench;
 mod consoles;
 mod core;
+mod history;
 mod host;
 mod libretro;
 mod machine;
@@ -19,6 +20,7 @@ mod media;
 mod netplay;
 mod pad;
 mod priority;
+mod savefile;
 #[cfg(not(target_os = "emscripten"))]
 mod server;
 mod store;

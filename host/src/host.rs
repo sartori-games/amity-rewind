@@ -3,18 +3,21 @@
 //! (`web.rs`). Both feed `Host` the window's messages, call `tick` once per frame of real time, and
 //! deliver what it puts in its `Outbox`. Pacing belongs to them: `frame_time` says how long a frame is.
 
+use std::io::Read;
 use std::panic::AssertUnwindSafe;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use crate::consoles::Console;
-use crate::core::{PixelFormat, MAX_PORTS};
+use crate::core::MAX_PORTS;
+use crate::history::History;
 use crate::machine::{Boot, Machine};
 use crate::media;
 use crate::netplay::{NetEvent, Netplay, Roster, Stall};
 use crate::pad::Pad;
+use crate::savefile;
 use crate::store;
-use crate::wire::{self, Command, Event, Inbound};
+use crate::wire::{self, Command, Event, Inbound, SlotInfo};
 
 /// How often the window hears the session's numbers.
 const STATS_INTERVAL: Duration = Duration::from_secs(1);
@@ -34,6 +37,27 @@ enum Mode {
     Online(Netplay),
 }
 
+/// How fast an offline console plays (`set-speed`).
+#[derive(Clone, Copy)]
+struct Speed {
+    /// Frames emulated per frame of real time; only the last is drawn and heard, so sound never piles up.
+    frames: u32,
+    /// Frames of real time per emulated frame: above 1 in slow motion, whose sound plays stretched to fit.
+    pace: f64,
+}
+
+impl Speed {
+    const NORMAL: Speed = Speed { frames: 1, pace: 1.0 };
+
+    fn of(speed: f64) -> Option<Speed> {
+        // `contains` is false for NaN too.
+        if !(wire::SPEED_MIN..=wire::SPEED_MAX).contains(&speed) {
+            return None;
+        }
+        Some(if speed >= 1.0 { Speed { frames: speed.round() as u32, pace: 1.0 } } else { Speed { frames: 1, pace: 1.0 / speed } })
+    }
+}
+
 struct Session {
     machine: Machine,
     mode: Option<Mode>,
@@ -48,6 +72,12 @@ struct Session {
     /// Booted on the console's solo options: its machine is this computer's alone, so it never plays
     /// online, never takes a peer's state and never gives its own (peers run the portable machine).
     solo: bool,
+    /// Offline only, like everything below.
+    speed: Speed,
+    /// The recent past, on consoles that keep one.
+    history: Option<History>,
+    /// Running backwards through `history`, silent.
+    rewinding: bool,
 }
 
 pub struct Host<O: Outbox> {
@@ -63,6 +93,8 @@ pub struct Host<O: Outbox> {
     waiting: bool,
     /// Cleared by `stop`: the transport closes once it has delivered what is queued.
     pub open: bool,
+    /// The last `TAG_FILE`, for the `import-*` command that follows it.
+    pending_file: Option<Vec<u8>>,
 }
 
 #[derive(Default)]
@@ -72,14 +104,6 @@ struct Stats {
     /// Frames that waited for a peer at least once.
     stalled: u32,
     rollback_max: usize,
-}
-
-fn pixel_format_byte(format: PixelFormat) -> u8 {
-    match format {
-        PixelFormat::Rgb1555 => 0,
-        PixelFormat::Xrgb8888 => 1,
-        PixelFormat::Rgb565 => 2,
-    }
 }
 
 /// Writes through a temporary file, so a crash never leaves a half-written memory card.
@@ -102,6 +126,7 @@ impl<O: Outbox> Host<O> {
             stats: Stats::default(),
             waiting: false,
             open: true,
+            pending_file: None,
         }
     }
 
@@ -138,6 +163,10 @@ impl<O: Outbox> Host<O> {
                 (None, _) => self.error(None, "malformed machine state"),
                 (_, None) => self.error(None, "no console booted"),
             },
+            Some(Inbound::File(body)) if body.len() <= savefile::file_max_bytes(self.console.state_max_bytes) => {
+                self.pending_file = Some(body.to_vec());
+            }
+            Some(Inbound::File(_)) => self.error(None, "file too large"),
             _ => self.error(None, "malformed binary message"),
         }
     }
@@ -166,21 +195,71 @@ impl<O: Outbox> Host<O> {
             Command::Snapshot => self.snapshot(),
             Command::Pause => self.with_session(|s| s.paused = true),
             Command::Resume => self.with_session(|s| s.paused = false),
-            Command::Reset => self.offline_only(|s| {
-                s.machine.core.reset();
-                Ok(())
-            }),
-            Command::SaveSlot { slot } => self.offline_only(|s| {
-                let path = store::slot(s.disc_id.as_deref().ok_or("no saves without a card")?, slot)?;
-                let mut state = Vec::new();
-                s.machine.core.save_state(&mut state).map_err(|e| e.to_string())?;
-                write_atomically(&path, &state).map_err(|e| e.to_string())
-            }),
-            Command::LoadSlot { slot } => self.offline_only(|s| {
-                let path = store::slot(s.disc_id.as_deref().ok_or("no saves without a card")?, slot)?;
-                let state = std::fs::read(&path).map_err(|e| e.to_string())?;
-                s.machine.core.load_state(&state).map_err(|e| e.to_string())
-            }),
+            Command::Reset => {
+                let done = self.offline(|_, s| {
+                    s.machine.core.reset();
+                    Ok(())
+                });
+                self.answer(None, done);
+            }
+            Command::SaveSlot { slot, id } => {
+                let done = self.offline(|console, s| save_slot(console, s, slot));
+                self.answer(id, done);
+            }
+            Command::LoadSlot { slot, id } => {
+                let done = self.offline(|console, s| load_slot(console, s, slot));
+                self.answer(id, done);
+            }
+            Command::SetSpeed { speed } => {
+                let Some(speed) = Speed::of(speed) else { return self.error(None, "speed out of range") };
+                if let Err(e) = self.offline(|_, s| {
+                    s.speed = speed;
+                    Ok(())
+                }) {
+                    self.error(None, e);
+                }
+            }
+            Command::Rewind { on } => {
+                let done = self.offline(|_, s| {
+                    if on && s.history.is_none() {
+                        return Err("this console can't rewind".into());
+                    }
+                    s.rewinding = on;
+                    Ok(())
+                });
+                if let Err(e) = done {
+                    self.error(None, e);
+                }
+            }
+            Command::ListSlots { id, disc } => self.list_slots(id, &disc),
+            Command::DeleteSlot { id, disc, slot } => {
+                let done = store::slot(&disc, slot).and_then(|path| match std::fs::remove_file(path) {
+                    Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.to_string()),
+                    _ => Ok(()),
+                });
+                self.answer(Some(id), done);
+            }
+            Command::ExportSlot { id, disc, slot } => {
+                let file = store::slot(&disc, slot).and_then(|path| std::fs::read(path).map_err(|e| e.to_string()));
+                self.send_file(id, file);
+            }
+            Command::ExportCard { id, disc } => {
+                if self.session.as_ref().is_some_and(|s| s.disc_id.as_deref() == Some(disc.as_str())) {
+                    self.flush_card(false);
+                }
+                let file = store::card(&disc).and_then(|path| std::fs::read(path).map_err(|e| e.to_string()));
+                self.send_file(id, file);
+            }
+            Command::ImportSlot { id, disc, slot } => {
+                let file = self.pending_file.take();
+                let done = self.import_slot(file, &disc, slot);
+                self.answer(Some(id), done);
+            }
+            Command::ImportCard { id, disc } => {
+                let file = self.pending_file.take();
+                let done = self.import_card(file, &disc);
+                self.answer(Some(id), done);
+            }
             Command::Stop => {
                 self.flush_card(true);
                 self.send_event(&Event::Stopped);
@@ -196,17 +275,65 @@ impl<O: Outbox> Host<O> {
         }
     }
 
-    /// Slots and resets would put one peer's machine out of step with the others: offline only.
-    fn offline_only(&mut self, f: impl FnOnce(&mut Session) -> Result<(), String>) {
-        let result = match &mut self.session {
-            Some(session) if !matches!(session.mode, Some(Mode::Online(_))) => f(session),
+    /// Slots, resets, speed and rewind would put one peer's machine out of step with the others: offline only.
+    fn offline(&mut self, f: impl FnOnce(&Console, &mut Session) -> Result<(), String>) -> Result<(), String> {
+        match &mut self.session {
+            Some(session) if !matches!(session.mode, Some(Mode::Online(_))) => f(self.console, session),
             Some(_) => Err("not during an online match".into()),
             None => Err("no console booted".into()),
-        };
-        match result {
-            Ok(()) => self.send_event(&Event::Saved),
-            Err(e) => self.error(None, e),
         }
+    }
+
+    /// Says how a command that waits for its answer went: `saved`, or an `error` with its `id`.
+    fn answer(&mut self, id: Option<u32>, done: Result<(), String>) {
+        match done {
+            Ok(()) => self.send_event(&Event::Saved { id }),
+            Err(e) => self.error(id, e),
+        }
+    }
+
+    fn send_file(&mut self, id: u32, file: Result<Vec<u8>, String>) {
+        match file {
+            Ok(bytes) => self.out.binary(wire::file_message(id, &bytes)),
+            Err(e) => self.error(Some(id), e),
+        }
+    }
+
+    /// The slots `disc` holds, each with its thumbnail first, then `slots` with their times. A file this version
+    /// can't read is no save to offer, and is left alone.
+    fn list_slots(&mut self, id: u32, disc: &str) {
+        let mut slots = Vec::new();
+        for slot in 0..=store::AUTO_SLOT {
+            let path = match store::slot(disc, slot) {
+                Ok(path) => path,
+                Err(e) => return self.error(Some(id), e),
+            };
+            let Ok(head) = read_head(&path) else { continue };
+            if let Ok(file) = savefile::read(&head, self.console.id, disc) {
+                self.out.binary(wire::thumb_message(id, slot, &file.thumb));
+                slots.push(SlotInfo { slot, saved_at: file.saved_at });
+            }
+        }
+        self.send_event(&Event::Slots { id, slots });
+    }
+
+    fn import_slot(&self, file: Option<Vec<u8>>, disc: &str, slot: u8) -> Result<(), String> {
+        let file = file.ok_or("no file received")?;
+        // Inflating the state checks every byte of the file before it is kept.
+        savefile::read(&file, self.console.id, disc)?.state(self.console.state_max_bytes)?;
+        write_atomically(&store::slot(disc, slot)?, &file).map_err(|e| e.to_string())
+    }
+
+    fn import_card(&self, file: Option<Vec<u8>>, disc: &str) -> Result<(), String> {
+        let file = file.ok_or("no file received")?;
+        if file.len() != self.console.card_bytes {
+            return Err("not a memory card of this console".into());
+        }
+        // The running console keeps its card in memory and would write over this one.
+        if self.session.as_ref().is_some_and(|s| s.disc_id.as_deref() == Some(disc)) {
+            return Err("not while this disc plays".into());
+        }
+        write_atomically(&store::card(disc)?, &file).map_err(|e| e.to_string())
     }
 
     fn boot(&mut self, bios: &str, disc: &str, players: usize, card: Option<String>, clock: Option<u64>, solo: bool) {
@@ -244,9 +371,21 @@ impl<O: Outbox> Host<O> {
             card_written = ram.to_vec();
         }
         let fps = machine.core.fps;
-        let booted = Event::Booted { bios: &machine.bios_label, fps };
+        let booted = Event::Booted { bios: &machine.bios_label, fps, rewind: self.console.rewind.is_some() };
         self.send_event(&booted);
-        self.session = Some(Session { machine, mode: None, paused: false, card_path, card_written, pending_state: None, disc_id: card, solo });
+        self.session = Some(Session {
+            machine,
+            mode: None,
+            paused: false,
+            card_path,
+            card_written,
+            pending_state: None,
+            disc_id: card,
+            solo,
+            speed: Speed::NORMAL,
+            history: None,
+            rewinding: false,
+        });
     }
 
     fn play(&mut self, mut roster: Roster, online: bool, from_state: bool) {
@@ -274,6 +413,13 @@ impl<O: Outbox> Host<O> {
         } else {
             session.mode = Some(Mode::Offline);
         }
+        session.speed = Speed::NORMAL;
+        session.rewinding = false;
+        // Only an offline console rewinds; its history starts with each play, so a match's past never carries over.
+        session.history = match (&self.console.rewind, online) {
+            (Some(spec), false) => Some(History::new(spec, session.machine.core.state_size())),
+            _ => None,
+        };
         session.paused = false;
     }
 
@@ -316,11 +462,7 @@ impl<O: Outbox> Host<O> {
         let mut net_events = Vec::new();
         let ran = match &mut session.mode {
             None => return false,
-            Some(Mode::Offline) => {
-                session.machine.core.set_pads(&self.pads);
-                session.machine.core.run_frame(true);
-                true
-            }
+            Some(Mode::Offline) => play_offline(session, &self.pads),
             Some(Mode::Online(net)) => {
                 let core = &mut session.machine.core;
                 let pads = &self.pads;
@@ -369,14 +511,14 @@ impl<O: Outbox> Host<O> {
     fn present(&mut self) {
         let Some(session) = &mut self.session else { return };
         let core = &mut session.machine.core;
-        let source_rate = core.sample_rate;
+        let rate = core.sample_rate / session.speed.pace;
         core.take_audio(&mut self.audio_buf);
-        if !self.audio_buf.is_empty() {
-            self.out.sound(&self.audio_buf, source_rate);
+        if !self.audio_buf.is_empty() && !session.rewinding {
+            self.out.sound(&self.audio_buf, rate);
         }
         let picture = core.with_picture(|p| {
             (p.serial != self.last_picture && p.width > 0)
-                .then(|| (p.serial, wire::picture_message(p.width, p.height, pixel_format_byte(p.format), &p.pixels)))
+                .then(|| (p.serial, wire::picture_message(p.width, p.height, wire::pixel_format_byte(p.format), &p.pixels)))
         });
         if let Some((serial, message)) = picture {
             self.last_picture = serial;
@@ -414,12 +556,63 @@ impl<O: Outbox> Host<O> {
         let session = self.session.as_ref()?;
         let pace = match &session.mode {
             None => return None,
-            Some(Mode::Offline) => 1.0,
+            Some(Mode::Offline) => session.speed.pace,
             Some(Mode::Online(net)) => net.pace(),
         };
         (!session.paused).then(|| Duration::from_secs_f64(pace / session.machine.core.fps))
     }
 
+}
+
+/// One frame of real time offline: `speed.frames` frames forward, or one step back while rewinding. True when the
+/// frame's time was spent, even holding still at the start of the history.
+fn play_offline(session: &mut Session, pads: &[Pad]) -> bool {
+    let core = &mut session.machine.core;
+    if session.rewinding {
+        let Some(state) = session.history.as_mut().and_then(History::step_back) else { return true };
+        // The history holds states this core saved a moment ago; one it refuses leaves the console where it was.
+        if core.load_state(state).is_ok() {
+            // Draws the moment it went back to.
+            core.run_frame(true);
+        }
+        return true;
+    }
+    core.set_pads(pads);
+    let frames = session.speed.frames;
+    for frame in 1..=frames {
+        core.run_frame(frame == frames);
+        if let Some(history) = &mut session.history
+            && history.frame_played()
+            && core.save_state(history.capture_buffer()).is_ok()
+        {
+            history.commit();
+        }
+    }
+    true
+}
+
+fn save_slot(console: &Console, session: &mut Session, slot: u8) -> Result<(), String> {
+    let disc = session.disc_id.as_deref().ok_or("no saves without a card")?;
+    let path = store::slot(disc, slot)?;
+    let core = &mut session.machine.core;
+    let mut state = Vec::new();
+    core.save_state(&mut state).map_err(|e| e.to_string())?;
+    let thumb = core.with_picture(savefile::thumbnail);
+    write_atomically(&path, &savefile::encode(console.id, disc, unix_now(), &thumb, &state)).map_err(|e| e.to_string())
+}
+
+fn load_slot(console: &Console, session: &mut Session, slot: u8) -> Result<(), String> {
+    let disc = session.disc_id.as_deref().ok_or("no saves without a card")?;
+    let file = std::fs::read(store::slot(disc, slot)?).map_err(|e| e.to_string())?;
+    let state = savefile::read(&file, console.id, disc)?.state(console.state_max_bytes)?;
+    session.machine.core.load_state(&state).map_err(|e| e.to_string())
+}
+
+/// A slot file's first bytes: enough for its header and thumbnail, without reading a state of tens of megabytes.
+fn read_head(path: &Path) -> std::io::Result<Vec<u8>> {
+    let mut head = Vec::new();
+    std::fs::File::open(path)?.take(savefile::HEAD_MAX_BYTES as u64).read_to_end(&mut head)?;
+    Ok(head)
 }
 
 /// This machine's clock in Unix seconds, for a window that names no boot clock.

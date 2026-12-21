@@ -8,8 +8,10 @@ use std::path::PathBuf;
 const APP_DIR: &str = "Amity Rewind";
 /// A disc's identity: SHA-256 hex (media.rs `disc_identity`).
 const DISC_ID_LEN: usize = 64;
-/// Save slots per disc.
+/// Save slots per disc the player picks from.
 pub const SLOTS: u8 = 8;
+/// One more slot, past the player's: the window saves there when the player leaves, to continue from later.
+pub const AUTO_SLOT: u8 = SLOTS;
 
 /// Replaces the whole folder (tools/netplay-sim.mjs points it at a temporary one).
 const DATA_DIR_ENV: &str = "REWIND_DATA_DIR";
@@ -49,9 +51,9 @@ pub fn card(disc_id: &str) -> Result<PathBuf, String> {
     file("cards", format!("{disc_id}.mcd"))
 }
 
-/// A save slot of this disc.
+/// A save slot of this disc, the player's or the automatic one.
 pub fn slot(disc_id: &str, slot: u8) -> Result<PathBuf, String> {
-    if !is_disc_id(disc_id) || slot >= SLOTS {
+    if !is_disc_id(disc_id) || slot > AUTO_SLOT {
         return Err("not a disc identity and slot".into());
     }
     file("states", format!("{disc_id}-{slot}.state"))
@@ -67,6 +69,6 @@ mod tests {
         assert!(!is_disc_id(&"A".repeat(64)));
         assert!(!is_disc_id("../../etc/passwd"));
         assert!(!is_disc_id(&format!("{}/x", "a".repeat(62))));
-        assert!(slot(&"a".repeat(64), SLOTS).is_err());
+        assert!(slot(&"a".repeat(64), AUTO_SLOT + 1).is_err());
     }
 }
