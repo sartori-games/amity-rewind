@@ -162,7 +162,13 @@ const PS1_REWIND: RewindSpec = RewindSpec { every_frames: 2, bytes_max: 64 << 20
 /// The PS2's, sparse: a 49 MB state takes 5.5 ms to capture and 21 ms to step back to (Apple M-series, `bench` on a
 /// retail disc), so one capture every ten frames costs about half a millisecond a frame. Sixty captures fit in well
 /// under the ring, at most 1.6 MB a delta.
-const PS2_REWIND: RewindSpec = RewindSpec { every_frames: 10, bytes_max: 96 << 20 };
+#[cfg(not(target_os = "emscripten"))]
+const PS2_REWIND: Option<RewindSpec> = Some(RewindSpec { every_frames: 10, bytes_max: 96 << 20 });
+/// None in the browser. There (the web build's `bench` under Node, Apple M-series, same disc) a frame on the
+/// interpreters already takes 28 to 45 ms against 16.7, a capture 17 to 19 ms more and a step back 33 to 39 ms; and
+/// the threaded core doesn't land exactly on a state it loads, so a step back wouldn't be the moment it captured.
+#[cfg(target_os = "emscripten")]
+const PS2_REWIND: Option<RewindSpec> = None;
 
 pub const CONSOLES: &[Console] = &[
     Console {
@@ -199,7 +205,7 @@ pub const CONSOLES: &[Console] = &[
         netcode: Netcode::Lockstep,
         state_max_bytes: PS2_STATE_MAX_BYTES,
         card_bytes: PS2_CARD_BYTES,
-        rewind: Some(PS2_REWIND),
+        rewind: PS2_REWIND,
     },
 ];
 
