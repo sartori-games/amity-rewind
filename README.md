@@ -103,7 +103,7 @@ v0.2.0 desktops with 2 patched browsers at 60±20 ms and 3 % loss, no desync.
 ## The PS2 determinism lab
 
 Every PS2 in a match must compute the same machine, a Mac's arm64 and a PC's x86-64 alike. The
-interpreters do; the recompilers don't yet, so Rewind ships every processor on its interpreter
+interpreters do; the recompilers don't yet, so a PS2 that can play online runs every processor on its interpreter
 (`pcsx2_portable_cpu`), with idle loops skipped to the next event, the same way everywhere
 (patches/ps2/0007: GTA Liberty City Stories went from 18 to under 4 ms a frame on an M-series Mac). Each core patch is checked by running the same scripted session on two
 builds and comparing a hash of the console's RAM every frame:
