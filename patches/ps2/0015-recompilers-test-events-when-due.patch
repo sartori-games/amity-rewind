@@ -1,0 +1,20 @@
+Recompilers: the interpreted stretches a recompiler hands back (the arm64 EE JIT ends most blocks on the
+interpreter) test events once they are due, as the recompiled blocks do, instead of at every taken branch:
+the test runs the IOP up to the EE, and running it in smaller slices only costs time (~18 % of the EE
+thread in GTA LCS). The interpreter, which every online machine runs (pcsx2_portable_cpu), is unchanged.
+
+--- a/pcsx2/Interpreter.c
++++ b/pcsx2/Interpreter.c
+@@ -238,7 +238,11 @@
+ {
+ 	_doBranch_shared( target );
+ 	intUpdateCPUCycles();
+-	intEventTest();
++	/* The interpreter, the portable machine, tests events at every taken branch. A recompiler's
++	 * stretch of interpreted code tests them once they are due, as its own blocks do: testing
++	 * early runs the IOP in more, smaller slices for nothing but time. */
++	if (Cpu == &intCpu || (s64)(cpuRegs.cycle - cpuRegs.nextEventCycle) >= 0)
++		intEventTest();
+ }
+ 
+ void intDoBranch(u32 target)

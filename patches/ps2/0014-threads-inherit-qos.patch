@@ -1,0 +1,28 @@
+QoS: on Apple the emulator's threads take the QoS of the thread that creates them instead of the default, so
+the frontend sets it for all of them (the EE, the GS and its rasterizers, VU1) by its own thread's.
+
+diff --git a/libretro/libretro-common/rthreads/rthreads.c b/libretro/libretro-common/rthreads/rthreads.c
+index 365df4e..82a0566 100644
+--- a/libretro/libretro-common/rthreads/rthreads.c
++++ b/libretro/libretro-common/rthreads/rthreads.c
+@@ -36,6 +36,9 @@
+ #endif
+ 
+ #include <stdlib.h>
++#if defined(__APPLE__)
++#include <pthread/qos.h>
++#endif
+ #include <string.h>
+ 
+ #include <boolean.h>
+@@ -1419,6 +1422,10 @@ static sthread_t *sthread_create_ex(void (*thread_func)(void*),
+     * for PS2 disc scanning and other reasons, we'd like 2MB. A caller
+     * asking for more than that gets it below. */
+    pthread_attr_setstacksize(&thread_attr, stack_size > 0x200000 ? stack_size : 0x200000);
++   /* A new thread starts at the default QoS whatever its creator runs at, and macOS puts default work on
++    * efficiency cores when it likes. The emulator's threads (EE, GS, rasterizers, VU1) take their
++    * creator's, so the frontend decides for all of them by its own thread's. */
++   pthread_attr_set_qos_class_np(&thread_attr, qos_class_self(), 0);
+    thread_attr_needed = true;
+ #else
+    if (stack_size)

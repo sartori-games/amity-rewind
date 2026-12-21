@@ -28,8 +28,10 @@ pub enum Command {
     /// Loads the console with the player's files. `card` names the host's memory card by the disc's
     /// identity (store.rs); a guest passes none and plays on the card that arrives with the host's state.
     /// `clock` is the console's clock at power on (Unix seconds), chosen by the match's host; a
-    /// window that sends none (Rewind 0.2) gets this machine's clock.
-    Boot { bios: String, disc: String, players: usize, card: Option<String>, clock: Option<u64> },
+    /// window that sends none (Rewind 0.2) gets this machine's clock. `solo` boots a machine that plays
+    /// alone for its whole life, on the console's faster options (`Console::solo_options`); a window
+    /// that sends none (Rewind 0.3 and older) gets the portable machine every peer can share.
+    Boot { bios: String, disc: String, players: usize, card: Option<String>, clock: Option<u64>, solo: Option<bool> },
     /// Starts (or restarts) play. `local` are the seats this machine plays; with `online` the
     /// other seats are peers reached through `TAG_NET`. `from_state` loads the last `TAG_STATE` first.
     /// `match_id` is the same on every peer and new for every (re)start.
@@ -222,5 +224,13 @@ mod tests {
         assert!(matches!(slot, Command::SaveSlot { slot: 3 }));
         // Slots are numbers in the helper's own folder: a path is refused.
         assert!(serde_json::from_str::<Command>(r#"{"type":"save-slot","path":"/tmp/a"}"#).is_err());
+    }
+
+    #[test]
+    fn a_boot_is_portable_unless_the_window_says_solo() {
+        let older: Command = serde_json::from_str(r#"{"type":"boot","bios":"b","disc":"d","players":2,"card":"c"}"#).unwrap();
+        assert!(matches!(older, Command::Boot { solo: None, .. }));
+        let solo: Command = serde_json::from_str(r#"{"type":"boot","bios":"b","disc":"d","players":1,"solo":true}"#).unwrap();
+        assert!(matches!(solo, Command::Boot { solo: Some(true), card: None, .. }));
     }
 }

@@ -46,9 +46,9 @@ pub fn scripted_pads(into: &mut Vec<Pad>, players: usize, frame: usize, seed: us
 }
 
 /// `dump`: where to write the state after the scripted run, to compare two machines byte by byte when they disagree.
-pub fn run(console: &'static Console, bios: &Path, disc: &Path, frames: usize, warmup: usize, players: usize, dump: Option<&Path>) -> Result<(), String> {
+pub fn run(console: &'static Console, bios: &Path, disc: &Path, frames: usize, warmup: usize, players: usize, dump: Option<&Path>, solo: bool) -> Result<(), String> {
     let work_dir = std::env::temp_dir().join(format!("rewind-bench-{}", std::process::id()));
-    let mut machine = Machine::boot(Boot { console, bios, disc, players, clock: crate::machine::FIXED_CLOCK, work_dir: &work_dir })?;
+    let mut machine = Machine::boot(Boot { console, bios, disc, players, clock: crate::machine::FIXED_CLOCK, solo, work_dir: &work_dir })?;
     let core = &mut machine.core;
     let mut pads = Vec::with_capacity(players);
     println!("{}: BIOS {}, {:.3} fps, {} Hz audio", console.id, machine.bios_label, core.fps, core.sample_rate);

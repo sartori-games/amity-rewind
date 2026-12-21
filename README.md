@@ -31,6 +31,12 @@ leaves the machine.
     match's host picks, and to run every processor on its interpreter: LRPS2's arm64 and x86-64
     recompilers compute different machines, its interpreters the same one. Making a recompiler
     match the interpreter is how it speeds up later, proven with the determinism lab below.
+    A solo game is the exception: nobody has to compute its machine, so it boots on the recompilers
+    (`Console::solo_options`, the window's `boot { solo }`) and the helper refuses to take it online.
+- **The helper runs as the game in front** (`host/src/priority.rs`): the desktop starts it without a
+  window, which macOS and Windows read as background work. It asks for the user-interactive QoS on
+  macOS (the core's threads inherit it, patches/ps2/0014) and opts out of power throttling (EcoQoS)
+  on Windows.
 
 ## Build
 
@@ -52,7 +58,8 @@ node tools/netplay-sim.mjs --console ps2 --bios <your bios> --disc <your disc> -
 
 `bench` measures a frame, a replayed frame, a save and a load, and fails if replaying from a state
 ever lands somewhere else. `netplay-sim` plays a match between local processes over a simulated
-network and fails on any desync. A homebrew program (a PS-EXE) works as the disc.
+network and fails on any desync. A homebrew program (a PS-EXE) works as the disc. `bench` and `trace` take
+`--machine solo` to run the machine a solo game plays (the PS2's recompilers) instead of the portable one.
 
 On an Apple M-series machine a PS1 frame takes about 1.1 ms (interpreter), a save or load about
 0.07 ms, a state 4.3 MB: a rollback of 8 frames fits inside one 60 Hz frame.

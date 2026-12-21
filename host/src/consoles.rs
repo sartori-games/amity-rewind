@@ -58,6 +58,9 @@ pub struct Console {
     pub disc_extensions: &'static [&'static str],
     /// Core options fixed for every session; rollback needs them identical on every peer.
     pub options: &'static [(&'static str, &'static str)],
+    /// Options that replace `options` on a machine that plays alone (`Boot::solo`): no other machine
+    /// has to compute the same one, so speed wins over portability.
+    pub solo_options: &'static [(&'static str, &'static str)],
     /// The option that turns on the four-player adapter, and its values.
     pub multitap: Option<Multitap>,
     pub max_players: usize,
@@ -134,6 +137,14 @@ const PS2_OPTIONS: &[(&str, &str)] = &[
     ("pcsx2_portable_cpu", "enabled"),
 ];
 
+/// The PS2 alone runs LRPS2's recompilers, whichever this computer's (arm64 or x86-64). MTVU stays off:
+/// it stalled GTA Liberty City Stories for seconds at a time on an M5.
+#[cfg(not(target_os = "emscripten"))]
+const PS2_SOLO_OPTIONS: &[(&str, &str)] = &[("pcsx2_portable_cpu", "disabled")];
+/// The browser's core has no recompilers (patches/ps2/0011): alone or not, it runs the portable machine.
+#[cfg(target_os = "emscripten")]
+const PS2_SOLO_OPTIONS: &[(&str, &str)] = &[];
+
 /// Bytes of a PS1 state are about 4.3 MB and a card 128 KiB; 16 MiB leaves room.
 const PS1_STATE_MAX_BYTES: usize = 16 << 20;
 /// A PS2 state is about 50 MB (32 MiB of EE RAM, the GS's 4 MiB, the rest) and a card 8.25 MiB.
@@ -151,6 +162,7 @@ pub const CONSOLES: &[Console] = &[
         pad_device: lr::DEVICE_DUALSHOCK,
         disc_extensions: &["cue", "chd", "m3u", "bin"],
         options: PS1_OPTIONS,
+        solo_options: &[],
         multitap: Some(Multitap { key: "pcsx_rearmed_multitap", off: "disabled", on: "port 1", players_without: 2 }),
         max_players: 4,
         netcode: Netcode::Rollback,
@@ -167,6 +179,7 @@ pub const CONSOLES: &[Console] = &[
         pad_device: lr::DEVICE_JOYPAD,
         disc_extensions: &["iso", "chd", "cso", "cue", "m3u", "bin"],
         options: PS2_OPTIONS,
+        solo_options: PS2_SOLO_OPTIONS,
         multitap: Some(Multitap { key: "pcsx2_multitap", off: "disabled", on: "port 1", players_without: 2 }),
         max_players: 4,
         netcode: Netcode::Lockstep,

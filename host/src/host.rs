@@ -45,6 +45,9 @@ struct Session {
     pending_state: Option<wire::MachineState>,
     /// The disc's identity the card and slots are named for; none for a guest.
     disc_id: Option<String>,
+    /// Booted on the console's solo options: its machine is this computer's alone, so it never plays
+    /// online, never takes a peer's state and never gives its own (peers run the portable machine).
+    solo: bool,
 }
 
 pub struct Host<O: Outbox> {
@@ -154,7 +157,9 @@ impl<O: Outbox> Host<O> {
                 }
             }
             Command::Identify { id, .. } => self.error(Some(id), "identify takes exactly one of bios or disc"),
-            Command::Boot { bios, disc, players, card, clock } => self.boot(&bios, &disc, players, card, clock),
+            Command::Boot { bios, disc, players, card, clock, solo } => {
+                self.boot(&bios, &disc, players, card, clock, solo.unwrap_or(false))
+            }
             Command::Play { match_id, players, local, online, input_delay, from_state } => {
                 self.play(Roster { match_id, players, local, input_delay, fps: 0, netcode: self.console.netcode }, online, from_state)
             }
@@ -204,7 +209,7 @@ impl<O: Outbox> Host<O> {
         }
     }
 
-    fn boot(&mut self, bios: &str, disc: &str, players: usize, card: Option<String>, clock: Option<u64>) {
+    fn boot(&mut self, bios: &str, disc: &str, players: usize, card: Option<String>, clock: Option<u64>, solo: bool) {
         // Booting twice would load a second core into this process; the window starts a new host instead.
         if self.session.is_some() {
             return self.error(None, "already booted");
@@ -215,6 +220,7 @@ impl<O: Outbox> Host<O> {
             disc: Path::new(disc),
             players,
             clock: clock.unwrap_or_else(unix_now),
+            solo,
             work_dir: &self.work_dir,
         });
         let mut machine = match booted {
@@ -240,11 +246,14 @@ impl<O: Outbox> Host<O> {
         let fps = machine.core.fps;
         let booted = Event::Booted { bios: &machine.bios_label, fps };
         self.send_event(&booted);
-        self.session = Some(Session { machine, mode: None, paused: false, card_path, card_written, pending_state: None, disc_id: card });
+        self.session = Some(Session { machine, mode: None, paused: false, card_path, card_written, pending_state: None, disc_id: card, solo });
     }
 
     fn play(&mut self, mut roster: Roster, online: bool, from_state: bool) {
         let Some(session) = &mut self.session else { return self.error(None, "no console booted") };
+        if session.solo && (online || from_state) {
+            return self.error(None, "a solo machine plays alone");
+        }
         if from_state {
             let Some(state) = session.pending_state.take() else { return self.error(None, "no machine state received") };
             let core = &mut session.machine.core;
@@ -270,6 +279,9 @@ impl<O: Outbox> Host<O> {
 
     fn snapshot(&mut self) {
         let Some(session) = &mut self.session else { return self.error(None, "no console booted") };
+        if session.solo {
+            return self.error(None, "a solo machine plays alone");
+        }
         let core = &mut session.machine.core;
         let mut state = Vec::new();
         if let Err(e) = core.save_state(&mut state) {
