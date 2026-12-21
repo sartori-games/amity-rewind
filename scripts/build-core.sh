@@ -48,6 +48,11 @@ if [ "$console" = ps2 ]; then
   cflags="-ffp-contract=off${REWIND_LAB:+ -DREWIND_LAB}"
   cmake_args=(-DCMAKE_BUILD_TYPE=Release -DLIBRETRO=ON -DUSE_VULKAN=OFF -DUSE_OPENGL=OFF
     "-DCMAKE_C_FLAGS=$cflags" "-DCMAKE_CXX_FLAGS=$cflags")
+  # LTO over the emulator's own sources on Apple (upstream's subset; patches/ps2/0016 makes it link on arm64):
+  # 3 % fewer instructions on the interpreter every online machine runs and 8 % fewer on the recompilers, GTA LCS
+  # gameplay on an M5, the machine itself identical. Not with GCC: it reads the GS format table through a C and a
+  # C++ type (GSState.c, GSLocalMemory.h) and warns its LTO may misoptimize that, untestable from a Mac.
+  case "$target" in darwin-*) cmake_args+=(-DLTO_PCSX2_CORE=ON) ;; esac
   case "$target" in
     darwin-arm64) cmake_args+=(-DCMAKE_OSX_ARCHITECTURES=arm64); lib=pcsx2_libretro.dylib ;;
     darwin-x64) cmake_args+=(-DCMAKE_OSX_ARCHITECTURES=x86_64); lib=pcsx2_libretro.dylib ;;

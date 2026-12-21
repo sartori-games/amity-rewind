@@ -37,6 +37,8 @@ leaves the machine.
   window, which macOS and Windows read as background work. It asks for the user-interactive QoS on
   macOS (the core's threads inherit it, patches/ps2/0014) and opts out of power throttling (EcoQoS)
   on Windows.
+- **The macOS PS2 core is built with LTO** (`scripts/build-core.sh`, patches/ps2/0016): fewer instructions
+  per frame on both machines, the same machine bit for bit. GCC's builds (Windows, Linux) stay without it.
 
 ## Build
 
