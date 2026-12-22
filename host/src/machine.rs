@@ -54,6 +54,11 @@ fn core_library(console: &Console) -> Result<PathBuf, String> {
 
 impl Machine {
     pub fn boot(boot: Boot<'_>) -> Result<Machine, String> {
+        Machine::boot_with(boot, &[])
+    }
+
+    /// Boots with `overrides` over the console's options, for tools that price one.
+    pub fn boot_with(boot: Boot<'_>, overrides: &[(String, String)]) -> Result<Machine, String> {
         let console = boot.console;
         if boot.players == 0 || boot.players > console.max_players {
             return Err(format!("{} takes 1 to {} players", console.id, console.max_players));
@@ -81,6 +86,10 @@ impl Machine {
         if let Some(tap) = &console.multitap {
             let value = if boot.players > tap.players_without { tap.on } else { tap.off };
             options.push((tap.key.to_owned(), value.to_owned()));
+        }
+        for (key, value) in overrides {
+            options.retain(|(k, _)| k != key);
+            options.push((key.clone(), value.clone()));
         }
         let library = core_library(console)?;
         let mut core = Core::open(CoreSetup { library: &library, system_dir: &system_dir, save_dir: &save_dir, options, pad_device: console.pad_device })

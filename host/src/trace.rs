@@ -99,7 +99,7 @@ pub fn run(
 }
 
 /// The picture as a binary PPM; only 32-bit pictures (the PS2's) are converted, others come out black.
-fn ppm(p: &Picture) -> Vec<u8> {
+pub fn ppm(p: &Picture) -> Vec<u8> {
     let mut out = format!("P6\n{} {}\n255\n", p.width, p.height).into_bytes();
     out.reserve((p.width * p.height * 3) as usize);
     for px in p.pixels.chunks_exact(p.format.bytes_per_pixel()) {

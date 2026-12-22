@@ -1,0 +1,58 @@
+Resume a loading game: a state saved or loaded between EELOAD and the game's entry point put the EE back in the
+boot's first stage, waiting for an address the BIOS had already passed. The recompilers run only once the game has
+started, so the whole session stayed on the EE's interpreter. Machine::boot saves and loads a state at frame 60,
+right in that window, so every PS2 session did (GTA LCS on foot, solo, M5: 53 fps back to back, 152 once fixed).
+The portable machine changes too, from the frame the game starts: peers need the same patch.
+
+--- a/pcsx2/Interpreter.c
++++ b/pcsx2/Interpreter.c
+@@ -549,7 +549,16 @@
+ 	/* See execute function. */
+ 	fastjmp_jmp(&intJmpBuf, 0);
+ }
++
++/* The first 1 MB of RAM is the kernel's and EELOAD's; games load above it. */
++#define EE_USER_MEMORY_START 0x00100000u
+ 
++static bool pc_in_user_memory(u32 pc)
++{
++	const u32 paddr = pc & 0x1fffffffu;
++	return paddr >= EE_USER_MEMORY_START && paddr < PS2MEM_TOTAL_RAM;
++}
++
+ static void eeExecuteLoop(void)
+ {
+ 	enum ExecuteState {
+@@ -570,7 +579,12 @@
+ 	/* volatile: a cancelled instruction comes back through fastjmp_set
+ 	 * below, which restores the registers it saved, and the stage reached
+ 	 * since then must survive that rather than revert to this one. */
+-	volatile enum ExecuteState state = g_GameStarted ? EXEC_GAME_RUNNING : EXEC_RESET;
++	/* A machine saved or loaded while the game was still loading goes on loading: EELOAD has run and
++	 * its address never comes round again, so RESET would interpret for the rest of the session, just
++	 * as above, and eeGameStarting would never be called. */
++	const bool resumed_loading = !g_GameStarted && g_GameLoading;
++	volatile enum ExecuteState state = g_GameStarted ? EXEC_GAME_RUNNING
++		: resumed_loading ? EXEC_GAME_LOADING : EXEC_RESET;
+ 
+ 	/* This will come back as zero the first time it runs, or on instruction cancel. */
+ 	/* It will come back as nonzero when we exit execution. */
+@@ -633,8 +647,17 @@
+ #ifdef ARCH_ARM64
+ 			vtlb_rec_exc.interp = 1;
+ #endif
+-			if (ElfEntry != 0xFFFFFFFF)
++			if (resumed_loading)
+ 			{
++				/* The entry point is the first code run in user memory, the kernel and EELOAD being below
++				 * it. Finding the EE past the entry instead of at it also starts the game of a state saved
++				 * by a machine that had missed it. */
++				while (!pc_in_user_memory(cpuRegs.pc))
++					execI();
++				eeGameStarting();
++			}
++			else if (ElfEntry != 0xFFFFFFFF)
++			{
+ 				do
+ 				{
+ 					execI();

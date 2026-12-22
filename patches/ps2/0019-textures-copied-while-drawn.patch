@@ -1,0 +1,518 @@
+Software GS: a texture upload no longer waits for the draws queued with the texture it changes. A queued draw samples
+its texture's decoded pixels, not local memory, so it holds those pixels (gs_sw_pixels) and the texture is given new
+ones when it is read again while they are held; the old go back once the last draw is done, on the thread that owns
+the textures. Uploads still wait for draws that have the changing pages as a target. The waits were 42 % of the GS
+thread's time driving in GTA LCS (M5, solo). With 0018, 30 fps back to back became 52 to 57; pictures identical.
+
+diff --git a/pcsx2/GS/Renderers/SW/GSRendererSW.c b/pcsx2/GS/Renderers/SW/GSRendererSW.c
+index 884104bdc..b75b74181 100644
+--- a/pcsx2/GS/Renderers/SW/GSRendererSW.c
++++ b/pcsx2/GS/Renderers/SW/GSRendererSW.c
+@@ -192,6 +192,7 @@ typedef struct PCSX2_ALIGN(32) sw_shared
+ 	{
+ 		gs_vec4i r;
+ 		gs_sw_texture* t;
++		gs_sw_pixels* px; /* t's when the draw was queued, held for it */
+ 	} tex[7 + 1]; /* NULL terminated */
+ 	int syncpoint;
+ } sw_shared;
+@@ -223,7 +224,6 @@ static void use_pages(gs_renderer_sw* sw, const gs_page_looper* pages, int type)
+ 		{
+ 			case 0: retro_atomic_fetch_add_int(&sw->fzb_pages[list[i]], 1); break;
+ 			case 1: retro_atomic_fetch_add_int(&sw->fzb_pages[list[i]], 0x10000); break;
+-			case 2: retro_atomic_fetch_add_int(&sw->tex_pages[list[i]], 1); break;
+ 			default: break;
+ 		}
+ }
+@@ -239,15 +239,12 @@ static void release_pages(gs_renderer_sw* sw, const gs_page_looper* pages, int t
+ 		{
+ 			case 0: retro_atomic_fetch_sub_int(&sw->fzb_pages[list[i]], 1); break;
+ 			case 1: retro_atomic_fetch_sub_int(&sw->fzb_pages[list[i]], 0x10000); break;
+-			case 2: retro_atomic_fetch_sub_int(&sw->tex_pages[list[i]], 1); break;
+ 			default: break;
+ 		}
+ }
+ 
+ static void shared_use_pages(sw_shared* sd, const gs_page_looper* fb_pages, int fpsm, const gs_page_looper* zb_pages, int zpsm)
+ {
+-	int i;
+-
+ 	if (sd->using_pages)
+ 		return;
+ 
+@@ -255,9 +252,6 @@ static void shared_use_pages(sw_shared* sd, const gs_page_looper* fb_pages, int
+ 		use_pages(sd->sw, fb_pages, 0);
+ 	if (sd->rd.global.sel.zb)
+ 		use_pages(sd->sw, zb_pages, 1);
+-	for (i = 0; sd->tex[i].t != NULL; i++)
+-		use_pages(sd->sw, &sd->tex[i].t->m_pages, 2);
+-
+ 	if (fb_pages)
+ 		sd->fb_pages = *fb_pages;
+ 	if (zb_pages)
+@@ -270,8 +264,6 @@ static void shared_use_pages(sw_shared* sd, const gs_page_looper* fb_pages, int
+ 
+ static void shared_release_pages(sw_shared* sd)
+ {
+-	int i;
+-
+ 	if (!sd->using_pages)
+ 		return;
+ 
+@@ -279,8 +271,6 @@ static void shared_release_pages(sw_shared* sd)
+ 		release_pages(sd->sw, &sd->fb_pages, 0);
+ 	if (sd->rd.global.sel.zb)
+ 		release_pages(sd->sw, &sd->zb_pages, 1);
+-	for (i = 0; sd->tex[i].t != NULL; i++)
+-		release_pages(sd->sw, &sd->tex[i].t->m_pages, 2);
+ 
+ 	sd->using_pages = false;
+ }
+@@ -300,7 +290,11 @@ static void shared_update_source(sw_shared* sd)
+ 		int l, t, r, b;
+ 		V_RECT(sd->tex[i].r, l, t, r, b);
+ 		if (gs_sw_texture_update(sd->tex[i].t, l, t, r, b))
++		{
++			sd->tex[i].px = sd->tex[i].t->m_pixels;
++			gs_sw_pixels_hold(sd->tex[i].px);
+ 			sd->rd.global.tex[i] = sd->tex[i].t->m_buff;
++		}
+ 		else
+ 			sd->rd.global.sel.tfx = TFX_NONE;
+ 	}
+@@ -328,7 +322,12 @@ static sw_shared* shared_new(gs_renderer_sw* sw)
+ 
+ static void shared_destroy(sw_shared* sd)
+ {
++	int i;
++
+ 	shared_release_pages(sd);
++	for (i = 0; sd->tex[i].t; i++)
++		if (sd->tex[i].px)
++			gs_sw_pixels_release(sd->tex[i].px);
+ 
+ 	if (sd->rd.global.clut)
+ 		gs_ring_heap_free(sd->rd.global.clut);
+@@ -963,6 +962,9 @@ static void draw_hires(gs_renderer_sw* sw, sw_shared* sd)
+ 	{
+ 		hd->tex[i].t = sd->tex[i].t;
+ 		hd->tex[i].r = sd->tex[i].r;
++		hd->tex[i].px = sd->tex[i].px;
++		if (hd->tex[i].px)
++			gs_sw_pixels_hold(hd->tex[i].px);
+ 	}
+ 	hd->tex[i].t = NULL;
+ 
+@@ -1823,22 +1825,21 @@ static bool get_scanline_global_data(gs_renderer_sw* sw, sw_shared* data)
+ 
+ /* --- the pages draws use ---------------------------------------------------------- */
+ 
+-static bool page_list_any(gs_renderer_sw* sw, const gs_page_looper* pages, u32 fzb_mask, bool tex)
++static bool page_list_any(gs_renderer_sw* sw, const gs_page_looper* pages, u32 fzb_mask)
+ {
+ 	u16 list[GS_MAX_PAGES * 2];
+ 	const u32 n = page_list(pages, list);
+ 	u32 i;
+ 	for (i = 0; i < n; i++)
+-		if ((retro_atomic_load_acquire_int(&sw->fzb_pages[list[i]]) & fzb_mask)
+-			|| (tex && retro_atomic_load_acquire_int(&sw->tex_pages[list[i]])))
++		if (retro_atomic_load_acquire_int(&sw->fzb_pages[list[i]]) & fzb_mask)
+ 			return true;
+ 	return false;
+ }
+ 
+ /* Marks the pages in fzb_cur_pages, those not marked before when only_new;
+- * whether a draw uses any so marked (as a target, or as a texture too when
+- * tex) */
+-static u32 mark_target_pages(gs_renderer_sw* sw, const gs_page_looper* pages, bool only_new, bool tex)
++ * whether a draw has any so marked as a target. One that only samples them
++ * reads its texture's own pixels (gs_sw_pixels), not the pages. */
++static u32 mark_target_pages(gs_renderer_sw* sw, const gs_page_looper* pages, bool only_new)
+ {
+ 	u16 list[GS_MAX_PAGES * 2];
+ 	const u32 n = page_list(pages, list);
+@@ -1852,8 +1853,6 @@ static u32 mark_target_pages(gs_renderer_sw* sw, const gs_page_looper* pages, bo
+ 			continue;
+ 		sw->fzb_cur_pages[row] |= col;
+ 		used |= (u32)retro_atomic_load_acquire_int(&sw->fzb_pages[p]);
+-		if (tex)
+-			used |= (u32)retro_atomic_load_acquire_int(&sw->tex_pages[p]);
+ 	}
+ 	return used;
+ }
+@@ -1889,8 +1888,8 @@ static bool check_target_pages(gs_renderer_sw* sw, const gs_page_looper* fb_page
+ 			zb_pages = &own_zb;
+ 		}
+ 
+-		used = mark_target_pages(sw, fb_pages, false, true);
+-		used |= mark_target_pages(sw, zb_pages, false, true);
++		used = mark_target_pages(sw, fb_pages, false);
++		used |= mark_target_pages(sw, zb_pages, false);
+ 
+ 		if (!synced && used)
+ 			res = true;
+@@ -1919,8 +1918,8 @@ static bool check_target_pages(gs_renderer_sw* sw, const gs_page_looper* fb_page
+ 				zb_pages = &own_zb;
+ 			}
+ 
+-			used = mark_target_pages(sw, fb_pages, true, false);
+-			used |= mark_target_pages(sw, zb_pages, true, false);
++			used = mark_target_pages(sw, fb_pages, true);
++			used |= mark_target_pages(sw, zb_pages, true);
+ 
+ 			if (!synced && used)
+ 				res = true;
+@@ -1931,9 +1930,9 @@ static bool check_target_pages(gs_renderer_sw* sw, const gs_page_looper* fb_page
+ 			/* cross-check frame and z-buffer pages, they cannot overlap with each other and with previous batches in queue,
+ 			 * have to be careful when the two buffers are mutually enabled/disabled and alternating (Bully FBP/ZBP = 0x2300) */
+ 			if (fb && !res)
+-				res = page_list_any(sw, fb_pages, 0xffff0000u, false);
++				res = page_list_any(sw, fb_pages, 0xffff0000u);
+ 			if (zb && !res)
+-				res = page_list_any(sw, zb_pages, 0x0000ffffu, false);
++				res = page_list_any(sw, zb_pages, 0x0000ffffu);
+ 		}
+ 	}
+ 
+@@ -1952,7 +1951,7 @@ static bool check_source_pages(gs_renderer_sw* sw, sw_shared* sd)
+ 		gs_page_looper pages;
+ 		/* TODO: 8H 4HL 4HH texture at the same place as the render target (24 bit, or 32-bit where the alpha channel is masked, Valkyrie Profile 2) */
+ 		page_looper(&pages, &sd->tex[i].t->m_offset, sd->tex[i].r);
+-		if (page_list_any(sw, &pages, 0xffffffffu, false)) /* currently being drawn to? => sync */
++		if (page_list_any(sw, &pages, 0xffffffffu)) /* currently being drawn to? => sync */
+ 			return true;
+ 	}
+ 	return false;
+@@ -2222,11 +2221,12 @@ static void op_invalidate_video_mem(gs_state_self* gs, const GIFRegBITBLTBUF* BI
+ 
+ 	page_looper(&pages, &off, r);
+ 
+-	/* check if the changing pages either used as a texture or a target */
+-	if (!sw_synced(sw) && page_list_any(sw, &pages, 0xffffffffu, true))
++	/* A draw still to come writes the changing pages, or reads its target there. One that samples them has read
++	 * them already: its texture keeps those pixels for it (gs_sw_pixels). */
++	if (!sw_synced(sw) && page_list_any(sw, &pages, 0xffffffffu))
+ 		sw_sync(sw, 6);
+ 
+-	gs_sw_texture_cache_invalidate_pages(sw->tc, &pages, (u32)off.psm); /* if texture update runs on a thread and Sync(5) happens then this must come later */
++	gs_sw_texture_cache_invalidate_pages(sw->tc, &pages, (u32)off.psm);
+ 
+ 	if (sw->hr_vm && !v_rempty(r))
+ 		hires_stale(sw, &off, r);
+@@ -2244,7 +2244,7 @@ static void op_invalidate_local_mem(gs_state_self* gs, const GIFRegBITBLTBUF* BI
+ 		gs_page_looper pages;
+ 
+ 		page_looper(&pages, &off, r);
+-		if (page_list_any(sw, &pages, 0xffffffffu, false))
++		if (page_list_any(sw, &pages, 0xffffffffu))
+ 			sw_sync(sw, 7);
+ 	}
+ }
+@@ -2369,7 +2369,6 @@ struct gs_state* GS_SW(gs_renderer_sw_create)(int threads)
+ 	for (i = 0; i < GS_MAX_PAGES; i++)
+ 	{
+ 		retro_atomic_store_release_int(&sw->fzb_pages[i], 0);
+-		retro_atomic_store_release_int(&sw->tex_pages[i], 0);
+ 	}
+ 
+ 	return &sw->gs;
+diff --git a/pcsx2/GS/Renderers/SW/GSRendererSW.h b/pcsx2/GS/Renderers/SW/GSRendererSW.h
+index 5aff14d15..9fa7461b0 100644
+--- a/pcsx2/GS/Renderers/SW/GSRendererSW.h
++++ b/pcsx2/GS/Renderers/SW/GSRendererSW.h
+@@ -78,7 +78,6 @@ typedef struct gs_renderer_sw
+ 	gs_vec4i fzb_bbox;
+ 	u32 fzb_cur_pages[16];
+ 	retro_atomic_int_t fzb_pages[512]; /* u16 frame/zbuf pages interleaved */
+-	retro_atomic_int_t tex_pages[512]; /* widened u16 -> int: retro_atomic has no sub-word ops */
+ 	GIFRegDIMX last_dimx;
+ 	gs_vec4i dimx[8];
+ 
+diff --git a/pcsx2/GS/Renderers/SW/GSTextureCacheSW.c b/pcsx2/GS/Renderers/SW/GSTextureCacheSW.c
+index 22b99c957..946beaf5e 100644
+--- a/pcsx2/GS/Renderers/SW/GSTextureCacheSW.c
++++ b/pcsx2/GS/Renderers/SW/GSTextureCacheSW.c
+@@ -36,6 +36,15 @@
+ static gs_object_pool_t s_sw_texture_objects;
+ static gs_buddy s_sw_pixels;
+ static unsigned s_sw_room_users;
++
++/* The pixels' records: one a texture, the rest for those written over while draws still read them. */
++#define GS_SW_PIXELS_RECORDS (4 * GS_SW_TEXTURE_OBJECTS)
++static gs_sw_pixels s_sw_records[GS_SW_PIXELS_RECORDS];
++static gs_sw_pixels* s_sw_records_free[GS_SW_PIXELS_RECORDS];
++static u32 s_sw_records_free_count;
++/* Pixels no texture has any more, oldest first, waiting for the draws that read them. */
++static gs_sw_pixels* s_sw_retired[GS_SW_PIXELS_RECORDS];
++static u32 s_sw_retired_first, s_sw_retired_count;
+ /* (the cache whose textures give up pixels for another's) */
+ static gs_sw_texture_cache* s_sw_cache;
+ static int gs_sw_texture_cache_drop_oldest(gs_sw_texture_cache* c, const gs_sw_texture* keep, int with_pixels);
+@@ -46,7 +55,74 @@ void gs_sw_texture_room_acquire(void)
+ 		return;
+ 	gs_object_pool_init(&s_sw_texture_objects, sizeof(gs_sw_texture), GS_SW_TEXTURE_OBJECTS);
+ 	if (!s_sw_pixels.size)
++	{
++		u32 i;
+ 		gs_buddy_init(&s_sw_pixels, GS_SW_PIXELS_SHIFT, GS_SW_PIXELS_PIECE_SHIFT);
++		for (i = 0; i < GS_SW_PIXELS_RECORDS; i++)
++		{
++			s_sw_records[i].data = NULL;
++			retro_atomic_store_release_int(&s_sw_records[i].draws, 0);
++			s_sw_records_free[i] = &s_sw_records[i];
++		}
++		s_sw_records_free_count = GS_SW_PIXELS_RECORDS;
++		s_sw_retired_first = s_sw_retired_count = 0;
++	}
++}
++
++void gs_sw_pixels_hold(gs_sw_pixels* px)
++{
++	retro_atomic_fetch_add_int(&px->draws, 1);
++}
++
++void gs_sw_pixels_release(gs_sw_pixels* px)
++{
++	retro_atomic_fetch_sub_int(&px->draws, 1);
++}
++
++static bool gs_sw_pixels_read(gs_sw_pixels* px)
++{
++	return retro_atomic_load_acquire_int(&px->draws) != 0;
++}
++
++static void gs_sw_pixels_give_back(gs_sw_pixels* px)
++{
++	gs_buddy_free(&s_sw_pixels, px->data);
++	px->data = NULL;
++	s_sw_records_free[s_sw_records_free_count++] = px;
++}
++
++/* The retired pixels whose draws are done, given back. Draws finish about in the order they were queued, so the
++ * first still read ends the look. */
++static void gs_sw_pixels_reclaim(void)
++{
++	while (s_sw_retired_count && !gs_sw_pixels_read(s_sw_retired[s_sw_retired_first]))
++	{
++		gs_sw_pixels_give_back(s_sw_retired[s_sw_retired_first]);
++		s_sw_retired_first = (s_sw_retired_first + 1) % GS_SW_PIXELS_RECORDS;
++		s_sw_retired_count--;
++	}
++}
++
++/* Pixels no texture has from here on */
++static void gs_sw_pixels_free(gs_sw_pixels* px)
++{
++	if (gs_sw_pixels_read(px))
++		s_sw_retired[(s_sw_retired_first + s_sw_retired_count++) % GS_SW_PIXELS_RECORDS] = px;
++	else
++		gs_sw_pixels_give_back(px);
++}
++
++/* size bytes of pixels, or NULL with no room now */
++static gs_sw_pixels* gs_sw_pixels_try(size_t size)
++{
++	gs_sw_pixels* px;
++	void* data;
++	gs_sw_pixels_reclaim();
++	if (!s_sw_records_free_count || !(data = gs_buddy_alloc(&s_sw_pixels, size)))
++		return NULL;
++	px       = s_sw_records_free[--s_sw_records_free_count];
++	px->data = data;
++	return px;
+ }
+ 
+ int gs_sw_texture_room_holds(const void* p)
+@@ -57,6 +133,7 @@ int gs_sw_texture_room_holds(const void* p)
+ 
+ void gs_sw_texture_room_release(void)
+ {
++	gs_sw_pixels_reclaim();
+ 	/* (the pixels' block stays while a texture still has a piece) */
+ 	if (s_sw_room_users && --s_sw_room_users == 0 && !s_sw_pixels.used)
+ 		gs_buddy_deinit(&s_sw_pixels);
+@@ -64,18 +141,38 @@ void gs_sw_texture_room_release(void)
+ 
+ /* size bytes for t's pixels: with none, the oldest of the cache's other
+  * textures no draw of this frame uses give theirs up */
+-static void* gs_sw_pixels_alloc(size_t size, const gs_sw_texture* t)
++static gs_sw_pixels* gs_sw_pixels_alloc(size_t size, const gs_sw_texture* t)
+ {
+-	void* p;
+-	while (!(p = gs_buddy_alloc(&s_sw_pixels, size)) && s_sw_cache
++	gs_sw_pixels* px;
++	while (!(px = gs_sw_pixels_try(size)) && s_sw_cache
+ 		&& gs_sw_texture_cache_drop_oldest(s_sw_cache, t, 1))
+ 		;
+-	return p;
++	return px;
++}
++
++static void gs_sw_texture_set_pixels(gs_sw_texture* t, gs_sw_pixels* px)
++{
++	t->m_pixels = px;
++	t->m_buff   = px ? px->data : NULL;
+ }
+ 
+-static void gs_sw_pixels_free(void* p)
++/* Makes t's pixels its own before blocks already read are read again: with draws still reading them, a copy takes
++ * their place, so each draw samples the texture as it was when it was queued. */
++static void gs_sw_texture_unshare(gs_sw_texture* t)
+ {
+-	gs_buddy_free(&s_sw_pixels, p);
++	if (gs_sw_pixels_read(t->m_pixels))
++	{
++		gs_sw_pixels* px = gs_sw_pixels_try(t->m_buff_size);
++		if (px)
++		{
++			memcpy(px->data, t->m_buff, t->m_buff_size);
++			gs_sw_pixels_free(t->m_pixels);
++			gs_sw_texture_set_pixels(t, px);
++		}
++		else
++			s_sw_cache->finish_draws(s_sw_cache->ctx);
++	}
++	t->m_stale = 0;
+ }
+ 
+ /* Whether TEX0's texture spans more than one page */
+@@ -112,6 +209,7 @@ static void gs_sw_texture_set(gs_sw_texture* t, u32 tw0, const GIFRegTEX0* TEX0,
+ 	}
+ 
+ 	memset(t->m_valid, 0, sizeof(t->m_valid));
++	t->m_stale      = 1;
+ 	t->m_sharedbits = gs_util_shared_bits_ptr(TEX0->PSM);
+ 	t->m_offset     = gs_offset_make(&psm->info, TEX0->TBP0, TEX0->TBW, TEX0->PSM);
+ 	gs_offset_page_looper(&t->m_pages, &t->m_offset, 0, 0, 1 << TEX0->TW, 1 << TEX0->TH);
+@@ -148,8 +246,8 @@ void gs_sw_texture_free(gs_sw_texture* t)
+ 	if (!t)
+ 		return;
+ 	gs_page2tile_map_put(t->m_p2t);
+-	if (t->m_buff)
+-		gs_sw_pixels_free(t->m_buff);
++	if (t->m_pixels)
++		gs_sw_pixels_free(t->m_pixels);
+ 	gs_object_pool_give(&s_sw_texture_objects, t);
+ }
+ 
+@@ -190,16 +288,17 @@ int gs_sw_texture_update(gs_sw_texture* t, int left, int top, int right, int bot
+ 	buff_size = ((size_t)(1 << t->m_tw) << shift) * (size_t)th * 4;
+ 	if (t->m_buff && t->m_buff_size != buff_size)
+ 	{
+-		gs_sw_pixels_free(t->m_buff);
+-		t->m_buff = NULL;
++		gs_sw_pixels_free(t->m_pixels);
++		gs_sw_texture_set_pixels(t, NULL);
+ 		memset(t->m_valid, 0, sizeof(t->m_valid));
+ 	}
+ 	if (!t->m_buff)
+ 	{
+-		t->m_buff = gs_sw_pixels_alloc(buff_size, t);
++		gs_sw_texture_set_pixels(t, gs_sw_pixels_alloc(buff_size, t));
+ 		if (!t->m_buff)
+ 			return 0;
+ 		t->m_buff_size = buff_size;
++		t->m_stale     = 0;
+ 		/* (texture bounds somewhere are wrong, and a draw has sampled
+ 		 * past what was read) */
+ 		memset(t->m_buff, 0, buff_size);
+@@ -224,6 +323,12 @@ int gs_sw_texture_update(gs_sw_texture* t, int left, int top, int right, int bot
+ 
+ 			if (!(t->m_valid[row] & col))
+ 			{
++				if (t->m_stale)
++				{
++					const ptrdiff_t at = dst - (u8*)t->m_buff;
++					gs_sw_texture_unshare(t);
++					dst = (u8*)t->m_buff + at;
++				}
+ 				t->m_valid[row] |= col;
+ 				gs_sw_texture_read_block(t->m_TEX0.PSM, block, &dst[bn.blk_x << shift], (int)pitch, &t->m_TEXA);
+ 			}
+@@ -346,16 +451,25 @@ gs_sw_texture* gs_sw_texture_cache_lookup(gs_sw_texture_cache* c, const GIFRegTE
+ static void gs_sw_texture_invalidate_page(gs_sw_texture* t, u32 page)
+ {
+ 	if (t->m_repeating && !t->m_p2t)
++	{
+ 		memset(t->m_valid, 0, sizeof(t->m_valid)); /* (no tile map: every tile) */
++		t->m_stale = 1;
++	}
+ 	else if (t->m_repeating)
+ 	{
+ 		const gs_int2* j  = t->m_p2t->entries + t->m_p2t->first[page];
+ 		const gs_int2* je = t->m_p2t->entries + t->m_p2t->first[page + 1];
+ 		for (; j != je; j++)
++		{
++			t->m_stale |= (t->m_valid[j->x] & ~(u32)j->y) != 0;
+ 			t->m_valid[j->x] &= (u32)j->y;
++		}
+ 	}
+ 	else
++	{
++		t->m_stale |= t->m_valid[page] != 0;
+ 		t->m_valid[page] = 0;
++	}
+ 	t->m_complete = 0;
+ }
+ 
+@@ -433,6 +547,7 @@ static int gs_sw_texture_cache_drop_oldest(gs_sw_texture_cache* c, const gs_sw_t
+ void gs_sw_texture_cache_inc_age(gs_sw_texture_cache* c)
+ {
+ 	u32 i;
++	gs_sw_pixels_reclaim();
+ 	/* (downwards: a texture taken out has the last moved into its place) */
+ 	for (i = c->count; i-- > 0;)
+ 	{
+diff --git a/pcsx2/GS/Renderers/SW/GSTextureCacheSW.h b/pcsx2/GS/Renderers/SW/GSTextureCacheSW.h
+index 6c271a85a..8416cb572 100644
+--- a/pcsx2/GS/Renderers/SW/GSTextureCacheSW.h
++++ b/pcsx2/GS/Renderers/SW/GSTextureCacheSW.h
+@@ -22,24 +22,36 @@
+  * whose writes to those pages mark blocks to be read again. The hardware
+  * renderer's software-drawn sprites keep textures of their own. */
+ 
++#include <retro_atomic.h>
++
+ #include "common/Pcsx2Defs.h"
+ #include "GS/GSRegs.h"
+ #include "GS/GSOffset.h"
+ #include "GS/GSLocalMemoryMaps.h"
+ #include "GS/Renderers/Common/GSFastList.h"
+ 
++/* A texture's pixels, which the draws queued with it read on the rasterizers' threads: written in place only while
++ * none does. A texture written over meanwhile goes on in new ones, and these are given back once the last is drawn. */
++typedef struct gs_sw_pixels
++{
++	void* data;
++	retro_atomic_int_t draws;
++} gs_sw_pixels;
++
+ typedef struct gs_sw_texture
+ {
+ 	gs_offset m_offset;
+ 	gs_page_looper m_pages; /* every page it lies in */
+ 	GIFRegTEX0 m_TEX0;
+ 	GIFRegTEXA m_TEXA;
+-	void* m_buff;
++	gs_sw_pixels* m_pixels;
++	void* m_buff;       /* m_pixels' */
+ 	size_t m_buff_size; /* what m_buff was made for */
+ 	u32 m_tw;           /* log2 of a row's texels in m_buff */
+ 	u32 m_age;
+ 	u8 m_complete;
+ 	u8 m_repeating;     /* over more than a page: m_valid by tile */
++	u8 m_stale;         /* blocks already read were written since, and draws may still be reading them */
+ 	GSPage2TileMap* m_p2t;
+ 	/* fast mode: each u32's bits are the 32 blocks of that page;
+ 	 * repeating mode: one bit a tile (8x8) of the texture, which also
+@@ -90,6 +102,10 @@ void gs_sw_texture_free(gs_sw_texture* t);
+  * gave theirs) */
+ int gs_sw_texture_update(gs_sw_texture* t, int left, int top, int right, int bottom);
+ 
++/* A draw's hold on the pixels it reads: taken by the thread that owns the textures, let go by any. */
++void gs_sw_pixels_hold(gs_sw_pixels* px);
++void gs_sw_pixels_release(gs_sw_pixels* px);
++
+ /* The room textures and their pixels come from, made by the first user
+  * (a software renderer's cache, the hardware renderer's CPU draws) and let
+  * go by the last; there are none past it */
