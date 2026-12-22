@@ -1,14 +1,21 @@
 //! Sound straight to the system's output device, so it never queues behind the game window.
 //!
 //! The core's clock and the sound card's drift apart; a resampler nudges its ratio by at most
-//! `MAX_RATE_SKEW` to hold the queue near `TARGET_QUEUE_S`, which is inaudible and never underruns.
+//! `MAX_RATE_SKEW` to hold the queue near `TARGET_QUEUE_S`, which is inaudible. A console that runs late
+//! is `stretch.rs`'s to cover, on the card's side of the queue.
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use ringbuf::traits::{Consumer, Observer, Producer, Split};
 use ringbuf::{HeapCons, HeapProd, HeapRb};
 
-/// Queue the resampler aims for: enough to ride out one late frame (16.7 ms) twice over.
-const TARGET_QUEUE_S: f64 = 0.04;
+use crate::stretch::{Source, Stretcher};
+
+/// Queue the resampler aims for: a frame's sound (16.7 ms), the 16 ms the stretcher keeps back to splice
+/// with, and room for a frame to come late before it has to.
+const TARGET_QUEUE_S: f64 = 0.06;
 /// Room in the queue before samples are dropped: a stall longer than this is lost, not delayed.
 const QUEUE_CAPACITY_S: f64 = 0.25;
 /// Largest pitch change the rate control makes (0.5 %, below what ears notice).
@@ -17,6 +24,8 @@ const CHANNELS: usize = 2;
 
 pub struct AudioOut {
     producer: HeapProd<f32>,
+    /// Frames the stretcher has taken from the queue and not played: part of the queue still.
+    held: Arc<AtomicUsize>,
     device_rate: f64,
     /// Position between the last two input frames, in input frames.
     phase: f64,
@@ -24,12 +33,28 @@ pub struct AudioOut {
     _stream: cpal::Stream,
 }
 
-fn fill(consumer: &mut HeapCons<f32>, out: &mut [f32], device_channels: usize) {
+/// The queue as the stretcher reads it.
+struct Queue(HeapCons<f32>);
+
+impl Source for Queue {
+    fn ready(&self) -> usize {
+        self.0.occupied_len() / CHANNELS
+    }
+
+    fn take(&mut self, into: &mut [f32]) {
+        self.0.pop_slice(into);
+    }
+}
+
+/// Plays a stereo block on however many channels the device has.
+fn play(stretcher: &mut Stretcher, queue: &mut Queue, out: &mut [f32], device_channels: usize) {
+    if device_channels == CHANNELS {
+        stretcher.fill(queue, out);
+        return;
+    }
+    let mut stereo = [0.0f32; CHANNELS];
     for frame in out.chunks_exact_mut(device_channels) {
-        let mut stereo = [0.0f32; CHANNELS];
-        if consumer.occupied_len() >= CHANNELS {
-            consumer.pop_slice(&mut stereo);
-        }
+        stretcher.fill(queue, &mut stereo);
         for (i, sample) in frame.iter_mut().enumerate() {
             *sample = stereo[i % CHANNELS];
         }
@@ -44,23 +69,32 @@ impl AudioOut {
         let device_rate = f64::from(config.sample_rate);
         let device_channels = usize::from(config.channels);
         let capacity = (device_rate * QUEUE_CAPACITY_S) as usize * CHANNELS;
-        let (producer, mut consumer) = HeapRb::<f32>::new(capacity).split();
+        let (producer, consumer) = HeapRb::<f32>::new(capacity).split();
+        let mut queue = Queue(consumer);
+        let mut stretcher = Stretcher::new(device_rate, TARGET_QUEUE_S);
+        let held = Arc::new(AtomicUsize::new(0));
+        let still_held = Arc::clone(&held);
         let stream = device
             .build_output_stream(
                 config,
-                move |out: &mut [f32], _: &cpal::OutputCallbackInfo| fill(&mut consumer, out, device_channels),
+                move |out: &mut [f32], _: &cpal::OutputCallbackInfo| {
+                    play(&mut stretcher, &mut queue, out, device_channels);
+                    // Only a level for the resampler to steer by: no other memory hangs on it.
+                    still_held.store(stretcher.held(), Ordering::Relaxed);
+                },
                 |err| eprintln!("rewind-host: audio: {err}"),
                 None,
             )
             .map_err(|e| eprintln!("rewind-host: no audio output: {e}"))
             .ok()?;
         stream.play().ok()?;
-        Some(AudioOut { producer, device_rate, phase: 0.0, last: [0.0; CHANNELS], _stream: stream })
+        Some(AudioOut { producer, held, device_rate, phase: 0.0, last: [0.0; CHANNELS], _stream: stream })
     }
 
     /// Queues interleaved stereo samples produced at `source_rate`.
     pub fn push(&mut self, samples: &[i16], source_rate: f64) {
-        let queued_s = self.producer.occupied_len() as f64 / CHANNELS as f64 / self.device_rate;
+        let queued = self.producer.occupied_len() / CHANNELS + self.held.load(Ordering::Relaxed);
+        let queued_s = queued as f64 / self.device_rate;
         let error = ((queued_s - TARGET_QUEUE_S) / TARGET_QUEUE_S).clamp(-1.0, 1.0);
         // A full queue plays a little faster (consumes more input per output frame), an empty one slower.
         let step = source_rate / self.device_rate * (1.0 + error * MAX_RATE_SKEW);
