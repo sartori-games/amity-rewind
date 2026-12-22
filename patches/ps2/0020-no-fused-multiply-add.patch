@@ -1,0 +1,17 @@
+No fused multiply-adds: pcsx2/CMakeLists.txt asked for -ffp-contract=fast after build-core.sh's -ffp-contract=off, and
+the last one wins. arm64 has the instruction in its baseline and x86-64 and wasm do not, so the software renderer
+(which upstream's Makefile builds without them) rounded a pixel in a frame differently on a Mac.
+
+diff --git a/pcsx2/CMakeLists.txt b/pcsx2/CMakeLists.txt
+index 85ee4a0c5..78db10159 100644
+--- a/pcsx2/CMakeLists.txt
++++ b/pcsx2/CMakeLists.txt
+@@ -42,7 +42,7 @@ if(MSVC)
+ 	target_compile_options(PCSX2_FLAGS INTERFACE /GS-)
+ else()
+ 	target_compile_options(PCSX2_FLAGS INTERFACE
+-		-ffp-contract=fast
++		-ffp-contract=off
+ 		-fno-strict-aliasing
+ 		-Wstrict-aliasing # Allow to track strict aliasing issue.
+ 		-Wno-parentheses

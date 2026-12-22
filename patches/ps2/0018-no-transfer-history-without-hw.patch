@@ -1,0 +1,19 @@
+GS transfers: the software renderer no longer records them. The list exists for the hardware renderer to make targets
+from; nothing in the software one empties it inside a frame, so it filled its 4096 places and from there on each
+texture upload moved the whole list down by one. A quarter of the GS thread's time driving in GTA LCS (M5, solo).
+
+diff --git a/pcsx2/GS/GSState.c b/pcsx2/GS/GSState.c
+index 1cc9c5f30..e65396efa 100644
+--- a/pcsx2/GS/GSState.c
++++ b/pcsx2/GS/GSState.c
+@@ -1100,6 +1100,10 @@ void gs_state_check_write_overlap(struct gs_state* s, bool req_write, bool req_r
+ static void gss_record_transfer(struct gs_state* s, const GIFRegBITBLTBUF* blit, gs_vec4i r)
+ {
+ 	gs_state_last_transfer_draw_n = gs_state_n;
++	/* Only the hardware renderer makes targets out of them. The others would only fill the list, and past its
++	 * room every transfer moves all of it down one place. */
++	if (!GSIsHardwareRenderer())
++		return;
+ 	/* Store the transfer for preloading new RT's. */
+ 	if (s->m_draw_transfers.count > 0 && blit->DBP == gs_state_last_draw_transfer(s)->blit.DBP)
+ 	{

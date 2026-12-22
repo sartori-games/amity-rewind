@@ -134,7 +134,7 @@ fn serve(mut host: Host<SocketOut>) {
     host.out.flush();
 }
 
-fn wait_until(deadline: Instant) {
+pub fn wait_until(deadline: Instant) {
     let now = Instant::now();
     if deadline > now + SPIN_MARGIN {
         std::thread::sleep(deadline - now - SPIN_MARGIN);

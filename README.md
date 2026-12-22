@@ -40,6 +40,15 @@ leaves the machine.
 - **The macOS PS2 core is built with LTO** (`scripts/build-core.sh`, patches/ps2/0016): fewer instructions
   per frame on both machines, the same machine bit for bit. GCC's builds (Windows, Linux) stay without it.
 
+- **A solo PS2 is measured as it is played** (`rewind-host pace`): back-to-back frames from a saved state, with the
+  silence a sound queue would have had. GTA Liberty City Stories on an M5, driving through the woods (its heaviest
+  scene) and on foot: 28 and 53 fps in v0.3.0, 70 and 175 with patches/ps2/0017 to 0022. 0017 put the EE back on its
+  recompiler, 0018 and 0019 stopped texture uploads waiting for the draws in flight, 0021 generates the arm64
+  scanline code. 0017 also changes the portable machine (a v0.3.0 peer differs from the frame the game starts), so a
+  helper with it only plays online with its own kind; the others leave it identical.
+- **The sound stretches before it breaks** (`host/src/stretch.rs`): when frames come late the queue is played slower
+  at the same pitch, down to half speed, and a stall longer than the queue fades out instead of clicking.
+
 ## Build
 
 ```bash

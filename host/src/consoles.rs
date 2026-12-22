@@ -151,8 +151,12 @@ const PS2_OPTIONS: &[(&str, &str)] = &[
 
 /// The PS2 alone runs LRPS2's recompilers, whichever this computer's (arm64 or x86-64). MTVU stays off:
 /// it stalled GTA Liberty City Stories for seconds at a time on an M5.
+///
+/// Three rasterizer threads, not the two an online machine runs: on an M5's 4 performance cores GTA
+/// LCS's heaviest drive ran at 65 fps back to back with two, 70 with three and 72 with four, which leaves no core free.
 #[cfg(not(target_os = "emscripten"))]
-const PS2_SOLO_OPTIONS: &[(&str, &str)] = &[("pcsx2_portable_cpu", "disabled")];
+const PS2_SOLO_OPTIONS: &[(&str, &str)] =
+    &[("pcsx2_portable_cpu", "disabled"), ("pcsx2_sw_renderer_threads", "3")];
 /// The browser's core has no recompilers (patches/ps2/0011): alone or not, it runs the portable machine.
 #[cfg(target_os = "emscripten")]
 const PS2_SOLO_OPTIONS: &[(&str, &str)] = &[];

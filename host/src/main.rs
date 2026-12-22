@@ -4,6 +4,7 @@
 //! rewind-host serve --token <hex> [console]           talk to the game window over a loopback WebSocket
 //! rewind-host bench --console ps1 --bios <file> --disc <file> [--frames N] [--warmup N] [--players N] [--dump <file>] [--machine solo]
 //! rewind-host trace --console ps1 --bios <file> --disc <file> [--frames N] [--hash ram|state] [--from <state> --start N] [--dump <file> --dump-at N] [--machine solo]
+//! rewind-host pace --console ps2 --bios <file> --disc <file> --from <state> [--frames N] [--machine solo] [--realtime on] [--options k=v,...] [--pads from-to:buttons:x:y;...] [--dump <state>] [--shot <ppm>]
 //! rewind-host identify --console ps1 --bios <file> | --disc <file>
 //! ```
 
@@ -18,12 +19,16 @@ mod libretro;
 mod machine;
 mod media;
 mod netplay;
+#[cfg(not(target_os = "emscripten"))]
+mod pace;
 mod pad;
 mod priority;
 mod savefile;
 #[cfg(not(target_os = "emscripten"))]
 mod server;
 mod store;
+#[cfg(not(target_os = "emscripten"))]
+mod stretch;
 mod trace;
 #[cfg(target_os = "emscripten")]
 mod web;
@@ -80,6 +85,15 @@ impl Args {
         }
     }
 
+    /// `--options key=value,key=value`: core options changed for one run.
+    fn options(&self) -> Result<Vec<(String, String)>, String> {
+        self.get("options").map_or(Ok(Vec::new()), |list| {
+            list.split(',')
+                .map(|pair| pair.split_once('=').map(|(k, v)| (k.to_owned(), v.to_owned())).ok_or_else(|| format!("--options: {pair} is not key=value")))
+                .collect()
+        })
+    }
+
     /// `--console <id>`, or the first plain word.
     fn console(&self) -> Result<&'static Console, String> {
         let id = self.get("console").or(self.1.first().map(String::as_str)).ok_or("missing the console")?;
@@ -89,7 +103,7 @@ impl Args {
 
 fn run() -> Result<(), String> {
     let mut argv = std::env::args().skip(1);
-    let command = argv.next().ok_or("usage: rewind-host <serve|bench|trace|identify> [--flags]")?;
+    let command = argv.next().ok_or("usage: rewind-host <serve|bench|trace|pace|identify> [--flags]")?;
     let args = Args::parse(argv)?;
     match command.as_str() {
         "bench" => bench::run(
@@ -129,6 +143,20 @@ fn run() -> Result<(), String> {
             },
             args.solo()?,
         ),
+        #[cfg(not(target_os = "emscripten"))]
+        "pace" => pace::run(pace::Run {
+            console: args.console()?,
+            bios: &args.path("bios")?,
+            disc: &args.path("disc")?,
+            from: &args.path("from")?,
+            frames: args.count("frames", bench::DEFAULT_FRAMES)?,
+            solo: args.solo()?,
+            realtime: args.get("realtime") == Some("on"),
+            options: args.options()?,
+            pads: args.get("pads").map(pace::parse_pads).transpose()?,
+            dump: args.get("dump").map(std::path::Path::new),
+            shot: args.get("shot").map(std::path::Path::new),
+        }),
         #[cfg(not(target_os = "emscripten"))]
         "serve" => server::run(args.console()?, args.required("token")?),
         "identify" => {

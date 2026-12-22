@@ -1,0 +1,23 @@
+Asymmetric eventcounts are symmetric on Darwin: its process barrier stops every thread with a kernel call each, before
+every park. System time halved driving in GTA LCS (M5: 7.3 s to 3.7 s over the same frames).
+
+diff --git a/libretro/libretro-common/rthreads/retro_asym_eventcount.c b/libretro/libretro-common/rthreads/retro_asym_eventcount.c
+index dbde74cc5..0b394e718 100644
+--- a/libretro/libretro-common/rthreads/retro_asym_eventcount.c
++++ b/libretro/libretro-common/rthreads/retro_asym_eventcount.c
+@@ -72,7 +72,15 @@ static bool asym_eventcount_init_mode(retro_asym_eventcount_t *ec, int asymmetri
+    /* Decide the protocol once. A platform with no process-wide barrier
+     * runs the symmetric pair for this object's whole life; alternating
+     * would leave one side ordered and the other not. */
++#if defined(__APPLE__)
++   /* Darwin's barrier stops each thread of the process with a kernel call of its own, and a waiter raises it
++    * before every park: thousands of times a second here, against a fence on the producer's side that arm64 does
++    * in a few nanoseconds. */
++   (void)asymmetric;
++   ec->asymmetric = 0;
++#else
+    ec->asymmetric = asymmetric && (retro_procbarrier_init(0) != RETRO_PROCBARRIER_NONE);
++#endif
+    return true;
+ }
+ 
