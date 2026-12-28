@@ -13,7 +13,7 @@ use crate::core::MAX_PORTS;
 use crate::history::History;
 use crate::machine::{Boot, Machine};
 use crate::media;
-use crate::netplay::{NetEvent, Netplay, Roster, Stall};
+use crate::netplay::{NetEvent, Netplay, Roster, Seat, Stall};
 use crate::pad::Pad;
 use crate::savefile;
 use crate::store;
@@ -203,8 +203,10 @@ impl<O: Outbox> Host<O> {
                 // `clamp` lets a NaN through; `max` takes the number.
                 self.out.set_sound(volume.max(0.0).min(1.0), f64::from(queue_ms) / 1000.0);
             }
-            Command::Play { match_id, players, local, online, input_delay, from_state } => {
-                self.play(Roster { match_id, players, local, input_delay, fps: 0, netcode: self.console.netcode }, online, from_state)
+            Command::Play { match_id, players, local, machines, online, input_delay, from_state } => {
+                let machines = machines.unwrap_or_else(|| (0..players.min(MAX_PORTS) as Seat).collect());
+                let netcode = self.console.netcode;
+                self.play(Roster { match_id, players, local, machines, input_delay, fps: 0, netcode }, online, from_state)
             }
             Command::Snapshot => self.snapshot(),
             Command::Pause => self.with_session(|s| s.paused = true),
@@ -416,6 +418,8 @@ impl<O: Outbox> Host<O> {
                 return self.error(None, e.to_string());
             }
         }
+        // What each number means changes with the roster: nothing held under the last one may play under this.
+        self.pads = [Pad::default(); MAX_PORTS];
         if online {
             roster.fps = session.machine.core.fps.round() as usize;
             match Netplay::start(&roster) {

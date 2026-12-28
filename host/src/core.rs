@@ -20,8 +20,8 @@ use crate::gpu;
 use crate::libretro as lr;
 use crate::pad::Pad;
 
-/// Controller ports the frontend exposes: one multitap's four slots.
-pub const MAX_PORTS: usize = 4;
+/// Controller ports the frontend exposes: the four slots of two multitaps.
+pub const MAX_PORTS: usize = 8;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PixelFormat {

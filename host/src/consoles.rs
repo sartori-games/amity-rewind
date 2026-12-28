@@ -67,9 +67,8 @@ pub struct Console {
     pub gpu_options: &'static [(&'static str, &'static str)],
     /// What its player may change.
     pub settings: &'static [Setting],
-    /// The option that turns on the four-player adapter, and its values.
-    pub multitap: Option<Multitap>,
-    pub max_players: usize,
+    /// The four-player adapters its controller ports take.
+    pub multitap: Multitap,
     pub netcode: Netcode,
     /// The largest machine state or memory card a peer may send, uncompressed.
     pub state_max_bytes: usize,
@@ -87,13 +86,31 @@ pub struct RewindSpec {
     pub bytes_max: usize,
 }
 
+/// The core option that plugs in the four-player adapters, and how far each of its values goes.
 pub struct Multitap {
     pub key: &'static str,
-    pub off: &'static str,
-    pub on: &'static str,
-    /// Players a console handles without the adapter.
-    pub players_without: usize,
+    /// The most players each value takes, fewest first: a machine boots with the first that seats everyone, since a
+    /// game that doesn't know the adapter only finds player 2 without it.
+    pub seats: &'static [(usize, &'static str)],
 }
+
+impl Multitap {
+    /// The most players the console seats.
+    pub fn max_players(&self) -> usize {
+        self.seats.last().map_or(0, |(players, _)| *players)
+    }
+
+    /// The option's value for `players`, none when the console doesn't seat that many.
+    pub fn value(&self, players: usize) -> Option<&'static str> {
+        self.seats.iter().find(|(most, _)| players <= *most).map(|(_, value)| *value)
+    }
+}
+
+/// One adapter, in the first port: pads 1 to 4 are its slots A to D.
+const PS1_MULTITAP: Multitap = Multitap { key: "pcsx_rearmed_multitap", seats: &[(2, "disabled"), (4, "port 1")] };
+/// Then one in each port: pads 5 to 8 are the second's slots.
+const PS2_MULTITAP: Multitap =
+    Multitap { key: "pcsx2_multitap", seats: &[(2, "disabled"), (4, "port 1"), (8, "ports 1 and 2")] };
 
 /// 512 KiB: every retail PS1 BIOS is one 4 Mbit ROM.
 const PS1_BIOS_BYTES: u64 = 512 * 1024;
@@ -221,8 +238,7 @@ pub const CONSOLES: &[Console] = &[
         solo_options: &[],
         gpu_options: &[],
         settings: PS1_SETTINGS,
-        multitap: Some(Multitap { key: "pcsx_rearmed_multitap", off: "disabled", on: "port 1", players_without: 2 }),
-        max_players: 4,
+        multitap: PS1_MULTITAP,
         netcode: Netcode::Rollback,
         state_max_bytes: PS1_STATE_MAX_BYTES,
         card_bytes: PS1_CARD_BYTES,
@@ -242,8 +258,7 @@ pub const CONSOLES: &[Console] = &[
         solo_options: PS2_SOLO_OPTIONS,
         gpu_options: PS2_GPU_OPTIONS,
         settings: PS2_SETTINGS,
-        multitap: Some(Multitap { key: "pcsx2_multitap", off: "disabled", on: "port 1", players_without: 2 }),
-        max_players: 4,
+        multitap: PS2_MULTITAP,
         netcode: Netcode::Lockstep,
         state_max_bytes: PS2_STATE_MAX_BYTES,
         card_bytes: PS2_CARD_BYTES,

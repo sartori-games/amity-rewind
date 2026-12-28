@@ -47,11 +47,13 @@ pub enum Command {
     /// How loud the console plays, 0 to 1, and how much sound it keeps queued against late frames.
     #[serde(rename_all = "camelCase")]
     Sound { volume: f32, queue_ms: u32 },
-    /// Starts (or restarts) play. `local` are the seats this machine plays; with `online` the
-    /// other seats are peers reached through `TAG_NET`. `from_state` loads the last `TAG_STATE` first.
-    /// `match_id` is the same on every peer and new for every (re)start.
+    /// Starts (or restarts) play. `local` are the seats this machine plays, which `TAG_PAD` then numbers by their
+    /// place in it (alone, by seat); with `online` the other seats are peers reached through `TAG_NET`. `from_state`
+    /// loads the last `TAG_STATE` first. `match_id` is the same on every peer and new for every (re)start.
+    /// `machines` names, for each seat, the machine that plays it by the lowest of that machine's seats: the only one
+    /// `TAG_NET` then uses for it. A window that sends none (protocol 2 and older) plays one seat on each.
     #[serde(rename_all = "camelCase")]
-    Play { match_id: u32, players: usize, local: Vec<Seat>, online: bool, input_delay: usize, from_state: bool },
+    Play { match_id: u32, players: usize, local: Vec<Seat>, machines: Option<Vec<Seat>>, online: bool, input_delay: usize, from_state: bool },
     /// Replies with a `TAG_STATE` of the machine as it is now, for the window to hand to peers.
     Snapshot,
     Pause,

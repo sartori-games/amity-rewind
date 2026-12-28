@@ -77,9 +77,9 @@ impl Machine {
     /// Boots with `overrides` over the console's options, for tools that price one.
     pub fn boot_with(boot: Boot<'_>, overrides: &[(String, String)]) -> Result<Machine, String> {
         let console = boot.console;
-        if boot.players == 0 || boot.players > console.max_players {
-            return Err(format!("{} takes 1 to {} players", console.id, console.max_players));
-        }
+        let Some(multitap) = console.multitap.value(boot.players).filter(|_| boot.players > 0) else {
+            return Err(format!("{} takes 1 to {} players", console.id, console.multitap.max_players()));
+        };
         let bios = media::identify_bios(console, boot.bios).map_err(|e| e.to_string())?;
         let system_dir = boot.work_dir.join("system");
         let save_dir = boot.work_dir.join("save");
@@ -95,10 +95,7 @@ impl Machine {
         if let Some(key) = console.clock_option {
             options.push((key.to_owned(), boot.clock.to_string()));
         }
-        if let Some(tap) = &console.multitap {
-            let value = if boot.players > tap.players_without { tap.on } else { tap.off };
-            options.push((tap.key.to_owned(), value.to_owned()));
-        }
+        options.push((console.multitap.key.to_owned(), multitap.to_owned()));
         for (key, value) in overrides {
             options.retain(|(k, _)| k != key);
             options.push((key.clone(), value.clone()));

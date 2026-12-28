@@ -3,8 +3,8 @@
 //! GGRS runs it: with rollback it decides when to save, load and replay; in lockstep (a console
 //! whose state is too big to save every frame) it holds each frame until every pad has arrived.
 //! Its packets travel through the game window, which carries them over the Amity call's `fast`
-//! data channel. A peer is named by its seat (the controller port it plays), the only address
-//! the two sides need to agree on.
+//! data channel. A machine may play several seats (controller ports); its peers name it by the lowest
+//! of them, the only address the two sides need to agree on.
 
 use std::cell::RefCell;
 use std::collections::VecDeque;
@@ -21,7 +21,7 @@ use crate::core::Core;
 use crate::machine::state_checksum;
 use crate::pad::Pad;
 
-/// A controller port, 0-based; also how peers address each other.
+/// A controller port, 0-based; a machine's lowest one is also how its peers address it.
 pub type Seat = u8;
 
 pub struct RewindConfig;
@@ -69,8 +69,8 @@ const RAM_CHECK_BYTES: usize = 4 + 16;
 /// are still in flight, and GGRS must never see them.
 pub struct Relay {
     match_id: u32,
-    players: usize,
-    local: Vec<Seat>,
+    /// The other machines, by address.
+    peers: Vec<Seat>,
     pub outgoing: Vec<(Seat, Vec<u8>)>,
     incoming: Vec<(Seat, Message)>,
     /// Peers' RAM hashes not yet compared with ours, newest last.
@@ -86,9 +86,9 @@ struct RamCheck {
 
 impl Relay {
     /// A packet the game window received from the peer at `from`. Peers are untrusted: a packet
-    /// from a seat that isn't a remote player, of another match, or that doesn't parse is dropped.
+    /// from an address no other machine has, of another match, or that doesn't parse is dropped.
     pub fn receive(&mut self, from: Seat, bytes: &[u8]) {
-        if usize::from(from) >= self.players || self.local.contains(&from) {
+        if !self.peers.contains(&from) {
             return;
         }
         let Some((match_id, rest)) = bytes.split_first_chunk::<4>() else { return };
@@ -107,7 +107,7 @@ impl Relay {
                 let (frame, hash) = body.split_at(4);
                 let frame = i32::from_le_bytes(frame.try_into().expect("4 bytes"));
                 let hash = u128::from_le_bytes(hash.try_into().expect("16 bytes"));
-                if self.ram_checks.len() >= RAM_CHECKS_KEPT * self.players {
+                if self.ram_checks.len() >= RAM_CHECKS_KEPT * self.peers.len() {
                     self.ram_checks.pop_front();
                 }
                 self.ram_checks.push_back(RamCheck { seat: from, frame, hash });
@@ -122,15 +122,13 @@ impl Relay {
         bytes
     }
 
-    /// Sends this machine's RAM hash at `frame` to every remote seat.
+    /// Sends this machine's RAM hash at `frame` to every other.
     fn send_ram_check(&mut self, frame: i32, hash: u128) {
         let mut bytes = self.packet(PACKET_RAM_CHECK);
         bytes.extend_from_slice(&frame.to_le_bytes());
         bytes.extend_from_slice(&hash.to_le_bytes());
-        for seat in 0..self.players as Seat {
-            if !self.local.contains(&seat) {
-                self.outgoing.push((seat, bytes.clone()));
-            }
+        for peer in &self.peers {
+            self.outgoing.push((*peer, bytes.clone()));
         }
     }
 }
@@ -182,12 +180,41 @@ pub struct Roster {
     pub players: usize,
     /// Seats played on this machine (usually one).
     pub local: Vec<Seat>,
+    /// For each seat, the address of the machine that plays it: the lowest of that machine's seats.
+    pub machines: Vec<Seat>,
     pub input_delay: usize,
     pub fps: usize,
     pub netcode: Netcode,
 }
 
-/// What happened in the session that the game window should know about.
+impl Roster {
+    /// The other machines' addresses, or why the roster doesn't hold up: every peer must read the same one from it.
+    fn peers(&self) -> Result<Vec<Seat>, GgrsError> {
+        let invalid = |info: &str| GgrsError::InvalidRequest { info: info.to_owned() };
+        if self.machines.len() != self.players {
+            return Err(invalid("a machine for every seat"));
+        }
+        if self.local.is_empty() || self.local.iter().any(|seat| usize::from(*seat) >= self.players) {
+            return Err(invalid("local seats within the match"));
+        }
+        let mut peers = Vec::new();
+        for (seat, machine) in self.machines.iter().enumerate() {
+            let lowest = self.machines.iter().position(|m| m == machine).unwrap_or(seat);
+            if usize::from(*machine) != lowest {
+                return Err(invalid("a machine is named by its lowest seat"));
+            }
+            if self.local.contains(&(seat as Seat)) != self.local.contains(machine) {
+                return Err(invalid("a machine's seats are all here or all away"));
+            }
+            if lowest == seat && !self.local.contains(machine) {
+                peers.push(*machine);
+            }
+        }
+        Ok(peers)
+    }
+}
+
+/// What happened in the session that the game window should know about. A peer is named by its machine's address.
 #[derive(Debug)]
 pub enum NetEvent {
     Synchronized(Seat),
@@ -221,8 +248,7 @@ impl Netplay {
     pub fn start(roster: &Roster) -> Result<Netplay, GgrsError> {
         let relay = Rc::new(RefCell::new(Relay {
             match_id: roster.match_id,
-            players: roster.players,
-            local: roster.local.clone(),
+            peers: roster.peers()?,
             outgoing: Vec::new(),
             incoming: Vec::new(),
             ram_checks: VecDeque::new(),
@@ -240,9 +266,9 @@ impl Netplay {
             .with_disconnect_timeout(DISCONNECT_TIMEOUT)
             .with_disconnect_notify_delay(DISCONNECT_NOTIFY_DELAY)
             .with_fps(roster.fps)?;
-        for seat in 0..roster.players as Seat {
-            let player = if roster.local.contains(&seat) { PlayerType::Local } else { PlayerType::Remote(seat) };
-            builder = builder.add_player(player, usize::from(seat))?;
+        for (seat, machine) in roster.machines.iter().enumerate() {
+            let player = if roster.local.contains(machine) { PlayerType::Local } else { PlayerType::Remote(*machine) };
+            builder = builder.add_player(player, seat)?;
         }
         let session = builder.start_p2p_session(RelaySocket(relay.clone()))?;
         Ok(Netplay {
@@ -380,8 +406,68 @@ mod tests {
     use super::*;
 
     fn lockstep(local: Seat) -> Netplay {
-        let roster = Roster { match_id: 7, players: 2, local: vec![local], input_delay: 2, fps: 60, netcode: Netcode::Lockstep };
-        Netplay::start(&roster).expect("a two-seat session starts")
+        Netplay::start(&roster(&[local], &[0, 1])).expect("a two-seat session starts")
+    }
+
+    fn roster(local: &[Seat], machines: &[Seat]) -> Roster {
+        Roster {
+            match_id: 7,
+            players: machines.len(),
+            local: local.to_vec(),
+            machines: machines.to_vec(),
+            input_delay: 2,
+            fps: 60,
+            netcode: Netcode::Lockstep,
+        }
+    }
+
+    #[test]
+    fn a_machine_with_several_seats_is_one_peer() {
+        assert_eq!(roster(&[1], &[0, 1, 0, 3]).peers().unwrap(), [0, 3]);
+        assert_eq!(roster(&[0, 2], &[0, 1, 0, 3]).peers().unwrap(), [1, 3]);
+    }
+
+    #[test]
+    fn a_roster_peers_could_read_differently_is_refused() {
+        for (local, machines) in [(&[0][..], &[0, 1, 0][..]), (&[0], &[0, 2, 2]), (&[2], &[0, 1]), (&[], &[0, 1])] {
+            assert!(Netplay::start(&roster(local, machines)).is_err(), "{local:?} {machines:?}");
+        }
+        let short = Roster { players: 3, ..roster(&[0], &[0, 1]) };
+        assert!(Netplay::start(&short).is_err());
+    }
+
+    /// Two machines, three seats: every pad reaches both in the seat it was played on.
+    #[test]
+    fn pads_of_two_players_on_one_machine_reach_their_own_seats() {
+        let machines = [0, 1, 0];
+        let mut nets = [&[0, 2][..], &[1]].map(|local| Netplay::start(&roster(local, &machines)).unwrap());
+        let held = |seat: usize| Pad { buttons: 1 << seat, ..Pad::default() };
+        let mut heard: [Vec<Vec<Pad>>; 2] = Default::default();
+        for _ in 0..200 {
+            for (i, heard) in heard.iter_mut().enumerate() {
+                nets[i].poll();
+                if nets[i].session.current_state() == SessionState::Running {
+                    for seat in nets[i].local.clone() {
+                        nets[i].session.add_local_input(usize::from(seat), held(seat.into())).unwrap();
+                    }
+                    for request in nets[i].session.advance_frame().unwrap_or_default() {
+                        if let GgrsRequest::AdvanceFrame { inputs } = request {
+                            heard.push(inputs.iter().map(|(pad, _)| *pad).collect());
+                        }
+                    }
+                }
+                let from = nets[i].local[0];
+                let sent = std::mem::take(&mut nets[i].relay.borrow_mut().outgoing);
+                for (to, bytes) in sent {
+                    assert_eq!(to, nets[1 - i].local[0]);
+                    nets[1 - i].relay.borrow_mut().receive(from, &bytes);
+                }
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        for heard in &heard {
+            assert_eq!(heard.last(), Some(&vec![held(0), held(1), held(2)]));
+        }
     }
 
     fn ram_check(match_id: u32, frame: i32, hash: u128) -> Vec<u8> {
