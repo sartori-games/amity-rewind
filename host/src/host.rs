@@ -8,7 +8,7 @@ use std::panic::AssertUnwindSafe;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use crate::consoles::Console;
+use crate::consoles::{Console, Kind, CPU};
 use crate::core::MAX_PORTS;
 use crate::history::History;
 use crate::machine::{Boot, Machine};
@@ -74,15 +74,19 @@ struct Session {
     aspect: Option<f32>,
     /// The disc's identity the card and slots are named for; none for a guest.
     disc_id: Option<String>,
-    /// Booted on the console's solo options: its machine is this computer's alone, so it never plays
-    /// online, never takes a peer's state and never gives its own (peers run the portable machine).
-    solo: bool,
     /// Offline only, like everything below.
     speed: Speed,
     /// The recent past, on consoles that keep one.
     history: Option<History>,
     /// Running backwards through `history`, silent.
     rewinding: bool,
+}
+
+impl Session {
+    /// Its console is this computer's alone: it never plays online, never takes a peer's state and never gives its own.
+    fn is_solo(&self) -> bool {
+        self.machine.runs.kind == Kind::Solo
+    }
 }
 
 pub struct Host<O: Outbox> {
@@ -136,7 +140,7 @@ impl<O: Outbox> Host<O> {
     }
 
     pub fn hello(&mut self) {
-        self.send_event(&Event::Hello { protocol: wire::PROTOCOL_VERSION });
+        self.send_event(&Event::Hello { protocol: wire::PROTOCOL_VERSION, cpu: CPU });
     }
 
     fn send_event(&mut self, event: &Event<'_>) {
@@ -191,8 +195,9 @@ impl<O: Outbox> Host<O> {
                 }
             }
             Command::Identify { id, .. } => self.error(Some(id), "identify takes exactly one of bios or disc"),
-            Command::Boot { bios, disc, players, card, clock, solo, settings } => {
-                self.boot(&bios, &disc, players, card, clock, solo.unwrap_or(false), &settings)
+            Command::Boot { bios, disc, players, card, clock, solo, kind, settings } => {
+                let kind = kind.unwrap_or(if solo == Some(true) { Kind::Solo } else { Kind::Portable });
+                self.boot(&bios, &disc, players, card, clock, kind, &settings)
             }
             Command::Settings { settings } => {
                 let console = self.console;
@@ -203,10 +208,10 @@ impl<O: Outbox> Host<O> {
                 // `clamp` lets a NaN through; `max` takes the number.
                 self.out.set_sound(volume.max(0.0).min(1.0), f64::from(queue_ms) / 1000.0);
             }
-            Command::Play { match_id, players, local, machines, online, input_delay, from_state } => {
+            Command::Play { match_id, players, local, machines, online, input_delay, from_state, kind } => {
                 let machines = machines.unwrap_or_else(|| (0..players.min(MAX_PORTS) as Seat).collect());
                 let netcode = self.console.netcode;
-                self.play(Roster { match_id, players, local, machines, input_delay, fps: 0, netcode }, online, from_state)
+                self.play(Roster { match_id, players, local, machines, input_delay, fps: 0, netcode }, online, from_state, kind)
             }
             Command::Snapshot => self.snapshot(),
             Command::Pause => self.with_session(|s| s.paused = true),
@@ -352,7 +357,7 @@ impl<O: Outbox> Host<O> {
         write_atomically(&store::card(disc)?, &file).map_err(|e| e.to_string())
     }
 
-    fn boot(&mut self, bios: &str, disc: &str, players: usize, card: Option<String>, clock: Option<u64>, solo: bool, settings: &Selection) {
+    fn boot(&mut self, bios: &str, disc: &str, players: usize, card: Option<String>, clock: Option<u64>, kind: Kind, settings: &Selection) {
         // Booting twice would load a second core into this process; the window starts a new host instead.
         if self.session.is_some() {
             return self.error(None, "already booted");
@@ -363,7 +368,7 @@ impl<O: Outbox> Host<O> {
             disc: Path::new(disc),
             players,
             clock: clock.unwrap_or_else(unix_now),
-            solo,
+            kind,
             settings,
             work_dir: &self.work_dir,
         });
@@ -399,17 +404,22 @@ impl<O: Outbox> Host<O> {
             pending_state: None,
             aspect: None,
             disc_id: card,
-            solo,
             speed: Speed::NORMAL,
             history: None,
             rewinding: false,
         });
     }
 
-    fn play(&mut self, mut roster: Roster, online: bool, from_state: bool) {
+    fn play(&mut self, mut roster: Roster, online: bool, from_state: bool, kind: Option<Kind>) {
         let Some(session) = &mut self.session else { return self.error(None, "no console booted") };
-        if session.solo && (online || from_state) {
+        if session.is_solo() && (online || from_state) {
             return self.error(None, "a solo machine plays alone");
+        }
+        if let Some(kind) = kind.filter(|kind| *kind != session.machine.runs.kind) {
+            if kind == Kind::Solo || session.is_solo() {
+                return self.error(None, "a console is solo from its boot to its end");
+            }
+            session.machine.share_as(self.console, kind);
         }
         if from_state {
             let Some(state) = session.pending_state.take() else { return self.error(None, "no machine state received") };
@@ -441,7 +451,7 @@ impl<O: Outbox> Host<O> {
 
     fn snapshot(&mut self) {
         let Some(session) = &mut self.session else { return self.error(None, "no console booted") };
-        if session.solo {
+        if session.is_solo() {
             return self.error(None, "a solo machine plays alone");
         }
         let core = &mut session.machine.core;

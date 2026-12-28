@@ -6,6 +6,7 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::consoles::Kind;
 use crate::core::PixelFormat;
 use crate::savefile::Thumbnail;
 use crate::netplay::Seat;
@@ -14,7 +15,7 @@ use crate::settings::Selection;
 
 /// Bumped when either side's messages change shape. 2 added speed, rewind and slot files; every message of 1 still
 /// means what it did, so a window that knows 2 also drives a host of 1, without those. 3 added the player's settings,
-/// the sound's volume and delay, pictures from a GPU (`pixel_format_byte` 3) and the shape they are shown at.
+/// the sound's volume and delay, several seats on one machine, kinds of machine, pictures from a GPU (`pixel_format_byte` 3) and the shape they are shown at.
 pub const PROTOCOL_VERSION: u32 = 3;
 
 pub const TAG_PAD: u8 = 1;
@@ -38,10 +39,10 @@ pub enum Command {
     /// Loads the console with the player's files. `card` names the host's memory card by the disc's
     /// identity (store.rs); a guest passes none and plays on the card that arrives with the host's state.
     /// `clock` is the console's clock at power on (Unix seconds), chosen by the match's host; a
-    /// window that sends none (Rewind 0.2) gets this machine's clock. `solo` boots a machine that plays
-    /// alone for its whole life, on the console's faster options (`Console::solo_options`); a window
-    /// that sends none (Rewind 0.3 and older) gets the portable machine every peer can share.
-    Boot { bios: String, disc: String, players: usize, card: Option<String>, clock: Option<u64>, solo: Option<bool>, #[serde(default)] settings: Selection },
+    /// window that sends none (Rewind 0.2) gets this machine's clock. `kind` says which computers must
+    /// compute the same console (consoles.rs); a window that sends none (protocol 2 and older) sends `solo`, true for
+    /// one that plays alone, or nothing for the portable one.
+    Boot { bios: String, disc: String, players: usize, card: Option<String>, clock: Option<u64>, solo: Option<bool>, kind: Option<Kind>, #[serde(default)] settings: Selection },
     /// The player's settings (settings.rs), all of them: the running console takes on those it can, the next boot the rest.
     Settings { settings: Selection },
     /// How loud the console plays, 0 to 1, and how much sound it keeps queued against late frames.
@@ -52,8 +53,9 @@ pub enum Command {
     /// loads the last `TAG_STATE` first. `match_id` is the same on every peer and new for every (re)start.
     /// `machines` names, for each seat, the machine that plays it by the lowest of that machine's seats: the only one
     /// `TAG_NET` then uses for it. A window that sends none (protocol 2 and older) plays one seat on each.
+    /// `kind`: what the match's console must be from here on, `portable` or `native`; none leaves it as it is.
     #[serde(rename_all = "camelCase")]
-    Play { match_id: u32, players: usize, local: Vec<Seat>, machines: Option<Vec<Seat>>, online: bool, input_delay: usize, from_state: bool },
+    Play { match_id: u32, players: usize, local: Vec<Seat>, machines: Option<Vec<Seat>>, online: bool, input_delay: usize, from_state: bool, kind: Option<Kind> },
     /// Replies with a `TAG_STATE` of the machine as it is now, for the window to hand to peers.
     Snapshot,
     Pause,
@@ -100,7 +102,8 @@ pub struct SlotInfo {
 #[derive(Debug, Serialize)]
 #[serde(tag = "type", rename_all = "kebab-case")]
 pub enum Event<'a> {
-    Hello { protocol: u32 },
+    /// `cpu`: this processor's instruction set (consoles.rs `CPU`).
+    Hello { protocol: u32, cpu: &'a str },
     Identity { id: u32, bios: Option<&'a str>, disc: Option<String> },
     /// `rewind`: whether this console can rewind offline (consoles.rs `rewind`). `gpu`: what draws the picture, none
     /// when the processor does.
@@ -357,8 +360,10 @@ mod tests {
     #[test]
     fn a_boot_is_portable_unless_the_window_says_solo() {
         let older: Command = serde_json::from_str(r#"{"type":"boot","bios":"b","disc":"d","players":2,"card":"c"}"#).unwrap();
-        assert!(matches!(older, Command::Boot { solo: None, .. }));
+        assert!(matches!(older, Command::Boot { solo: None, kind: None, .. }));
         let solo: Command = serde_json::from_str(r#"{"type":"boot","bios":"b","disc":"d","players":1,"solo":true}"#).unwrap();
         assert!(matches!(solo, Command::Boot { solo: Some(true), card: None, .. }));
+        let native: Command = serde_json::from_str(r#"{"type":"boot","bios":"b","disc":"d","players":2,"solo":false,"kind":"native"}"#).unwrap();
+        assert!(matches!(native, Command::Boot { kind: Some(Kind::Native), .. }));
     }
 }

@@ -3,7 +3,7 @@
 
 use std::path::{Path, PathBuf};
 
-use crate::consoles::Console;
+use crate::consoles::{Console, Kind};
 use crate::core::{Core, CoreSetup};
 use crate::media;
 use crate::settings::{self, Runs, Selection};
@@ -31,8 +31,7 @@ pub struct Boot<'a> {
     pub players: usize,
     /// The console's clock at power on, in Unix seconds: the same on every peer of a match.
     pub clock: u64,
-    /// A machine that never plays with another: it boots on the console's `solo_options`.
-    pub solo: bool,
+    pub kind: Kind,
     /// What the player chose; the console's defaults where they chose nothing.
     pub settings: &'a Selection,
     /// Private scratch directory for this process (the BIOS link, the core's save directory).
@@ -74,6 +73,13 @@ impl Machine {
         Machine::boot_with(boot, &[])
     }
 
+    /// Makes a console others share the `kind` this match needs, from its next frame. Load the match's state too: two
+    /// kinds compute different ones from the frames before it.
+    pub fn share_as(&mut self, console: &Console, kind: Kind) {
+        self.core.set_options(settings::kind_options(console, kind));
+        self.runs.kind = kind;
+    }
+
     /// Boots with `overrides` over the console's options, for tools that price one.
     pub fn boot_with(boot: Boot<'_>, overrides: &[(String, String)]) -> Result<Machine, String> {
         let console = boot.console;
@@ -86,8 +92,8 @@ impl Machine {
         media::stage_bios(console, &bios, boot.bios, &system_dir).map_err(|e| format!("staging the BIOS: {e}"))?;
         std::fs::create_dir_all(&save_dir).map_err(|e| format!("creating {}: {e}", save_dir.display()))?;
 
-        let gpu = if boot.solo && !console.gpu_options.is_empty() && settings::wants_gpu(boot.settings) { gpu_name() } else { None };
-        let runs = Runs { solo: boot.solo, gpu: gpu.is_some() };
+        let gpu = if boot.kind == Kind::Solo && !console.gpu_options.is_empty() && settings::wants_gpu(boot.settings) { gpu_name() } else { None };
+        let runs = Runs { kind: boot.kind, gpu: gpu.is_some() };
         let mut options = settings::core_options(console, runs, boot.settings);
         if let Some(key) = console.bios_option {
             options.push((key.to_owned(), bios.file_name.to_owned()));

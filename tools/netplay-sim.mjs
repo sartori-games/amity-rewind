@@ -5,9 +5,12 @@
 //   node tools/netplay-sim.mjs --bios <file> --disc <file> [--console ps1] [--players 2] [--seconds 20]
 //                              [--latency-ms 40] [--jitter-ms 10] [--loss 0.02] [--input-delay 2] [--host <binary>]
 //                              [--web-seats 1 --web <dist/web-ps1/node>] [--min-fps 50] [--machines 0,1,0]
+//                              [--kinds portable,portable]
 //
 // `--machines` puts several players on one computer: for each seat, the lowest seat of the computer that plays it
 // (`play`'s `machines`); every seat has its own when it is left out.
+//
+// `--kinds` is what kind of console everyone runs (`Kind` in host/src/consoles.rs), before and after the restart halfway.
 //
 // `--web-seats N` puts the browser's build (scripts/build-web.sh) in the last N seats, so a match between
 // the desktop's helper and the browser's runs here exactly as it would between a desktop and a browser.
@@ -41,6 +44,7 @@ const { values: opt } = parseArgs({
     disc: { type: 'string' },
     players: { type: 'string', default: '2' },
     machines: { type: 'string' },
+    kinds: { type: 'string', default: 'portable,portable' },
     seconds: { type: 'string', default: '20' },
     'latency-ms': { type: 'string', default: '40' },
     'jitter-ms': { type: 'string', default: '10' },
@@ -59,6 +63,7 @@ const players = Number(opt.players)
 /// For each seat, the lowest seat of the computer that plays it; and those computers, which is what `seat` names below.
 const machines = opt.machines ? opt.machines.split(',').map(Number) : Array.from({ length: players }, (_, seat) => seat)
 if (machines.length !== players) throw new Error('--machines takes one entry per player')
+const [firstKind, restartKind = firstKind] = opt.kinds.split(',')
 const computers = [...new Set(machines)]
 const seatsOf = (computer) => machines.flatMap((m, seat) => (m === computer ? [seat] : []))
 const latency = Number(opt['latency-ms'])
@@ -153,7 +158,7 @@ const hosts = await Promise.all(
 for (const host of hosts) await nextEvent(host, 'hello')
 const card = '0'.repeat(64)
 for (const host of hosts) {
-  send(host, { type: 'boot', bios: opt.bios, disc: opt.disc, players, card: host.seat === 0 ? card : null })
+  send(host, { type: 'boot', bios: opt.bios, disc: opt.disc, players, kind: firstKind, card: host.seat === 0 ? card : null })
 }
 for (const host of hosts) {
   const booted = await nextEvent(host, 'booted')
@@ -161,13 +166,13 @@ for (const host of hosts) {
 }
 
 let matchId = 0
-function play(fromState) {
+function play(kind, fromState) {
   matchId++
   for (const host of hosts) {
-    send(host, { type: 'play', matchId, players, local: seatsOf(host.seat), machines, online: true, inputDelay: Number(opt['input-delay']), fromState })
+    send(host, { type: 'play', matchId, players, local: seatsOf(host.seat), machines, kind, online: true, inputDelay: Number(opt['input-delay']), fromState })
   }
 }
-play(false)
+play(firstKind, false)
 
 const padTimer = setInterval(() => {
   for (const host of hosts) {
@@ -187,7 +192,7 @@ console.log('restarting the match from seat 0\'s machine')
 pendingStates = 1
 send(hosts[0], { type: 'snapshot' })
 while (pendingStates > 0) await new Promise((done) => setTimeout(done, 10))
-play(true)
+play(restartKind, true)
 await new Promise((done) => setTimeout(done, (seconds * 1000) / 2))
 
 clearInterval(padTimer)

@@ -5,7 +5,7 @@
 
 use std::collections::BTreeMap;
 
-use crate::consoles::Console;
+use crate::consoles::{Console, Kind};
 
 /// The player's choices, by setting: `{"resolution": "2x"}`.
 pub type Selection = BTreeMap<String, String>;
@@ -49,7 +49,7 @@ impl Setting {
 /// How a console's machine is about to run, which decides the options its player's choices sit on.
 #[derive(Clone, Copy)]
 pub struct Runs {
-    pub solo: bool,
+    pub kind: Kind,
     /// Draws with the GPU: it is solo, this computer has one and the player didn't ask for software.
     pub gpu: bool,
 }
@@ -71,13 +71,16 @@ pub fn core_options(console: &Console, runs: Runs, selection: &Selection) -> Vec
         }
     };
     set(console.options);
-    if runs.solo {
+    if runs.kind != Kind::Portable {
+        set(console.native_options);
+    }
+    if runs.kind == Kind::Solo {
         set(console.solo_options);
     }
     if runs.gpu {
         set(console.gpu_options);
     }
-    for setting in console.settings.iter().filter(|s| runs.solo || s.scope != Scope::Solo) {
+    for setting in console.settings.iter().filter(|s| runs.kind == Kind::Solo || s.scope != Scope::Solo) {
         set(setting.chosen(selection).options);
     }
     options
@@ -92,6 +95,15 @@ pub fn live_options(console: &Console, runs: Runs, selection: &Selection) -> Vec
         .flat_map(|s| s.choices.iter().flat_map(|c| c.options.iter().map(|(key, _)| *key)))
         .collect();
     core_options(console, runs, selection).into_iter().filter(|(key, _)| live.contains(&key.as_str())).collect()
+}
+
+/// The options that make a running console the `kind` two computers share, `Kind::Portable` or `Kind::Native`.
+pub fn kind_options(console: &Console, kind: Kind) -> Vec<(String, String)> {
+    let shared = |(key, native): &(&str, &str)| {
+        let portable = console.options.iter().find(|(k, _)| k == key).map_or(*native, |(_, value)| *value);
+        ((*key).to_owned(), if kind == Kind::Portable { portable } else { native }.to_owned())
+    };
+    console.native_options.iter().map(shared).collect()
 }
 
 const fn setting(id: &'static str, scope: Scope, live: bool, choices: &'static [Choice]) -> Setting {
@@ -200,9 +212,9 @@ mod tests {
     use super::*;
     use crate::consoles::{CONSOLES, console};
 
-    const PORTABLE: Runs = Runs { solo: false, gpu: false };
-    const SOLO: Runs = Runs { solo: true, gpu: false };
-    const SOLO_GPU: Runs = Runs { solo: true, gpu: true };
+    const PORTABLE: Runs = Runs { kind: Kind::Portable, gpu: false };
+    const SOLO: Runs = Runs { kind: Kind::Solo, gpu: false };
+    const SOLO_GPU: Runs = Runs { kind: Kind::Solo, gpu: true };
 
     fn select(pairs: &[(&str, &str)]) -> Selection {
         pairs.iter().map(|(k, v)| ((*k).to_owned(), (*v).to_owned())).collect()
@@ -239,6 +251,20 @@ mod tests {
         assert_eq!(option(&options, "pcsx2_ee_cycle_rate").as_deref(), Some("100% (Normal Speed)"));
         assert_eq!(option(&options, "pcsx2_mtvu").as_deref(), Some("disabled"));
         assert_eq!(option(&options, "pcsx2_widescreen_hint").as_deref(), Some("enabled (16:9)"));
+    }
+
+    #[test]
+    fn a_running_console_changes_kind_as_if_it_had_booted_that_way() {
+        for console in CONSOLES {
+            let booted = |kind| core_options(console, Runs { kind, gpu: false }, &Selection::new());
+            for (from, to) in [(Kind::Portable, Kind::Native), (Kind::Native, Kind::Portable)] {
+                let mut running = booted(from);
+                for (key, value) in kind_options(console, to) {
+                    running.iter_mut().find(|(k, _)| *k == key).expect("an option it booted with").1 = value;
+                }
+                assert_eq!(running, booted(to), "{} {from:?} to {to:?}", console.id);
+            }
+        }
     }
 
     #[test]

@@ -18,8 +18,8 @@ leaves the machine.
   - The PS1 uses **rollback**: GGRS predicts late input and replays when it was wrong; peers
     compare state checksums twice a second.
   - The PS2 uses **lockstep**: its state is about 50 MB, too big to save every frame, so each
-    frame waits for every pad, and an input delay of a whole round trip keeps it at full speed
-    (lockstep runs D frames per round trip); peers compare a hash of the
+    frame waits for every pad, and an input delay of the one-way trip and a frame keeps it at full
+    speed; peers compare a hash of the
     console's RAM every two seconds.
   - Either way, peers that ever disagree restart from the host's machine.
 - **Consoles** plug in as one entry in `host/src/consoles.rs`, each core pinned to one commit and
@@ -28,11 +28,14 @@ leaves the machine.
     state replays identically on every machine.
   - PlayStation 2: [LRPS2](https://github.com/libretro/ps2) with its software renderer, native on
     every machine. Patched to hand the memory card to the frontend, to boot with the clock the
-    match's host picks, and to run every processor on its interpreter: LRPS2's arm64 and x86-64
-    recompilers compute different machines, its interpreters the same one. Making a recompiler
-    match the interpreter is how it speeds up later, proven with the determinism lab below.
-    A solo game is the exception: nobody has to compute its machine, so it boots on the recompilers
-    (`Console::solo_options`, the window's `boot { solo }`) and the helper refuses to take it online.
+    match's host picks, and to run every processor on its interpreter when a match needs it: LRPS2's
+    arm64 and x86-64 recompilers compute different machines, its interpreters the same one. So there are three
+    kinds of machine (`consoles.rs` `Kind`):
+    - `portable`, the interpreters: any computers in one match;
+    - `native`, the recompilers: a match between computers of one instruction set (the `cpu` of the helper's `hello`),
+      7 to 12 times as fast. A running console moves between these two with the state a match starts from (`play { kind }`);
+    - `solo`: nobody has to compute it, so it adds a thread for VU1 and the GPU's renderer, and the helper refuses to take
+      it online.
 - **The helper runs as the game in front** (`host/src/priority.rs`): the desktop starts it without a
   window, which macOS and Windows read as background work. It asks for the user-interactive QoS on
   macOS (the core's threads inherit it, patches/ps2/0014) and opts out of power throttling (EcoQoS)
@@ -70,7 +73,7 @@ node tools/netplay-sim.mjs --console ps2 --bios <your bios> --disc <your disc> -
 `bench` measures a frame, a replayed frame, a save and a load, and fails if replaying from a state
 ever lands somewhere else. `netplay-sim` plays a match between local processes over a simulated
 network and fails on any desync. A homebrew program (a PS-EXE) works as the disc. `bench` and `trace` take
-`--machine solo` to run the machine a solo game plays (the PS2's recompilers) instead of the portable one.
+`--machine native` or `solo` to run that kind of machine instead of the portable one.
 
 On an Apple M-series machine a PS1 frame takes about 1.1 ms (interpreter), a save or load about
 0.07 ms, a state 4.3 MB: a rollback of 8 frames fits inside one 60 Hz frame.
@@ -111,9 +114,12 @@ v0.2.0 desktops with 2 patched browsers at 60±20 ms and 3 % loss, no desync.
 
 ## The PS2 determinism lab
 
-Every PS2 in a match must compute the same machine, a Mac's arm64 and a PC's x86-64 alike. The
-interpreters do; the recompilers don't yet, so a PS2 that can play online runs every processor on its interpreter
-(`pcsx2_portable_cpu`), with idle loops skipped to the next event, the same way everywhere
+Every PS2 in a match must compute the same machine. Computers of one instruction set do on the recompilers: 200 frames
+of GTA LCS driving, the whole state hashed at each, came out the same on Windows and Linux, on an i9-14900K and on
+Nehalem (no AVX) and EPYC processors under qemu, on a console that had just booted and on one that had played for a
+while. Two Macs weren't compared yet; peers compare their RAM as they play, and the window moves a match that falls out
+of step to the interpreters. A Mac's arm64 and a PC's x86-64 only agree on the interpreters, so a match with both runs
+every processor on them (`pcsx2_portable_cpu`), with idle loops skipped to the next event, the same way everywhere
 (patches/ps2/0007: GTA Liberty City Stories went from 18 to under 4 ms a frame on an M-series Mac). Each core patch is checked by running the same scripted session on two
 builds and comparing a hash of the console's RAM every frame:
 
@@ -125,7 +131,8 @@ scripts/parity.sh lab/arm lab/x86 --console ps2 --bios <your bios> --disc <your 
 
 `rewind-host trace` is the session both sides run: `--dump-at N --dump-ram <file>` writes the RAM at
 frame N to diff bytes, `--dump <file>` the whole state, and `--from <state> --start <frame>` resumes
-from another machine's state, the way a peer joins a match. `--shots <dir> --shot-every N` saves a picture
+from another machine's state, the way a peer joins a match (`--warm N` after playing N frames of its own, `--warm-as
+<machine>` on another kind, as a host does). `--shots <dir> --shot-every N` saves a picture
 every N frames (PPM), to see where the scripted pads took the game. A lab build (`REWIND_LAB=1`) also reads:
 
 - `REWIND_PS2_INTERP=ee,iop,vu0,vu1`: those units on their interpreters, the rest recompiled, to
@@ -139,7 +146,7 @@ every N frames (PPM), to see where the scripted pads took the game. A lab build 
   it ends, to name the first program two engines disagree on;
 - `REWIND_PS2_VU1PC`: every 1024th VU1 instruction pair's address and words.
 
-A recompiler comes back, for speed, once a patch makes `parity.sh` report it identical to the
+A recompiler joins the portable machine once a patch makes `parity.sh` report it identical to the
 interpreter on both architectures over long sessions of real games.
 
 ## License

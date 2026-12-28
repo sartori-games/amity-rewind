@@ -38,6 +38,21 @@ pub enum Netcode {
     Lockstep,
 }
 
+/// Which computers compute the same console as this one, which decides the core options it runs with.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Kind {
+    /// Every computer, whatever its processor.
+    Portable,
+    /// Those with this processor's instruction set (`CPU`).
+    Native,
+    /// None has to: it plays alone for its whole life.
+    Solo,
+}
+
+/// This processor's instruction set, as peers compare it to know whether they can share a `Kind::Native` console.
+pub const CPU: &str = std::env::consts::ARCH;
+
 pub struct Console {
     /// Stable id used on the wire and in the game window (`ps1`).
     pub id: &'static str,
@@ -59,8 +74,10 @@ pub struct Console {
     pub disc_extensions: &'static [&'static str],
     /// Core options fixed for every session; rollback needs them identical on every peer.
     pub options: &'static [(&'static str, &'static str)],
-    /// Options that replace `options` on a machine that plays alone (`Boot::solo`): no other machine
-    /// has to compute the same one, so speed wins over portability.
+    /// Options that replace `options` on every kind but `Kind::Portable`. The core takes them on while it runs, both
+    /// ways: a match moves between the two kinds when a computer of another processor joins or leaves.
+    pub native_options: &'static [(&'static str, &'static str)],
+    /// Options that replace those on a `Kind::Solo` console: no other computer has to compute the same one.
     pub solo_options: &'static [(&'static str, &'static str)],
     /// Options that replace those on a solo machine that draws with this computer's GPU; empty for a core that only
     /// draws in memory.
@@ -172,7 +189,17 @@ const PS2_OPTIONS: &[(&str, &str)] = &[
     ("pcsx2_portable_cpu", "enabled"),
 ];
 
-/// The PS2 alone runs LRPS2's recompilers, whichever this computer's (arm64 or x86-64).
+/// Between computers of one instruction set, LRPS2's recompilers compute one machine: GTA LCS driving hashed the same,
+/// its whole state, frame by frame, on Windows and Linux, on an i9-14900K and on emulated Nehalem (no AVX) and EPYC
+/// processors, and from a state loaded into a console that had run for a while or had just booted (`rewind-host trace
+/// --machine native`). They ran that drive at 95 to 157 fps where the interpreters ran it at 13.
+#[cfg(not(target_os = "emscripten"))]
+const PS2_NATIVE_OPTIONS: &[(&str, &str)] = &[("pcsx2_portable_cpu", "disabled")];
+/// The browser's core has no recompilers (patches/ps2/0011): it runs the portable machine whatever its kind.
+#[cfg(target_os = "emscripten")]
+const PS2_NATIVE_OPTIONS: &[(&str, &str)] = &[];
+
+/// What the PS2 adds alone, beside the recompilers.
 ///
 /// VU1 gets a thread of its own (MTVU) on x86-64: driving in GTA Liberty City Stories went from 80 to 107 fps back to
 /// back (i9-14900K, software). On an M5 it stalled the same game for seconds at a time, before patches/ps2/0025; it
@@ -182,11 +209,10 @@ const PS2_OPTIONS: &[(&str, &str)] = &[
 /// LCS's heaviest drive ran at 65 fps back to back with two, 70 with three and 72 with four, which leaves no core free.
 #[cfg(not(target_os = "emscripten"))]
 const PS2_SOLO_OPTIONS: &[(&str, &str)] = &[
-    ("pcsx2_portable_cpu", "disabled"),
     ("pcsx2_sw_renderer_threads", "3"),
     ("pcsx2_mtvu", if cfg!(target_arch = "x86_64") { "enabled" } else { "disabled" }),
 ];
-/// The browser's core has no recompilers (patches/ps2/0011): alone or not, it runs the portable machine.
+/// A browser's threads are too few to give VU1 one.
 #[cfg(target_os = "emscripten")]
 const PS2_SOLO_OPTIONS: &[(&str, &str)] = &[];
 
@@ -235,6 +261,7 @@ pub const CONSOLES: &[Console] = &[
         pad_device: lr::DEVICE_DUALSHOCK,
         disc_extensions: &["cue", "chd", "m3u", "bin"],
         options: PS1_OPTIONS,
+        native_options: &[],
         solo_options: &[],
         gpu_options: &[],
         settings: PS1_SETTINGS,
@@ -255,6 +282,7 @@ pub const CONSOLES: &[Console] = &[
         pad_device: lr::DEVICE_JOYPAD,
         disc_extensions: &["iso", "chd", "cso", "cue", "m3u", "bin"],
         options: PS2_OPTIONS,
+        native_options: PS2_NATIVE_OPTIONS,
         solo_options: PS2_SOLO_OPTIONS,
         gpu_options: PS2_GPU_OPTIONS,
         settings: PS2_SETTINGS,

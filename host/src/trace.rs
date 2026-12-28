@@ -10,7 +10,7 @@
 use std::path::Path;
 
 use crate::bench::scripted_pads;
-use crate::consoles::Console;
+use crate::consoles::{Console, Kind};
 use crate::core::{Picture, PixelFormat};
 use crate::machine::{Boot, Machine};
 use crate::settings::Selection;
@@ -18,6 +18,11 @@ use crate::settings::Selection;
 /// A state to start from, saved after frame `frame - 1` by a `--dump-at` run.
 pub struct Resume<'a> {
     pub frame: usize,
+    /// Frames played from the boot before it is loaded, as the host of a match has: its recompilers hold blocks a
+    /// peer that just booted doesn't, and both must go on the same.
+    pub warm: usize,
+    /// What kind those frames run as, when the match then moves to another.
+    pub warm_as: Option<Kind>,
     pub path: &'a Path,
 }
 
@@ -54,22 +59,32 @@ pub fn run(
     dump: Option<Dump<'_>>,
     shots: Option<Shots<'_>>,
     hash: Hash,
-    solo: bool,
+    kind: Kind,
     settings: &Selection,
 ) -> Result<(), String> {
     let work_dir = std::env::temp_dir().join(format!("rewind-trace-{}", std::process::id()));
-    let mut machine = Machine::boot(Boot { console, bios, disc, players, clock: crate::machine::FIXED_CLOCK, solo, settings, work_dir: &work_dir })?;
-    let core = &mut machine.core;
+    let mut machine = Machine::boot(Boot { console, bios, disc, players, clock: crate::machine::FIXED_CLOCK, kind: resume.as_ref().and_then(|r| r.warm_as).unwrap_or(kind), settings, work_dir: &work_dir })?;
     let mut pads = Vec::with_capacity(players);
     let mut state = Vec::new();
     let first = match resume {
         Some(r) => {
+            let core = &mut machine.core;
+            for frame in 0..r.warm {
+                scripted_pads(&mut pads, players, frame, 1);
+                core.set_pads(&pads);
+                core.run_frame(true);
+            }
+            if r.warm_as.is_some() {
+                machine.share_as(console, kind);
+            }
+            let core = &mut machine.core;
             let saved = std::fs::read(r.path).map_err(|e| format!("reading {}: {e}", r.path.display()))?;
             core.load_state(&saved).map_err(|e| e.to_string())?;
             r.frame
         }
         None => 0,
     };
+    let core = &mut machine.core;
     for frame in first..frames {
         scripted_pads(&mut pads, players, frame, 1);
         core.set_pads(&pads);

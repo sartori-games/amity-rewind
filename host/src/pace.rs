@@ -8,7 +8,7 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 
 use crate::bench::report;
-use crate::consoles::Console;
+use crate::consoles::{Console, Kind};
 use crate::history::History;
 use crate::host::busy;
 use crate::machine::{Boot, Machine, FIXED_CLOCK};
@@ -31,7 +31,7 @@ pub struct Run<'a> {
     /// A state this build of the core saved (`trace --dump`).
     pub from: &'a Path,
     pub frames: usize,
-    pub solo: bool,
+    pub kind: Kind,
     /// Waits for each frame's deadline as play does; otherwise frames run back to back.
     pub realtime: bool,
     /// Keeps the rewind history play keeps; off prices the frames without it.
@@ -98,7 +98,7 @@ fn starved_s(times: &[Duration], frame_s: f64, queue_s: f64) -> f64 {
 pub fn run(run: Run<'_>) -> Result<(), String> {
     let work_dir = std::env::temp_dir().join(format!("rewind-pace-{}", std::process::id()));
     let mut machine = Machine::boot_with(
-        Boot { console: run.console, bios: run.bios, disc: run.disc, players: 1, clock: FIXED_CLOCK, solo: run.solo, settings: &run.settings, work_dir: &work_dir },
+        Boot { console: run.console, bios: run.bios, disc: run.disc, players: 1, clock: FIXED_CLOCK, kind: run.kind, settings: &run.settings, work_dir: &work_dir },
         &run.options,
     )?;
     let core = &mut machine.core;

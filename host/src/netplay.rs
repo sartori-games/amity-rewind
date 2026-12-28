@@ -47,8 +47,8 @@ const DISCONNECT_NOTIFY_DELAY: Duration = Duration::from_millis(1500);
 const SLOWDOWN_PER_FRAME_AHEAD: f64 = 0.01;
 const MAX_SLOWDOWN: f64 = 0.05;
 /// Upper bound for the window's requested input delay, 133 ms. Rollback asks for 6 at most (above
-/// that, predicting is the better trade); lockstep needs a whole round trip of delay to keep full
-/// speed (every D frames wait one round trip), so a 120 ms round trip takes 8.
+/// that, predicting is the better trade); lockstep needs the one-way trip and a frame to keep full
+/// speed, so 8 cover a round trip of 230 ms.
 pub const MAX_INPUT_DELAY_FRAMES: usize = 8;
 /// In lockstep, peers compare a hash of the console's RAM this often (frames): every 2 s at
 /// 60 fps. GGRS compares only states it saved, and lockstep saves none; hashing a PS2's 32 MiB
@@ -436,15 +436,17 @@ mod tests {
         assert!(Netplay::start(&short).is_err());
     }
 
-    /// Two machines, three seats: every pad reaches both in the seat it was played on.
-    #[test]
-    fn pads_of_two_players_on_one_machine_reach_their_own_seats() {
-        let machines = [0, 1, 0];
-        let mut nets = [&[0, 2][..], &[1]].map(|local| Netplay::start(&roster(local, &machines)).unwrap());
-        let held = |seat: usize| Pad { buttons: 1 << seat, ..Pad::default() };
+    /// Plays two machines tick by tick, each packet `trip` ticks on its way, and returns the pads of every frame each ran.
+    fn play(nets: &mut [Netplay; 2], held: impl Fn(usize) -> Pad, ticks: usize, trip: usize) -> [Vec<Vec<Pad>>; 2] {
         let mut heard: [Vec<Vec<Pad>>; 2] = Default::default();
-        for _ in 0..200 {
-            for (i, heard) in heard.iter_mut().enumerate() {
+        let mut under_way: VecDeque<(usize, usize, Vec<u8>)> = VecDeque::new();
+        for tick in 0..ticks {
+            while under_way.front().is_some_and(|(due, ..)| *due <= tick) {
+                let (_, to, bytes) = under_way.pop_front().expect("a packet is due");
+                let from = nets[1 - to].local[0];
+                nets[to].relay.borrow_mut().receive(from, &bytes);
+            }
+            for i in 0..nets.len() {
                 nets[i].poll();
                 if nets[i].session.current_state() == SessionState::Running {
                     for seat in nets[i].local.clone() {
@@ -452,19 +454,41 @@ mod tests {
                     }
                     for request in nets[i].session.advance_frame().unwrap_or_default() {
                         if let GgrsRequest::AdvanceFrame { inputs } = request {
-                            heard.push(inputs.iter().map(|(pad, _)| *pad).collect());
+                            heard[i].push(inputs.iter().map(|(pad, _)| *pad).collect());
                         }
                     }
                 }
-                let from = nets[i].local[0];
                 let sent = std::mem::take(&mut nets[i].relay.borrow_mut().outgoing);
                 for (to, bytes) in sent {
                     assert_eq!(to, nets[1 - i].local[0]);
-                    nets[1 - i].relay.borrow_mut().receive(from, &bytes);
+                    under_way.push_back((tick + trip, 1 - i, bytes));
                 }
             }
             std::thread::sleep(Duration::from_millis(2));
         }
+        heard
+    }
+
+    /// Pads that take half the input delay to arrive are always there in time: lockstep waits for nobody. It did while a
+    /// peer dropped every packet sent before its last confirmation had made the trip back.
+    #[test]
+    fn lockstep_keeps_time_while_the_trip_fits_the_input_delay() {
+        const TICKS: usize = 400;
+        /// Ticks for the peers to find each other and to queue the first pads.
+        const START_TICKS: usize = 80;
+        let mut nets = [0, 1].map(|local| Netplay::start(&Roster { input_delay: 6, ..roster(&[local], &[0, 1]) }).unwrap());
+        for heard in play(&mut nets, |_| Pad::default(), TICKS, 3) {
+            assert!(heard.len() >= TICKS - START_TICKS, "{} frames in {TICKS} ticks", heard.len());
+        }
+    }
+
+    /// Two machines, three seats: every pad reaches both in the seat it was played on.
+    #[test]
+    fn pads_of_two_players_on_one_machine_reach_their_own_seats() {
+        let machines = [0, 1, 0];
+        let mut nets = [&[0, 2][..], &[1]].map(|local| Netplay::start(&roster(local, &machines)).unwrap());
+        let held = |seat: usize| Pad { buttons: 1 << seat, ..Pad::default() };
+        let heard = play(&mut nets, held, 200, 0);
         for heard in &heard {
             assert_eq!(heard.last(), Some(&vec![held(0), held(1), held(2)]));
         }
