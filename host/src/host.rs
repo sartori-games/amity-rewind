@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use crate::ahead::RunAhead;
+use crate::cheats;
 use crate::consoles::{Console, Kind, CPU};
 use crate::core::MAX_PORTS;
 use crate::history::History;
@@ -297,6 +298,7 @@ impl<O: Outbox> Host<O> {
                 let done = self.import_card(file, &disc);
                 self.answer(Some(id), done);
             }
+            Command::Cheats { id, codes } => self.set_cheats(id, &codes),
             Command::Stop => {
                 self.flush_card(true);
                 self.send_event(&Event::Stopped);
@@ -332,6 +334,26 @@ impl<O: Outbox> Host<O> {
     fn send_file(&mut self, id: u32, file: Result<Vec<u8>, String>) {
         match file {
             Ok(bytes) => self.out.binary(wire::file_message(id, &bytes)),
+            Err(e) => self.error(Some(id), e),
+        }
+    }
+
+    /// Runs the `codes` this console can read, and says which it can't.
+    fn set_cheats(&mut self, id: u32, codes: &[String]) {
+        let mut refused = Vec::new();
+        let done = self.offline(|console, s| {
+            let mut read = Vec::with_capacity(codes.len());
+            for (i, code) in codes.iter().enumerate() {
+                match cheats::read(console.cheats, code).filter(|_| read.len() < cheats::CODES_MAX) {
+                    Some(code) => read.push(code),
+                    None => refused.push(i),
+                }
+            }
+            s.machine.core.set_cheats(&read);
+            Ok(())
+        });
+        match done {
+            Ok(()) => self.send_event(&Event::Cheats { id, refused }),
             Err(e) => self.error(Some(id), e),
         }
     }
@@ -448,6 +470,8 @@ impl<O: Outbox> Host<O> {
         // What each number means changes with the roster: nothing held under the last one may play under this.
         self.pads = [Pad::default(); MAX_PORTS];
         if online {
+            // Every peer runs the same machine, and a code only its owner has would part them.
+            session.machine.core.set_cheats(&[]);
             roster.fps = session.machine.core.fps.round() as usize;
             match Netplay::start(&roster) {
                 Ok(net) => session.mode = Some(Mode::Online(net)),

@@ -150,6 +150,8 @@ struct Api {
     unserialize: unsafe extern "C" fn(*const c_void, usize) -> bool,
     get_memory_data: unsafe extern "C" fn(c_uint) -> *mut c_void,
     get_memory_size: unsafe extern "C" fn(c_uint) -> usize,
+    cheat_reset: unsafe extern "C" fn(),
+    cheat_set: unsafe extern "C" fn(c_uint, bool, *const c_char),
 }
 
 /// Where the entry points live: a shared library shipped next to the desktop's helper, which
@@ -192,6 +194,8 @@ fn link(library: &Path) -> Result<(Api, Linkage), CoreError> {
             unserialize: sym!("retro_unserialize"),
             get_memory_data: sym!("retro_get_memory_data"),
             get_memory_size: sym!("retro_get_memory_size"),
+            cheat_reset: sym!("retro_cheat_reset"),
+            cheat_set: sym!("retro_cheat_set"),
         }
     };
     Ok((api, library))
@@ -226,6 +230,8 @@ mod linked {
         pub fn retro_unserialize(data: *const c_void, size: usize) -> bool;
         pub fn retro_get_memory_data(id: c_uint) -> *mut c_void;
         pub fn retro_get_memory_size(id: c_uint) -> usize;
+        pub fn retro_cheat_reset();
+        pub fn retro_cheat_set(index: c_uint, enabled: bool, code: *const c_char);
     }
 }
 
@@ -254,6 +260,8 @@ fn link(_library: &Path) -> Result<(Api, Linkage), CoreError> {
             unserialize: retro_unserialize,
             get_memory_data: retro_get_memory_data,
             get_memory_size: retro_get_memory_size,
+            cheat_reset: retro_cheat_reset,
+            cheat_set: retro_cheat_set,
         },
         (),
     ))
@@ -265,6 +273,8 @@ pub struct Core {
     pub fps: f64,
     pub sample_rate: f64,
     pad_device: c_uint,
+    /// It runs cheat codes (`set_cheats`).
+    cheating: bool,
     /// Kept last: the function pointers above may point into it.
     _linkage: Linkage,
 }
@@ -336,7 +346,7 @@ impl Core {
             (api.set_input_state)(input_state);
             (api.init)();
         }
-        Ok(Core { api, game_loaded: false, fps: 0.0, sample_rate: 0.0, pad_device, _linkage: linkage })
+        Ok(Core { api, game_loaded: false, fps: 0.0, sample_rate: 0.0, pad_device, cheating: false, _linkage: linkage })
     }
 
     /// Loads a disc by path (the core streams it from disk; it is never read whole into memory).
@@ -397,6 +407,23 @@ impl Core {
     pub fn reset(&mut self) {
         // SAFETY: plain call into the loaded core.
         unsafe { (self.api.reset)() };
+    }
+
+    /// Runs `codes`, and no other, once a frame from the next on. Each is one that `cheats::read` checked. A core that
+    /// has none and gets none isn't touched: changing them stops the PS2's processors for a moment.
+    pub fn set_cheats(&mut self, codes: &[String]) {
+        if codes.is_empty() && !self.cheating {
+            return;
+        }
+        self.cheating = !codes.is_empty();
+        // SAFETY: plain calls into the loaded core, which copies each code.
+        unsafe {
+            (self.api.cheat_reset)();
+            for (i, code) in codes.iter().enumerate() {
+                let code = CString::new(code.as_str()).expect("a checked code is hex");
+                (self.api.cheat_set)(i as c_uint, true, code.as_ptr());
+            }
+        }
     }
 
     pub fn state_size(&self) -> usize {

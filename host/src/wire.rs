@@ -79,6 +79,9 @@ pub enum Command {
     /// Takes the last `TAG_FILE` as the slot, or as the card (refused while that disc's console runs), once it checks out.
     ImportSlot { id: u32, disc: String, slot: u8 },
     ImportCard { id: u32, disc: String },
+    /// Offline only: the cheat codes to run from here on, all of them, each as the player typed it (cheats.rs); going
+    /// online ends them. Answered by `cheats`.
+    Cheats { id: u32, codes: Vec<String> },
     Stop,
 }
 
@@ -118,6 +121,8 @@ pub enum Event<'a> {
     /// A slot or card command done; `id` is the command's, none for protocol 1's.
     Saved { id: Option<u32> },
     Slots { id: u32, slots: Vec<SlotInfo> },
+    /// The codes of a `cheats` command that don't run, by their place in it: not written as this console's are.
+    Cheats { id: u32, refused: Vec<usize> },
     Stopped,
 }
 

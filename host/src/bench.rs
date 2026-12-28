@@ -7,6 +7,7 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 
 use crate::ahead;
+use crate::cheats;
 use crate::consoles::{Console, Kind, Netcode, RewindSpec};
 use crate::core::Core;
 use crate::guesses;
@@ -271,6 +272,7 @@ pub fn run(console: &'static Console, bios: &Path, disc: &Path, frames: usize, w
             }
         }
     }
+    cheats::check(core, console.cheats)?;
     let _ = std::fs::remove_dir_all(&work_dir);
     if !deterministic {
         return Err("the core is not deterministic under replay".into());

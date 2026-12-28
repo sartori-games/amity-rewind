@@ -78,7 +78,8 @@ ever lands somewhere else, if a console that just started doesn't go on from tha
 (somebody joining a match under way), or if a machine that guesses every pad wrong for twenty seconds and corrects itself is not
 the one that heard them in time. It also fails if a replayed frame is heard, and if running ahead (`host/src/ahead.rs`: a
 console alone may show its picture a frame or two early, and the game answers a button sooner) changes the game or shows
-a picture that isn't the later one. `netplay-sim` plays a match between local processes over a simulated
+a picture that isn't the later one, or if a cheat code doesn't reach the console's memory or outlives its end
+(`host/src/cheats.rs`: a console alone runs the codes its player types, checked first). `netplay-sim` plays a match between local processes over a simulated
 network and fails on any desync. A homebrew program (a PS-EXE) works as the disc. `bench` and `trace` take
 `--machine native` or `solo` to run that kind of machine instead of the portable one.
 

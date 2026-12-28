@@ -12,6 +12,7 @@ mod ahead;
 #[cfg(not(target_os = "emscripten"))]
 mod audio;
 mod bench;
+mod cheats;
 mod consoles;
 mod core;
 #[cfg(not(target_os = "emscripten"))]

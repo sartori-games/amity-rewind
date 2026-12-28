@@ -5,6 +5,7 @@
 use std::ffi::c_uint;
 use std::ops::RangeInclusive;
 
+use crate::cheats;
 use crate::libretro as lr;
 use crate::settings::{PS1_SETTINGS, PS2_SETTINGS, Setting};
 
@@ -84,6 +85,8 @@ pub struct Console {
     pub gpu_options: &'static [(&'static str, &'static str)],
     /// What its player may change.
     pub settings: &'static [Setting],
+    /// How its cheat codes are written.
+    pub cheats: cheats::Format,
     /// The four-player adapters its controller ports take.
     pub multitap: Multitap,
     pub netcode: Netcode,
@@ -265,6 +268,7 @@ pub const CONSOLES: &[Console] = &[
         solo_options: &[],
         gpu_options: &[],
         settings: PS1_SETTINGS,
+        cheats: cheats::Format::GameShark,
         multitap: PS1_MULTITAP,
         netcode: Netcode::Rollback,
         state_max_bytes: PS1_STATE_MAX_BYTES,
@@ -286,6 +290,7 @@ pub const CONSOLES: &[Console] = &[
         solo_options: PS2_SOLO_OPTIONS,
         gpu_options: PS2_GPU_OPTIONS,
         settings: PS2_SETTINGS,
+        cheats: cheats::Format::Ps2Raw,
         multitap: PS2_MULTITAP,
         netcode: Netcode::Lockstep,
         state_max_bytes: PS2_STATE_MAX_BYTES,

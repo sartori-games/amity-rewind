@@ -1,0 +1,109 @@
+Cheat codes from the frontend: retro_cheat_set was empty. The lines run through the interpreter pnach files use, on the
+EE's thread at every vsync, once the game has started. rewind-host checks them first (host/src/cheats.rs).
+
+diff --git a/libretro/main.c b/libretro/main.c
+index 233933e85..aed61a2e4 100644
+--- a/libretro/main.c
++++ b/libretro/main.c
+@@ -4019,9 +4019,26 @@ void* retro_get_memory_data(unsigned id)
+ 	return 0;
+ }
+ 
+-void retro_cheat_reset(void) { }
++/* Both leave the EE paused, as a savestate does: the next retro_run lets it go. */
++void retro_cheat_reset(void)
++{
++	cpu_thread_pause();
++	ForgetCheatCodes();
++}
+ 
+-void retro_cheat_set(unsigned index, bool enabled, const char* code) { }
++/* code: PS2 RAW lines, "AAAAAAAA VVVVVVVV", one after another. Codes only add
++ * up until the next reset, so index says nothing. */
++void retro_cheat_set(unsigned index, bool enabled, const char* code)
++{
++	unsigned addr, data;
++	int read;
++	(void)index;
++	if (!enabled || !code)
++		return;
++	cpu_thread_pause();
++	for (; sscanf(code, "%8x %8x%n", &addr, &data, &read) == 2; code += read)
++		AddCheatCode(addr, data);
++}
+ 
+ void* host_read_resource_file(const char* filename, int64_t* size)
+ {
+diff --git a/pcsx2/Counters.c b/pcsx2/Counters.c
+index 95cc99e0b..cea6da5ef 100644
+--- a/pcsx2/Counters.c
++++ b/pcsx2/Counters.c
+@@ -583,6 +583,7 @@ static __fi void rcntStartGate(bool isVblank, u64 sCycle)
+ static __fi void VSyncStart(u64 sCycle)
+ {
+ 	ApplyLoadedPatches((1u << PPT_CONTINUOUSLY) | (1u << PPT_COMBINED_0_1));
++	ApplyCheatCodes();
+ 
+ 	/* These are done at VSync Start.  Drawing is done when VSync is off, then output the screen when Vsync is on */
+ 	/* The GS needs to be told at the start of a vsync else it loses half of its picture (could be responsible for some halfscreen issues) */
+diff --git a/pcsx2/Patch.c b/pcsx2/Patch.c
+index 23d5dbbeb..7bda8e0d1 100644
+--- a/pcsx2/Patch.c
++++ b/pcsx2/Patch.c
+@@ -759,6 +759,37 @@ void ApplyLoadedPatches(unsigned place_mask)
+  if (s_manager_apply) s_manager_apply();
+ }
+ 
++static IniPatch* s_cheats;
++static size_t s_cheat_count, s_cheat_cap;
++
++void ForgetCheatCodes(void)
++{
++	s_cheat_count = 0;
++}
++
++void AddCheatCode(u32 addr, u32 data)
++{
++	IniPatch* line;
++	if (!patch_reserve((void**)&s_cheats, &s_cheat_cap, s_cheat_count + 1, sizeof(IniPatch)))
++		return;
++	line = &s_cheats[s_cheat_count++];
++	memset(line, 0, sizeof(*line));
++	line->addr = addr;
++	line->data = data;
++}
++
++void ApplyCheatCodes(void)
++{
++	size_t i;
++	if (!g_GameStarted || s_cheat_count == 0)
++		return;
++	/* Nothing a patch left half done carries over into the first code. */
++	SkipCount     = 0;
++	PrevCheatType = 0;
++	for (i = 0; i < s_cheat_count; i++)
++		handle_extended_t(&s_cheats[i]);
++}
++
+ static void _ApplyDynaPatch(const struct dyna_patch* patch, u32 address)
+ {
+ 	const DynamicPatchEntry* pattern     = s_dyna_entries + patch->first;
+diff --git a/pcsx2/Patch.h b/pcsx2/Patch.h
+index f770c4596..e8bd4ebf9 100644
+--- a/pcsx2/Patch.h
++++ b/pcsx2/Patch.h
+@@ -132,6 +132,14 @@ extern void ForgetLoadedPatches(void);
+ 
+ extern void _ApplyPatch(IniPatch* p);
+ 
++/* The player's cheat codes (retro_cheat_set), in PS2 RAW form, apart from the
++ * patches above: those are forgotten and loaded again with the game. Changed
++ * only while the EE is paused; applied by it at every vsync of a game that has
++ * started, so a code never writes over the BIOS as it boots. */
++extern void ForgetCheatCodes(void);
++extern void AddCheatCode(u32 addr, u32 data);
++extern void ApplyCheatCodes(void);
++
+ #ifdef __cplusplus
+ }
+ #endif
