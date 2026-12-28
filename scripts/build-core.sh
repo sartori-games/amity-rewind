@@ -4,7 +4,7 @@
 #   scripts/build-core.sh ps1|ps2 [target] [out-dir]
 #
 # target: darwin-arm64, darwin-x64 (from a Mac), linux-x64 (on Linux), win32-x64 (MinGW, on Windows or as a
-# cross build from a Mac with mingw-w64), web (emscripten: a static archive scripts/build-web.sh links into
+# cross build from a Mac or Linux with mingw-w64), web (emscripten: a static archive scripts/build-web.sh links into
 # the browser's rewind-host); default: this machine. The upstream checkout lives in .cache/ (ignored);
 # the core lands in out-dir, next to rewind-host (default: host/target/release).
 # REWIND_LAB=1 builds the PS2 core with the determinism lab's probes (patches/ps2/0005); never ship one.
@@ -39,6 +39,9 @@ if [ -z "$target" ]; then
     *) echo "unsupported host $(uname -s)-$(uname -m)" >&2; exit 1 ;;
   esac
 fi
+# Set when Windows is built from another system, with mingw-w64's prefixed compilers.
+mingw_cross=""
+case "$target:$(uname -s)" in win32-x64:Darwin|win32-x64:Linux) mingw_cross=1 ;; esac
 # The oldest macOS Amity's desktop app runs on.
 export MACOSX_DEPLOYMENT_TARGET=11.0
 if [ "$console" = ps2 ]; then
@@ -62,7 +65,7 @@ if [ "$console" = ps2 ]; then
     web) lib=pcsx2_libretro.a ;;
     win32-x64)
       lib=pcsx2_libretro.dll
-      if [ "$(uname -s)" = Darwin ]; then
+      if [ -n "$mingw_cross" ]; then
         cmake_args+=(-DCMAKE_SYSTEM_NAME=Windows -DCMAKE_SYSTEM_PROCESSOR=x86_64
           -DCMAKE_C_COMPILER=x86_64-w64-mingw32-gcc -DCMAKE_CXX_COMPILER=x86_64-w64-mingw32-g++
           -DCMAKE_RC_COMPILER=x86_64-w64-mingw32-windres)
@@ -86,7 +89,7 @@ case "$console:$target" in
   *:web) make_args=(platform=emscripten "CFLAGS_OPT=-O3 -flto"); lib="${name}_libretro_emscripten.bc" ;;
   *:win32-x64)
     make_args=(platform=win64)
-    if command -v x86_64-w64-mingw32-gcc >/dev/null && [ "$(uname -s)" = Darwin ]; then
+    if [ -n "$mingw_cross" ]; then
       make_args+=(CC=x86_64-w64-mingw32-gcc CXX=x86_64-w64-mingw32-g++ AR=x86_64-w64-mingw32-ar)
     fi
     lib="${name}_libretro.dll" ;;
