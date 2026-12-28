@@ -1,0 +1,453 @@
+VU1 on its own thread (MTVU), four fixes from upstream after our pin (libretro/ps2 3dd27a2c9, 74ffcdb7b, 504aa3f58,
+b1a5069e0), without their tests: a GS SIGNAL that comes while one waits is queued and no longer lost, loading a state no
+longer races the VU1 thread for its memory, a full ring parks at once, and a split UNPACK is copied once. A solo console
+runs with it (consoles.rs); online it stays off.
+
+diff --git a/pcsx2/MTVU.c b/pcsx2/MTVU.c
+index 8fa5a17..f0deefe 100644
+--- a/pcsx2/MTVU.c
++++ b/pcsx2/MTVU.c
+@@ -37,6 +37,23 @@ VU_Thread vu1Thread;
+  * matters to a sleeping worker: see mtvu_kick_start. EE thread only. */
+ static bool s_kickPending = false;
+ 
++/* An UNPACK that arrives in parts (Vif_Unpack.c) is gathered straight
++ * into the ring: the first part reserves the whole packet at write_pos
++ * and the parts land after its header, unpublished, until the last part
++ * writes the header and publishes. Any other ring write while one is
++ * open spills the parts back to vifUnpackBuffer[1], where they went
++ * before, so the commands keep the order they always had: whatever was
++ * written in between runs first. EE thread only. */
++static bool s_vifPartialOpen = false;
++static s32  s_vifPartialPos  = 0; /* write_pos when it opened: the header */
++
++/* The words of an UNPACK packet before its data. */
++static u32 mtvu_vif_unpack_header_words(void)
++{
++	const u32 vif_copy_size = (u32)((uptr)&vif1.StructEnd - (uptr)&vif1.tag);
++	return 1 + SIZE_U32(vif_copy_size) + SIZE_U32(sizeof(VIFregistersMTVU)) + 1;
++}
++
+ /* The A+D registers the worker hands the EE (GS/GSRegs.h is C++). */
+ enum
+ {
+@@ -57,6 +74,15 @@ enum MTVU_EVENT
+ 	MTVU_RESET
+ };
+ 
++/* ---- the GS Signal queue ---- */
++
++#define MTVU_SIGNAL_POS_MASK (2 * MTVU_SIGNAL_SLOTS - 1)
++
++static __fi s32 mtvu_signal_count(s32 head, s32 tail)
++{
++	return (head - tail) & MTVU_SIGNAL_POS_MASK;
++}
++
+ /* ---- the ring, EE side ---- */
+ 
+ static __fi u32* mtvu_write_ptr(void)
+@@ -186,8 +212,6 @@ static __fi bool mtvu_has_space(s32 size, bool* need_wrap)
+ static bool mtvu_wait_on_size(s32 size)
+ {
+ 	bool need_wrap;
+-	const s32 budget = WorkEventCount_SpinBudget();
+-	s32 spins = 0;
+ 	for (;;)
+ 	{
+ 		int key;
+@@ -198,17 +222,13 @@ static bool mtvu_wait_on_size(s32 size)
+ 		if (retro_atomic_load_acquire_int(&vu1Thread.shutdown_flag) || !mtvu_is_open())
+ 			return need_wrap;
+ 		/* The ring is 16 MB, so reaching here means the worker has fallen
+-		 * a long way behind. Kick it, spin briefly in case it is about to
+-		 * publish, then park rather than take a core from the thread
+-		 * being waited for. The budget is 0 on a single-core host. */
++		 * a long way behind: one packet's worth of space will not come in
++		 * a few yields. Kick it and park on the space it publishes; the
++		 * worker notifies after every packet and once more after it
++		 * drains, so no yield or spin is needed, and none takes a core
++		 * from the thread being waited for. */
+ 		mtvu_kick_start();
+-		if (spins < budget)
+-		{
+-			spins++;
+-			sthread_yield();
+-			continue;
+-		}
+-		key = retro_asym_eventcount_prepare_wait(&vu1Thread.ecRingSpace);
++		key =retro_asym_eventcount_prepare_wait(&vu1Thread.ecRingSpace);
+ 		if (mtvu_has_space(size, &need_wrap))
+ 		{
+ 			retro_asym_eventcount_cancel_wait(&vu1Thread.ecRingSpace);
+@@ -218,10 +238,24 @@ static bool mtvu_wait_on_size(s32 size)
+ 	}
+ }
+ 
++/* The parts of an open UNPACK back to vifUnpackBuffer[1]; write_pos never
++ * moved, so the space is simply given up. */
++void mtvu_vif_partial_spill(void)
++{
++	VifUnpackBuffer* v;
++	if (!s_vifPartialOpen)
++		return;
++	s_vifPartialOpen = false;
++	v = &vifUnpackBuffer[1];
++	if (v->bSize)
++		memcpy(v->buffer, &vu1Thread.buffer[s_vifPartialPos + mtvu_vif_unpack_header_words()], v->bSize);
++}
++
+ /* One decision for both the wrap and the space it lands in, so the two
+  * cannot disagree. */
+ static void mtvu_reserve(s32 size)
+ {
++	mtvu_vif_partial_spill();
+ 	if (mtvu_wait_on_size(size))
+ 	{
+ 		mtvu_write(MTVU_NULL_PACKET);
+@@ -374,6 +408,7 @@ void mtvu_reset(void)
+ 	size_t i;
+ 	vu1Thread.vuCycleIdx = 0;
+ 	s_kickPending        = false; /* the ring is being cleared */
++	s_vifPartialOpen     = false; /* a load brings vifUnpackBuffer back with it */
+ 	retro_atomic_store_release_int(&vu1Thread.ato_write_pos, 0);
+ 	vu1Thread.write_pos = 0;
+ 	retro_atomic_store_release_int(&vu1Thread.ato_read_pos, 0);
+@@ -383,6 +418,8 @@ void mtvu_reset(void)
+ 	for (i = 0; i < 4; ++i)
+ 		retro_atomic_store_release_int(&vu1Thread.vuCycles[i], 0);
+ 	retro_atomic_store_release_int(&vu1Thread.mtvuInterrupts, 0);
++	retro_atomic_store_release_int(&vu1Thread.ato_gsSignalHead, 0);
++	retro_atomic_store_release_int(&vu1Thread.ato_gsSignalTail, 0);
+ }
+ 
+ void mtvu_open(void)
+@@ -402,6 +439,7 @@ void mtvu_close(void)
+ 	if (!mtvu_is_open())
+ 		return;
+ 
++	mtvu_vif_partial_spill(); /* the ring is gone with the worker */
+ 	retro_atomic_store_release_int(&vu1Thread.shutdown_flag, 1);
+ 	/* An EE parked on ring space would never be woken by a worker on its
+ 	 * way out, and the join would then wait on a thread the EE waits
+@@ -425,13 +463,23 @@ bool mtvuFreeze(SaveStateBase* s)
+ 	if (!(SaveState_FreezeTag(s, "MTVU")))
+ 		return false;
+ 
++	/* Loading: state_quiesce has the worker idle with the ring empty.
++	 * VU1's data and micro memory are not the ring's business here: the
++	 * memory blocks read after this one load them in place and
++	 * invalidate microVU1 for exactly what changed (state_read_code, or
++	 * vm_clear_cpu_execution_caches). Sending them through the ring
++	 * copied the PRE-load contents and woke the worker to write them
++	 * back while the EE loaded the new ones into the same memory and
++	 * cleared the same microVU1 -- and its unconditional Clear threw
++	 * away the keep-code path runahead takes every frame. Only the
++	 * worker's own VIF masks need the loaded values; the worker is
++	 * idle, and the next publish orders these stores as it does
++	 * mtvu_reset's. */
+ 	if (!SaveState_IsSaving(s))
+ 	{
+ 		mtvu_reset();
+-		mtvu_write_col();
+-		mtvu_write_row();
+-		mtvu_write_micro_mem(0, vuRegs[1].Micro, 0x4000);
+-		mtvu_write_data_mem(0, vuRegs[1].Mem, 0x4000);
++		vu1Thread.vif.MaskCol = vif1.MaskCol;
++		vu1Thread.vif.MaskRow = vif1.MaskRow;
+ 	}
+ 	/* Each of these loads, freezes and stores back, so a load restores
+ 	 * what the state holds rather than the zeros the reset just wrote. */
+@@ -445,9 +493,21 @@ bool mtvuFreeze(SaveStateBase* s)
+ 	gsInterrupts = (u32)retro_atomic_load_acquire_int(&vu1Thread.mtvuInterrupts);
+ 	SaveState_Freeze(s, gsInterrupts);
+ 	retro_atomic_store_release_int(&vu1Thread.mtvuInterrupts, (int)gsInterrupts);
+-	gsSignal = (u64)retro_atomic_load_acquire_64(&vu1Thread.gsSignal);
++	/* The state holds one pending signal, the oldest, with 0 for none:
++	 * the format of the single slot this queue replaced. The worker is
++	 * idle, and on load mtvu_reset has emptied the queue. */
++	{
++		const s32 head = retro_atomic_load_acquire_int(&vu1Thread.ato_gsSignalHead);
++		const s32 tail = retro_atomic_load_acquire_int(&vu1Thread.ato_gsSignalTail);
++		gsSignal = (head != tail) ? vu1Thread.gsSignalSlots[tail & (MTVU_SIGNAL_SLOTS - 1)] : 0;
++	}
+ 	SaveState_Freeze(s, gsSignal);
+-	retro_atomic_store_release_64(&vu1Thread.gsSignal, (int64_t)gsSignal);
++	if (SaveState_IsLoading(s) && gsSignal != 0)
++	{
++		vu1Thread.gsSignalSlots[0] = gsSignal;
++		retro_atomic_store_release_int(&vu1Thread.ato_gsSignalTail, 0);
++		retro_atomic_store_release_int(&vu1Thread.ato_gsSignalHead, 1);
++	}
+ 	gsLabel = (u64)retro_atomic_load_acquire_64(&vu1Thread.gsLabel);
+ 	SaveState_Freeze(s, gsLabel);
+ 	retro_atomic_store_release_64(&vu1Thread.gsLabel, (int64_t)gsLabel);
+@@ -471,25 +531,29 @@ void mtvu_get_changes(void)
+ 
+ 	if (interrupts & MTVU_INT_SIGNAL)
+ 	{
+-		u64 signal;
+-		/* Clear the flag first, then take gsSignal by exchanging it to
+-		 * zero. The clear synchronizes with the producer's fetch_or, so
+-		 * the value read is the one written before the flag was set; and
+-		 * with the flag clear the producer may publish a new value, which
+-		 * the exchange then picks up -- reading first and clearing after
+-		 * would drop it. A zero is a value already taken, or a flag set
+-		 * again before its store was visible, which the next call
+-		 * handles; it raises nothing, so no stale SIGID reaches the
+-		 * game. */
++		s32 tail = retro_atomic_load_relaxed_int(&vu1Thread.ato_gsSignalTail);
++		s32 head;
++		/* Clear the flag before looking at the head: a push after the
++		 * look sets it again with its fetch_or, which comes after this
++		 * fetch_and, so no signal waits on a clear flag. */
+ 		retro_atomic_fetch_and_int(&vu1Thread.mtvuInterrupts, ~MTVU_INT_SIGNAL);
+-		signal = (u64)retro_atomic_exchange_64(&vu1Thread.gsSignal, 0);
+-		if (signal != 0)
++		head = retro_atomic_load_acquire_int(&vu1Thread.ato_gsSignalHead);
++		while (tail != head)
+ 		{
++			const u64 signal     = vu1Thread.gsSignalSlots[tail & (MTVU_SIGNAL_SLOTS - 1)];
+ 			const u32 signalMsk  = (u32)(signal >> 32);
+ 			const u32 signalData = (u32)signal;
+ 			if (gsCSRload() & GS_CSR_SIGNAL)
+ 			{
+-				/* Queue signal */
++				/* One is pending already and one is queued behind it:
++				 * the GIF would stall here until the game acknowledges
++				 * (gsCSRwrite fires the queued one). Leave the rest in
++				 * the queue and the flag up, and take them then. */
++				if (gifUnit.gsSIGNAL.queued)
++				{
++					retro_atomic_fetch_or_int(&vu1Thread.mtvuInterrupts, MTVU_INT_SIGNAL);
++					break;
++				}
+ 				gifUnit.gsSIGNAL.queued  = true;
+ 				gifUnit.gsSIGNAL.data[0] = signalData;
+ 				gifUnit.gsSIGNAL.data[1] = signalMsk;
+@@ -502,6 +566,9 @@ void mtvu_get_changes(void)
+ 				if (!GSIMR.SIGMSK)
+ 					hwIntcIrq(INTC_GS);
+ 			}
++			/* The slot is read: the worker may reuse it. */
++			tail = (tail + 1) & MTVU_SIGNAL_POS_MASK;
++			retro_atomic_store_release_int(&vu1Thread.ato_gsSignalTail, tail);
+ 		}
+ 	}
+ 	if (interrupts & MTVU_INT_FINISH)
+@@ -550,22 +617,20 @@ void Gif_HandlerAD_MTVU(u8* pMem)
+ 
+ 	if (reg == GIF_A_D_REG_SIGNAL)
+ 	{
+-		int spin;
+-		/* gsSignal has one producer (this thread) and one consumer (the
+-		 * EE). While the EE has not cleared MTVU_INT_SIGNAL the previous
+-		 * value is still its own, and overwriting it drops that signal.
+-		 * A bounded wait gives a running EE a few yields to reach a
+-		 * mtvu_get_changes; it must be bounded, because an EE asleep in
+-		 * mtvu_wait_vu cannot drain until this ring item is done, and
+-		 * waiting for it here would deadlock. Past the bound the second
+-		 * signal is lost, as it always was upstream. */
+-		for (spin = 0; spin < 16; spin++)
++		/* Single producer (this thread), single consumer (the EE, in
++		 * mtvu_get_changes), so a push is a slot store and a release
++		 * store of the head, and nothing waits: an EE asleep in
++		 * mtvu_wait_vu cannot pop until this ring item is done. Full
++		 * means MTVU_SIGNAL_SLOTS signals the game has not
++		 * acknowledged, where the GIF would have stalled on the second;
++		 * the new one is dropped, as upstream drops every second. */
++		const s32 head = retro_atomic_load_relaxed_int(&vu1Thread.ato_gsSignalHead);
++		const s32 tail = retro_atomic_load_acquire_int(&vu1Thread.ato_gsSignalTail);
++		if (mtvu_signal_count(head, tail) < MTVU_SIGNAL_SLOTS)
+ 		{
+-			if (!((u32)retro_atomic_load_acquire_int(&vu1Thread.mtvuInterrupts) & MTVU_INT_SIGNAL))
+-				break;
+-			sthread_yield();
++			vu1Thread.gsSignalSlots[head & (MTVU_SIGNAL_SLOTS - 1)] = ((u64)data[1] << 32) | data[0];
++			retro_atomic_store_release_int(&vu1Thread.ato_gsSignalHead, (head + 1) & MTVU_SIGNAL_POS_MASK);
+ 		}
+-		retro_atomic_store_release_64(&vu1Thread.gsSignal, (int64_t)(((u64)data[1] << 32) | data[0]));
+ 		retro_atomic_fetch_or_int(&vu1Thread.mtvuInterrupts, MTVU_INT_SIGNAL);
+ 	}
+ 	else if (reg == GIF_A_D_REG_FINISH)
+@@ -656,6 +721,51 @@ void mtvu_vif_unpack(const u8* data, u32 size)
+ 	s_kickPending = true; /* published; the notify waits for a flush point */
+ }
+ 
++/* One part of an UNPACK that arrives in parts: held is what the parts
++ * before it came to, total the whole UNPACK in bytes. False when it is
++ * not the ring's to hold -- the earlier parts are in vifUnpackBuffer[1]
++ * -- and the caller copies it there. */
++bool mtvu_vif_partial_add(const u8* data, u32 size, u32 held, u32 total)
++{
++	/* A first part with one still open: that UNPACK was dropped (a VM
++	 * reset, an abandoned one), and its space may be too small for this
++	 * one. write_pos never moved, so reserve again from there. */
++	if (s_vifPartialOpen && !held)
++		s_vifPartialOpen = false;
++	if (!s_vifPartialOpen)
++	{
++		if (held)
++			return false;
++		mtvu_reserve((s32)(mtvu_vif_unpack_header_words() + SIZE_U32(total)));
++		s_vifPartialOpen = true;
++		s_vifPartialPos  = vu1Thread.write_pos;
++	}
++	memcpy((u8*)&vu1Thread.buffer[s_vifPartialPos + mtvu_vif_unpack_header_words()] + held, data, size);
++	return true;
++}
++
++bool mtvu_vif_partial_held(void)
++{
++	return s_vifPartialOpen;
++}
++
++/* The last part: the header, from vif1's state now, ahead of the parts
++ * already in place, then the rest of the data, and publish. The space was
++ * reserved for exactly this when the first part came. */
++void mtvu_vif_partial_finish(const u8* data, u32 size, u32 held)
++{
++	const u32 vif_copy_size = (u32)((uptr)&vif1.StructEnd - (uptr)&vif1.tag);
++	s_vifPartialOpen = false;
++	mtvu_write(MTVU_VIF_UNPACK);
++	mtvu_write_bytes(&vif1.tag, vif_copy_size);
++	mtvu_write_regs(&vif1Regs);
++	mtvu_write(held + size);
++	vu1Thread.write_pos += SIZE_U32(held);
++	mtvu_write_bytes(data, size);
++	mtvu_publish();
++	s_kickPending = true;
++}
++
+ void* mtvu_write_mem_begin(int data_mem, u32 addr, u32 size)
+ {
+ 	void* slot;
+diff --git a/pcsx2/MTVU.h b/pcsx2/MTVU.h
+index 060c9fc..78b195f 100644
+--- a/pcsx2/MTVU.h
++++ b/pcsx2/MTVU.h
+@@ -33,6 +33,11 @@
+ #define MTVU_INT_VU_EBIT (1 << 3)
+ #define MTVU_INT_VU_TBIT (1 << 4)
+ 
++/* GS Signal commands the EE has not taken yet, a power of two. Without
++ * MTVU a second SIGNAL while CSR.SIGNAL is set stalls the GIF until the
++ * game acknowledges the first; the worker cannot stall, so it queues. */
++#define MTVU_SIGNAL_SLOTS 16
++
+ typedef struct VU_Thread
+ {
+ 	u32 buffer[MTVU_BUFFER_SIZE];
+@@ -62,7 +67,12 @@ typedef struct VU_Thread
+ 
+ 	retro_atomic_int_t mtvuInterrupts; /* MTVU_INT_* */
+ 	retro_atomic_64_t  gsLabel;        /* the GS Label command */
+-	retro_atomic_64_t  gsSignal;       /* the GS Signal command */
++	/* The GS Signal commands, oldest first: the worker pushes at the
++	 * head, the EE pops at the tail. Positions run modulo twice the
++	 * slot count, so full and empty differ. */
++	u64 gsSignalSlots[MTVU_SIGNAL_SLOTS];
++	retro_atomic_int_t ato_gsSignalHead; /* published by the worker */
++	retro_atomic_int_t ato_gsSignalTail; /* published by the EE */
+ } VU_Thread;
+ 
+ #ifdef __cplusplus
+diff --git a/pcsx2/VUmicro.h b/pcsx2/VUmicro.h
+index 46c0082..66517d6 100644
+--- a/pcsx2/VUmicro.h
++++ b/pcsx2/VUmicro.h
+@@ -128,6 +128,11 @@ extern void mtvu_write_row(void);
+ extern struct vifStruct* mtvu_vif(void);
+ extern struct VIFregisters* mtvu_vif_regs(void);
+ extern void mtvu_vif_unpack(const u8* data, u32 size);
++/* An UNPACK that arrives in parts, gathered in the ring (MTVU.c). */
++extern bool mtvu_vif_partial_add(const u8* data, u32 size, u32 held, u32 total);
++extern bool mtvu_vif_partial_held(void);
++extern void mtvu_vif_partial_finish(const u8* data, u32 size, u32 held);
++extern void mtvu_vif_partial_spill(void);
+ /* The VU1 thread's eventcounts MTGS waits on: a path-1 packet queued
+  * (xgkick), and one popped (p1_progress). Fixed for the process. */
+ struct retro_asym_eventcount;
+diff --git a/pcsx2/Vif.c b/pcsx2/Vif.c
+index e86c2b8..2b98754 100644
+--- a/pcsx2/Vif.c
++++ b/pcsx2/Vif.c
+@@ -72,6 +72,11 @@ bool vif1Freeze(SaveStateBase *s)
+ 
+ 	SaveState_Freeze(s, vif1);
+ 
++	/* Parts of an UNPACK the ring is gathering go back to the buffer the
++	 * state holds them in. */
++	if (SaveState_IsSaving(s))
++		mtvu_vif_partial_spill();
++
+ 	/* See vif0Freeze. */
+ 	SaveState_Freeze(s, vifUnpackBuffer[1].bSize);
+ 	if (vifUnpackBuffer[1].bSize > sizeof(vifUnpackBuffer[1].buffer))
+diff --git a/pcsx2/Vif_Unpack.c b/pcsx2/Vif_Unpack.c
+index 339c025..49c2352 100644
+--- a/pcsx2/Vif_Unpack.c
++++ b/pcsx2/Vif_Unpack.c
+@@ -353,24 +353,41 @@ int vif_unpack(int idx, const u8* data)
+ 
+ 	if (ret == vif->tag.size)
+ 	{ /* Full transfer */
++		bool in_ring = false;
+ 		if (v->bSize)
+ 		{ /* The last transfer was partial: the rest joins it */
+-			memcpy(&v->buffer[v->bSize], data, size);
+-			v->bSize += size;
+-			size = v->bSize;
+-			data = v->buffer;
+-
+ 			vif->cl = 0;
+ 			/* NUM from the original VIFcode */
+ 			vifRegs->num = (vifRegs->code >> 16) & 0xff;
+ 			if (!vifRegs->num)
+ 				vifRegs->num = 256;
++
++			if (idx && mtvu_vif_partial_held())
++			{
++				if (EMU_THREAD_VU1)
++				{ /* The parts are in the ring already: no gather copy */
++					mtvu_vif_partial_finish(data, size, v->bSize);
++					in_ring = true;
++				}
++				else
++					mtvu_vif_partial_spill(); /* MTVU went off mid-UNPACK */
++			}
++			if (!in_ring)
++			{
++				memcpy(&v->buffer[v->bSize], data, size);
++				v->bSize += size;
++				size = v->bSize;
++				data = v->buffer;
++			}
+ 		}
+ 
+-		if (!idx || !EMU_THREAD_VU1)
+-			dvif_unpack(idx, data, isFill);
+-		else
+-			mtvu_vif_unpack(data, size);
++		if (!in_ring)
++		{
++			if (!idx || !EMU_THREAD_VU1)
++				dvif_unpack(idx, data, isFill);
++			else
++				mtvu_vif_unpack(data, size);
++		}
+ 
+ 		vif->pass     = 0;
+ 		vif->tag.size = 0;
+@@ -392,7 +409,10 @@ int vif_unpack(int idx, const u8* data)
+ 			return ret;
+ 		}
+ 
+-		memcpy(&v->buffer[v->bSize], data, size);
++		/* With MTVU, VIF1's parts go straight into the ring; the first
++		 * reserves the whole UNPACK, which tag.size still holds. */
++		if (!(idx && EMU_THREAD_VU1 && mtvu_vif_partial_add(data, (u32)size, v->bSize, vif->tag.size << 2)))
++			memcpy(&v->buffer[v->bSize], data, size);
+ 		v->bSize += size;
+ 		vif->tag.size -= ret;
+ 
