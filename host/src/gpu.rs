@@ -173,22 +173,24 @@ pub struct Gpu {
     _entry: ash::Entry,
 }
 
-/// The file that gives a Mac Vulkan over Metal, where the player's build carries it: next to this binary.
+/// The file that gives a Mac Vulkan over Metal, next to this binary (scripts/moltenvk.sh; the desktop app takes only
+/// lowercase names).
 #[cfg(target_os = "macos")]
-const MOLTENVK: &str = "libMoltenVK.dylib";
+const MOLTENVK: &str = "libmoltenvk.dylib";
 
 /// This computer's Vulkan: the system's loader, or on a Mac, which has none of its own, the MoltenVK shipped with us.
+/// A Mac whose player installed another loader still gets ours, the one tried with these cores.
 fn load_vulkan() -> Result<ash::Entry, ash::LoadingError> {
-    // SAFETY: loading Vulkan runs its initialiser and nothing of ours.
-    let system = unsafe { ash::Entry::load() };
     #[cfg(target_os = "macos")]
-    if system.is_err()
-        && let Ok(exe) = std::env::current_exe()
-    {
-        // SAFETY: as above, for the library of our own build.
-        return unsafe { ash::Entry::load_from(exe.with_file_name(MOLTENVK)) };
+    if let Ok(exe) = std::env::current_exe() {
+        // SAFETY: loading Vulkan runs its initialiser and nothing of ours.
+        let ours = unsafe { ash::Entry::load_from(exe.with_file_name(MOLTENVK)) };
+        if ours.is_ok() {
+            return ours;
+        }
     }
-    system
+    // SAFETY: as above.
+    unsafe { ash::Entry::load() }
 }
 
 /// What this computer's best GPU is called; none when no Vulkan driver runs on one.

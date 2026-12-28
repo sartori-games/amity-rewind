@@ -46,7 +46,7 @@ case "$target:$(uname -s)" in win32-x64:Darwin|win32-x64:Linux) mingw_cross=1 ;;
 export MACOSX_DEPLOYMENT_TARGET=11.0
 if [ "$console" = ps2 ]; then
   # LRPS2 builds with CMake. Two renderers are compiled in: the software one, which every online machine
-  # runs, and Vulkan's for a solo one (consoles.rs; on a Mac it needs libMoltenVK.dylib next to rewind-host).
+  # runs, and Vulkan's for a solo one (consoles.rs; on a Mac it needs libmoltenvk.dylib next to rewind-host, scripts/moltenvk.sh).
   # No fused multiply-add the source didn't write: the GS and IPU are built once per x86 ISA tier, a peer
   # runs the tier its CPU has, and a contracted FMA would round differently from the plain tier.
   cflags="-ffp-contract=off${REWIND_LAB:+ -DREWIND_LAB}"

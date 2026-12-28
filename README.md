@@ -61,6 +61,9 @@ scripts/build-core.sh ps2          # needs CMake
 scripts/build-all.sh               # every platform's package, from one Mac (Docker for Linux)
 ```
 
+A Mac's package also carries MoltenVK (`scripts/moltenvk.sh`), which the PS2 core draws through. `rewind-host gpu` names
+the GPU found, there as anywhere, and fails where only the processor can draw.
+
 ## Check
 
 ```bash

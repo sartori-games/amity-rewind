@@ -119,7 +119,7 @@ impl Args {
 
 fn run() -> Result<(), String> {
     let mut argv = std::env::args().skip(1);
-    let command = argv.next().ok_or("usage: rewind-host <serve|bench|trace|pace|identify> [--flags]")?;
+    let command = argv.next().ok_or("usage: rewind-host <serve|bench|trace|pace|identify|gpu> [--flags]")?;
     let args = Args::parse(argv)?;
     match command.as_str() {
         "bench" => bench::run(
@@ -180,6 +180,12 @@ fn run() -> Result<(), String> {
         }),
         #[cfg(not(target_os = "emscripten"))]
         "serve" => server::run(args.console()?, args.required("token")?),
+        // The GPU a solo PS2 would draw on: what to run first where its picture is slow.
+        #[cfg(not(target_os = "emscripten"))]
+        "gpu" => {
+            println!("{}", gpu::adapter_name().ok_or("no GPU with a Vulkan driver: the processor draws")?);
+            Ok(())
+        }
         "identify" => {
             let console = args.console()?;
             let line = match (args.get("bios"), args.get("disc")) {
