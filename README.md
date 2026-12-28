@@ -71,7 +71,8 @@ node tools/netplay-sim.mjs --console ps2 --bios <your bios> --disc <your disc> -
 ```
 
 `bench` measures a frame, a replayed frame, a save and a load, and fails if replaying from a state
-ever lands somewhere else. `netplay-sim` plays a match between local processes over a simulated
+ever lands somewhere else, or if a machine that guesses every pad wrong for twenty seconds and corrects itself is not
+the one that heard them in time. `netplay-sim` plays a match between local processes over a simulated
 network and fails on any desync. A homebrew program (a PS-EXE) works as the disc. `bench` and `trace` take
 `--machine native` or `solo` to run that kind of machine instead of the portable one.
 

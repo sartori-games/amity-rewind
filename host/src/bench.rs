@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 
 use crate::consoles::{Console, Kind, RewindSpec};
 use crate::core::Core;
+use crate::guesses;
 use crate::history::History;
 use crate::machine::{state_checksum, Boot, Machine};
 use crate::pad::Pad;
@@ -58,7 +59,7 @@ const RUNS_SHOWN: usize = 12;
 const RUN_GAP_BYTES: usize = 16;
 
 /// Where two states differ, as `start+length` runs.
-fn differing_runs(a: &[u8], b: &[u8]) -> String {
+pub fn differing_runs(a: &[u8], b: &[u8]) -> String {
     let mut runs: Vec<(usize, usize)> = Vec::new();
     for at in a.iter().zip(b).enumerate().filter(|(_, (a, b))| a != b).map(|(at, _)| at) {
         match runs.last_mut() {
@@ -237,6 +238,8 @@ pub fn run(console: &'static Console, bios: &Path, disc: &Path, frames: usize, w
             return Err("the core is not deterministic under replay".into());
         }
     }
+
+    guesses::check(core, players)?;
 
     let mut deterministic = true;
     for (run, name) in [(1, "replay from the saving point"), (2, "load from elsewhere")] {
