@@ -1,19 +1,27 @@
 //! The slice of the libretro C API (`libretro.h`, API version 1) that Rewind's frontend speaks.
 //! Values are copied from the header; only what the hosted cores ask for is declared.
 
-use std::ffi::{c_char, c_uint, c_void};
+use std::ffi::{c_char, c_int, c_uint, c_void};
 
 pub const API_VERSION: c_uint = 1;
 
 pub const ENV_GET_CAN_DUPE: c_uint = 3;
 pub const ENV_GET_SYSTEM_DIRECTORY: c_uint = 9;
 pub const ENV_SET_PIXEL_FORMAT: c_uint = 10;
+pub const ENV_SET_HW_RENDER: c_uint = 14;
 pub const ENV_GET_VARIABLE: c_uint = 15;
 pub const ENV_GET_VARIABLE_UPDATE: c_uint = 17;
 pub const ENV_GET_SAVE_DIRECTORY: c_uint = 31;
+pub const ENV_SET_GEOMETRY: c_uint = 37;
 pub const ENV_GET_CORE_OPTIONS_VERSION: c_uint = 52;
 /// `RETRO_ENVIRONMENT_EXPERIMENTAL` is or'ed into the experimental commands.
 const ENV_EXPERIMENTAL: c_uint = 0x10000;
+pub const ENV_GET_HW_RENDER_INTERFACE: c_uint = 41 | ENV_EXPERIMENTAL;
+pub const ENV_SET_HW_RENDER_NEGOTIATION: c_uint = 43 | ENV_EXPERIMENTAL;
+/// What a state being saved or loaded is for: answered only while a rollback puts one back.
+pub const ENV_GET_SAVESTATE_CONTEXT: c_uint = 72 | ENV_EXPERIMENTAL;
+pub const SAVESTATE_CONTEXT_ROLLBACK: c_int = 3;
+pub const ENV_GET_HW_RENDER_NEGOTIATION_SUPPORT: c_uint = 73 | ENV_EXPERIMENTAL;
 pub const ENV_GET_AUDIO_VIDEO_ENABLE: c_uint = 47 | ENV_EXPERIMENTAL;
 pub const ENV_GET_INPUT_BITMASKS: c_uint = 51 | ENV_EXPERIMENTAL;
 
@@ -24,6 +32,11 @@ pub const AV_ENABLE_AUDIO: i32 = 2;
 pub const PIXEL_FORMAT_0RGB1555: c_uint = 0;
 pub const PIXEL_FORMAT_XRGB8888: c_uint = 1;
 pub const PIXEL_FORMAT_RGB565: c_uint = 2;
+
+/// `RETRO_HW_CONTEXT_VULKAN`: the one GPU context the frontend gives (gpu.rs).
+pub const HW_CONTEXT_VULKAN: c_uint = 6;
+/// `RETRO_HW_FRAME_BUFFER_VALID`: the picture is the image handed over on the GPU, not memory.
+pub const HW_FRAME_BUFFER_VALID: *const c_void = usize::MAX as *const c_void;
 
 pub const DEVICE_JOYPAD: c_uint = 1;
 pub const DEVICE_ANALOG: c_uint = 5;
@@ -74,6 +87,26 @@ pub struct SystemTiming {
 pub struct SystemAvInfo {
     pub geometry: GameGeometry,
     pub timing: SystemTiming,
+}
+
+pub type HwContextFn = unsafe extern "C" fn();
+
+/// `retro_hw_render_callback`: the GPU context a core asks for, and what it wants called around it.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct HwRenderCallback {
+    pub context_type: c_uint,
+    pub context_reset: Option<HwContextFn>,
+    pub get_current_framebuffer: Option<unsafe extern "C" fn() -> usize>,
+    pub get_proc_address: Option<unsafe extern "C" fn(*const c_char) -> *const c_void>,
+    pub depth: bool,
+    pub stencil: bool,
+    pub bottom_left_origin: bool,
+    pub version_major: c_uint,
+    pub version_minor: c_uint,
+    pub cache_context: bool,
+    pub context_destroy: Option<HwContextFn>,
+    pub debug_context: bool,
 }
 
 pub type EnvironmentFn = unsafe extern "C" fn(cmd: c_uint, data: *mut c_void) -> bool;

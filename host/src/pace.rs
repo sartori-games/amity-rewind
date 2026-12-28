@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 use crate::bench::report;
 use crate::consoles::Console;
 use crate::history::History;
+use crate::host::busy;
 use crate::machine::{Boot, Machine, FIXED_CLOCK};
 use crate::pad::Pad;
 
@@ -32,6 +33,8 @@ pub struct Run<'a> {
     pub solo: bool,
     /// Waits for each frame's deadline as play does; otherwise frames run back to back.
     pub realtime: bool,
+    /// Keeps the rewind history play keeps; off prices the frames without it.
+    pub history: bool,
     /// Core options changed for this run, to price one.
     pub options: Vec<(String, String)>,
     /// What to hold instead of the walk.
@@ -40,6 +43,8 @@ pub struct Run<'a> {
     pub dump: Option<&'a Path>,
     /// Where to write the last picture (PPM), to see what was measured.
     pub shot: Option<&'a Path>,
+    /// Where to write what the threads were doing (sample.rs, Windows only).
+    pub profile: Option<&'a Path>,
 }
 
 /// `--pads from-to:buttons:x:y;…`: what to hold over a stretch of frames (buttons as `Pad::buttons`), in place
@@ -98,12 +103,23 @@ pub fn run(run: Run<'_>) -> Result<(), String> {
     core.load_state(&saved).map_err(|e| e.to_string())?;
     let frame_time = Duration::from_secs_f64(1.0 / core.fps);
     let mut times = Vec::with_capacity(run.frames);
+    let mut captures = Vec::new();
     let mut audio = Vec::new();
     let mut samples = 0usize;
     let mut deadline = Instant::now();
     // Play keeps its rewind history as it goes, so its captures are part of what a frame costs.
-    let mut history = run.console.rewind.as_ref().map(|spec| History::new(spec, core.state_size()));
+    let mut history = run.console.rewind.as_ref().filter(|_| run.history).map(|spec| History::new(spec, core.state_size()));
+    #[cfg(windows)]
+    let mut sampler = None;
+    #[cfg(not(windows))]
+    if run.profile.is_some() {
+        return Err("--profile samples on Windows only".into());
+    }
     for frame in 0..WARMUP_FRAMES + run.frames {
+        #[cfg(windows)]
+        if frame == WARMUP_FRAMES && run.profile.is_some() {
+            sampler = Some(crate::sample::Sampler::start(&format!("{}.dll", run.console.core_stem)));
+        }
         let pad = match &run.pads {
             None => walking_pad(frame),
             Some(list) => list.iter().find(|s| (s.from..s.to).contains(&frame)).map_or(Pad::default(), |s| s.pad),
@@ -112,10 +128,13 @@ pub fn run(run: Run<'_>) -> Result<(), String> {
         let started = Instant::now();
         core.run_frame(true);
         if let Some(history) = &mut history
-            && history.frame_played()
+            && let Some(buffer) = history.frame_played(busy(started.elapsed(), frame_time))
         {
-            core.save_state(history.capture_buffer()).map_err(|e| e.to_string())?;
+            let capture = Instant::now();
+            core.save_state(buffer).map_err(|e| e.to_string())?;
+            let saved = capture.elapsed();
             history.commit();
+            captures.push((saved, capture.elapsed() - saved));
         }
         let took = started.elapsed();
         core.take_audio(&mut audio);
@@ -128,13 +147,23 @@ pub fn run(run: Run<'_>) -> Result<(), String> {
             crate::server::wait_until(deadline);
         }
     }
+    #[cfg(windows)]
+    if let (Some(sampler), Some(path)) = (sampler, run.profile) {
+        sampler.finish(path).map_err(|e| format!("writing {}: {e}", path.display()))?;
+    }
     let late = times.iter().filter(|t| **t > frame_time).count();
     let total: f64 = times.iter().map(Duration::as_secs_f64).sum();
     println!("{:.1} fps back to back, {:.1} % of frames over {:.2} ms", times.len() as f64 / total, 100.0 * late as f64 / times.len() as f64, frame_time.as_secs_f64() * 1000.0);
     println!("sound: {:.0} samples a frame; silent {:.2} s of {:.1} with a 40 ms queue, {:.2} s with 120 ms", samples as f64 / times.len() as f64,
         starved_s(&times, frame_time.as_secs_f64(), 0.04), times.len() as f64 * frame_time.as_secs_f64(), starved_s(&times, frame_time.as_secs_f64(), 0.12));
     report("frame", times);
+    if !captures.is_empty() {
+        let (saves, packs) = captures.into_iter().unzip();
+        report("history save", saves);
+        report("history commit", packs);
+    }
     if let Some(path) = run.shot {
+        core.collect_picture(true);
         core.with_picture(|p| std::fs::write(path, crate::trace::ppm(p))).map_err(|e| e.to_string())?;
     }
     if let Some(path) = run.dump {

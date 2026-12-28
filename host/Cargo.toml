@@ -18,6 +18,7 @@ xxhash-rust = { version = "0.8.21", features = ["xxh3"] }
 # The desktop's helper: the core as a shared library, sound to the system, the window over a loopback WebSocket.
 # The web build links the core in and leaves sound and transport to the browser (src/web.rs).
 [target.'cfg(not(target_os = "emscripten"))'.dependencies]
+ash = "0.38.0"
 cpal = "0.18.2"
 libloading = "0.9.1"
 ringbuf = "0.6.0"

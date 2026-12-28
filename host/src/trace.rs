@@ -82,6 +82,7 @@ pub fn run(
         println!("{frame} {digest:032x}");
         if let Some(s) = shots.as_ref().filter(|s| s.every > 0 && frame % s.every == 0) {
             let path = s.dir.join(format!("{frame:06}.ppm"));
+            core.collect_picture(true);
             core.with_picture(|p| std::fs::write(&path, ppm(p))).map_err(|e| format!("writing {}: {e}", path.display()))?;
         }
         if let Some(d) = dump.as_ref().filter(|d| d.frame == frame) {
@@ -106,6 +107,7 @@ pub fn ppm(p: &Picture) -> Vec<u8> {
         match p.format {
             // XRGB8888 is a little-endian u32: B, G, R, X in memory.
             PixelFormat::Xrgb8888 => out.extend_from_slice(&[px[2], px[1], px[0]]),
+            PixelFormat::Rgba8888 => out.extend_from_slice(&px[..3]),
             PixelFormat::Rgb1555 | PixelFormat::Rgb565 => out.extend_from_slice(&[0, 0, 0]),
         }
     }

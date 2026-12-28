@@ -28,6 +28,8 @@ const MAX_LAG_FRAMES: u32 = 3;
 /// A frame held for a peer's pad is tried again this soon, not a whole frame later: in lockstep
 /// every pad that lands just after a tick would otherwise cost a frame, halving the frame rate.
 const STALL_RETRY: Duration = Duration::from_millis(1);
+/// How often a picture still being drawn on the GPU is asked for.
+const PICTURE_POLL: Duration = Duration::from_micros(300);
 
 fn check_token(token: &str) -> impl FnOnce(&Request, Response) -> Result<Response, ErrorResponse> + '_ {
     move |request, response| {
@@ -128,10 +130,19 @@ fn serve(mut host: Host<SocketOut>) {
         if now > deadline + frame_time * MAX_LAG_FRAMES {
             deadline = now;
         }
-        wait_until(deadline);
+        wait_for_frame(&mut host, deadline);
     }
     host.flush_card(true);
     host.out.flush();
+}
+
+/// Waits for the next frame's `deadline`, sending the picture still on the GPU as soon as it is back.
+fn wait_for_frame(host: &mut Host<SocketOut>, deadline: Instant) {
+    while Instant::now() + SPIN_MARGIN < deadline && host.deliver_picture() {
+        std::thread::sleep(PICTURE_POLL);
+    }
+    host.out.flush();
+    wait_until(deadline);
 }
 
 pub fn wait_until(deadline: Instant) {

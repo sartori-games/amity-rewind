@@ -395,13 +395,9 @@ impl<O: Outbox> Host<O> {
         }
         if from_state {
             let Some(state) = session.pending_state.take() else { return self.error(None, "no machine state received") };
-            let core = &mut session.machine.core;
-            if let Err(e) = core.load_state(&state.core) {
+            // Exactly the machine that saved it, card included: the peer it came from plays on without loading.
+            if let Err(e) = session.machine.core.restore(&state.core, &state.card) {
                 return self.error(None, e.to_string());
-            }
-            let ram = core.save_ram();
-            if state.card.len() == ram.len() {
-                ram.copy_from_slice(&state.card);
             }
         }
         if online {
@@ -516,6 +512,15 @@ impl<O: Outbox> Host<O> {
         if !self.audio_buf.is_empty() && !session.rewinding {
             self.out.sound(&self.audio_buf, rate);
         }
+        self.deliver_picture();
+    }
+
+    /// Sends the picture that is ready, if one is. A core that draws on the GPU finishes its picture a little after
+    /// its frame: true says one is still coming, for the transport to call again while it waits for the next frame.
+    pub fn deliver_picture(&mut self) -> bool {
+        let Some(session) = &mut self.session else { return false };
+        let core = &mut session.machine.core;
+        let coming = core.collect_picture(false);
         let picture = core.with_picture(|p| {
             (p.serial != self.last_picture && p.width > 0)
                 .then(|| (p.serial, wire::picture_message(p.width, p.height, wire::pixel_format_byte(p.format), &p.pixels)))
@@ -524,6 +529,7 @@ impl<O: Outbox> Host<O> {
             self.last_picture = serial;
             self.out.binary(message);
         }
+        coming
     }
 
     /// Counts the frame `tick` just ran or held, for the stats the window hears.
@@ -579,16 +585,24 @@ fn play_offline(session: &mut Session, pads: &[Pad]) -> bool {
     }
     core.set_pads(pads);
     let frames = session.speed.frames;
+    let frame_time = Duration::from_secs_f64(1.0 / core.fps);
     for frame in 1..=frames {
+        let started = Instant::now();
         core.run_frame(frame == frames);
         if let Some(history) = &mut session.history
-            && history.frame_played()
-            && core.save_state(history.capture_buffer()).is_ok()
+            && let Some(buffer) = history.frame_played(busy(started.elapsed(), frame_time))
+            && core.save_state(buffer).is_ok()
         {
             history.commit();
         }
     }
     true
+}
+
+/// Whether a frame that took `took` leaves too little of its `frame_time` to also save the machine's state: a PS2's
+/// takes about a third of it.
+pub fn busy(took: Duration, frame_time: Duration) -> bool {
+    took > frame_time / 2
 }
 
 fn save_slot(console: &Console, session: &mut Session, slot: u8) -> Result<(), String> {

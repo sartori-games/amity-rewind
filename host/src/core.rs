@@ -7,7 +7,7 @@
 //! options on its emulated CPU's thread.
 
 use std::cell::RefCell;
-use std::ffi::{c_char, c_uint, c_void, CStr, CString};
+use std::ffi::{c_char, c_int, c_uint, c_void, CStr, CString};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::RwLock;
@@ -15,6 +15,8 @@ use std::sync::RwLock;
 #[cfg(not(target_os = "emscripten"))]
 use libloading::Library;
 
+#[cfg(not(target_os = "emscripten"))]
+use crate::gpu;
 use crate::libretro as lr;
 use crate::pad::Pad;
 
@@ -26,12 +28,14 @@ pub enum PixelFormat {
     Rgb1555,
     Xrgb8888,
     Rgb565,
+    /// R, G, B, A in memory: a picture read back from the GPU. No core hands one over in memory.
+    Rgba8888,
 }
 
 impl PixelFormat {
     pub fn bytes_per_pixel(self) -> usize {
         match self {
-            PixelFormat::Xrgb8888 => 4,
+            PixelFormat::Xrgb8888 | PixelFormat::Rgba8888 => 4,
             PixelFormat::Rgb1555 | PixelFormat::Rgb565 => 2,
         }
     }
@@ -61,8 +65,18 @@ struct Frontend {
     av_enable: i32,
     pads: [Pad; MAX_PORTS],
     picture: Picture,
+    /// The GPU context the core asked for while loading its game, and how it wants its device made.
+    #[cfg(not(target_os = "emscripten"))]
+    context: Option<(lr::HwRenderCallback, *const gpu::Negotiation)>,
+    /// What the core draws with once that context is up; none when it draws in memory.
+    #[cfg(not(target_os = "emscripten"))]
+    gpu: Option<gpu::Gpu>,
+    /// The shape the picture is shown at, width over height, which its pixels alone don't say.
+    aspect: f32,
     /// Interleaved stereo samples produced since the last `take_audio`.
     audio: Vec<i16>,
+    /// Inside `restore`: the core is told the state is a rollback's.
+    restoring: bool,
 }
 
 thread_local! {
@@ -88,6 +102,8 @@ pub enum CoreError {
     Library(String),
     ApiVersion(u32),
     LoadGame,
+    /// The core asked for a GPU and couldn't have it; the message is the driver's.
+    Gpu(String),
     Serialize,
     Unserialize,
 }
@@ -99,6 +115,7 @@ impl std::fmt::Display for CoreError {
             CoreError::Library(e) => write!(f, "core library: {e}"),
             CoreError::ApiVersion(v) => write!(f, "core speaks libretro API {v}, expected {}", lr::API_VERSION),
             CoreError::LoadGame => write!(f, "the core refused the disc"),
+            CoreError::Gpu(e) => write!(f, "graphics: {e}"),
             CoreError::Serialize => write!(f, "the core could not save its state"),
             CoreError::Unserialize => write!(f, "the core refused the state"),
         }
@@ -290,7 +307,13 @@ impl Core {
                 av_enable: lr::AV_ENABLE_VIDEO | lr::AV_ENABLE_AUDIO,
                 pads: [Pad::default(); MAX_PORTS],
                 picture: Picture { width: 0, height: 0, format: PixelFormat::Rgb1555, pixels: Vec::new(), serial: 0 },
+                #[cfg(not(target_os = "emscripten"))]
+                context: None,
+                #[cfg(not(target_os = "emscripten"))]
+                gpu: None,
+                aspect: DEFAULT_ASPECT,
                 audio: Vec::new(),
+                restoring: false,
             })
         });
 
@@ -321,11 +344,14 @@ impl Core {
             return Err(CoreError::LoadGame);
         }
         self.game_loaded = true;
+        #[cfg(not(target_os = "emscripten"))]
+        open_gpu()?;
         let mut av = lr::SystemAvInfo::default();
         // SAFETY: a loaded core fills the struct it is handed.
         unsafe { (self.api.get_system_av_info)(&mut av) };
         self.fps = av.timing.fps;
         self.sample_rate = av.timing.sample_rate;
+        with_frontend(|f| f.aspect = shown_aspect(av.geometry.aspect_ratio));
         for port in 0..MAX_PORTS as c_uint {
             // SAFETY: plain call into the loaded core.
             unsafe { (self.api.set_controller_port_device)(port, self.pad_device) };
@@ -378,6 +404,21 @@ impl Core {
         }
     }
 
+    /// Puts the machine back exactly where it was when it saved `state` and its memory card held `card`. Unlike
+    /// `load_state`, the game sees no sign of it: the core doesn't mark the card as one that may have changed.
+    pub fn restore(&mut self, state: &[u8], card: &[u8]) -> Result<(), CoreError> {
+        with_frontend(|f| f.restoring = true);
+        let loaded = self.load_state(state);
+        with_frontend(|f| f.restoring = false);
+        loaded?;
+        let ram = self.save_ram();
+        // A core without a card in memory has nothing to put back; a card of another size is another console's.
+        if ram.len() == card.len() {
+            ram.copy_from_slice(card);
+        }
+        Ok(())
+    }
+
     /// The memory card the core keeps in memory (`RETRO_MEMORY_SAVE_RAM`), empty if it has none.
     pub fn save_ram(&mut self) -> &mut [u8] {
         // SAFETY: the core owns this buffer for as long as the game is loaded, and `self` is
@@ -405,6 +446,38 @@ impl Core {
         }
     }
 
+    /// Brings the GPU's oldest finished picture into `with_picture`'s; with `wait`, waits for the newest. True when
+    /// one more may still be on its way. A core that draws in memory has nothing to collect.
+    pub fn collect_picture(&mut self, wait: bool) -> bool {
+        #[cfg(not(target_os = "emscripten"))]
+        return with_frontend(|f| {
+            let Frontend { gpu: Some(gpu), picture, .. } = f else { return false };
+            let mut keep = |width, height, format, pixels: &[u8]| {
+                (picture.width, picture.height, picture.format) = (width, height, format);
+                picture.pixels.clear();
+                picture.pixels.extend_from_slice(pixels);
+                picture.serial += 1;
+            };
+            // One a call unless waiting, so the window gets every picture that made it in time.
+            while gpu.collect(wait, &mut keep) {
+                if !wait {
+                    break;
+                }
+            }
+            gpu.pending()
+        });
+        #[cfg(target_os = "emscripten")]
+        {
+            let _ = wait;
+            false
+        }
+    }
+
+    /// The shape the picture is shown at, width over height.
+    pub fn aspect(&self) -> f32 {
+        with_frontend(|f| f.aspect)
+    }
+
     pub fn with_picture<R>(&self, f: impl FnOnce(&Picture) -> R) -> R {
         with_frontend(|front| f(&front.picture))
     }
@@ -418,8 +491,42 @@ impl Core {
     }
 }
 
+/// Makes the GPU context the core asked for while loading, if it did, and tells it to start drawing.
+#[cfg(not(target_os = "emscripten"))]
+fn open_gpu() -> Result<(), CoreError> {
+    let Some((callback, negotiation)) = with_frontend(|f| f.context) else { return Ok(()) };
+    // SAFETY: the core keeps the interface it handed over alive until its device is destroyed.
+    let negotiation = unsafe { negotiation.as_ref() }.ok_or_else(|| CoreError::Gpu("the core didn't say how to make its device".into()))?;
+    let gpu = gpu::Gpu::open(negotiation).map_err(CoreError::Gpu)?;
+    with_frontend(|f| f.gpu = Some(gpu));
+    if let Some(reset) = callback.context_reset {
+        // SAFETY: the context is up; the core calls back for its interface, so nothing here holds the frontend.
+        unsafe { reset() };
+    }
+    Ok(())
+}
+
+/// Lets the core free what it holds on the GPU, before the game and the device go.
+#[cfg(not(target_os = "emscripten"))]
+fn close_gpu() {
+    let Some((callback, _)) = with_frontend(|f| f.gpu.as_ref().and(f.context)) else { return };
+    if let Some(destroy) = callback.context_destroy {
+        // SAFETY: as for `context_reset` in `open_gpu`.
+        unsafe { destroy() };
+    }
+}
+
+/// A core that names no aspect ratio means its pixels are square on a television of this shape.
+const DEFAULT_ASPECT: f32 = 4.0 / 3.0;
+
+fn shown_aspect(ratio: f32) -> f32 {
+    if ratio.is_finite() && ratio > 0.0 { ratio } else { DEFAULT_ASPECT }
+}
+
 impl Drop for Core {
     fn drop(&mut self) {
+        #[cfg(not(target_os = "emscripten"))]
+        close_gpu();
         // SAFETY: the core is torn down in libretro's order before the library unloads.
         unsafe {
             if self.game_loaded {
@@ -427,7 +534,10 @@ impl Drop for Core {
             }
             (self.api.deinit)();
         }
-        FRONTEND.with(|cell| *cell.borrow_mut() = None);
+        // The device goes with the frontend, once the core no longer knows it; taken out first, as its last calls
+        // into the core may come back here.
+        let frontend = FRONTEND.with(|cell| cell.borrow_mut().take());
+        drop(frontend);
         *SETTINGS.write().expect("settings lock") = None;
         CORE_OPEN.store(false, Ordering::Release);
     }
@@ -439,6 +549,10 @@ unsafe extern "C" fn environment(cmd: c_uint, data: *mut c_void) -> bool {
         return answered;
     }
     on_core_thread(|f| match cmd {
+        lr::ENV_GET_SAVESTATE_CONTEXT if f.restoring => {
+            unsafe { *data.cast::<c_int>() = lr::SAVESTATE_CONTEXT_ROLLBACK };
+            true
+        }
         lr::ENV_SET_PIXEL_FORMAT => {
             let format = match unsafe { *data.cast::<c_uint>() } {
                 lr::PIXEL_FORMAT_0RGB1555 => PixelFormat::Rgb1555,
@@ -447,6 +561,37 @@ unsafe extern "C" fn environment(cmd: c_uint, data: *mut c_void) -> bool {
                 _ => return false,
             };
             f.pixel_format = format;
+            true
+        }
+        lr::ENV_SET_GEOMETRY => {
+            f.aspect = shown_aspect(unsafe { &*data.cast::<lr::GameGeometry>() }.aspect_ratio);
+            true
+        }
+        #[cfg(not(target_os = "emscripten"))]
+        lr::ENV_SET_HW_RENDER => {
+            let callback = unsafe { *data.cast::<lr::HwRenderCallback>() };
+            if callback.context_type != lr::HW_CONTEXT_VULKAN {
+                return false;
+            }
+            f.context = Some((callback, std::ptr::null()));
+            true
+        }
+        #[cfg(not(target_os = "emscripten"))]
+        lr::ENV_SET_HW_RENDER_NEGOTIATION => {
+            let Some((_, negotiation)) = &mut f.context else { return false };
+            *negotiation = data.cast_const().cast();
+            true
+        }
+        #[cfg(not(target_os = "emscripten"))]
+        lr::ENV_GET_HW_RENDER_NEGOTIATION_SUPPORT => {
+            // The struct starts with the interface's kind; the answer goes in the version after it.
+            unsafe { *data.cast::<c_uint>().add(1) = gpu::NEGOTIATION_VERSION };
+            true
+        }
+        #[cfg(not(target_os = "emscripten"))]
+        lr::ENV_GET_HW_RENDER_INTERFACE => {
+            let Some(gpu) = &f.gpu else { return false };
+            unsafe { *data.cast::<*const c_void>() = gpu.interface() };
             true
         }
         lr::ENV_GET_AUDIO_VIDEO_ENABLE => {
@@ -512,6 +657,15 @@ unsafe fn shared_setting(cmd: c_uint, data: *mut c_void) -> Option<bool> {
 unsafe extern "C" fn video_refresh(data: *const c_void, width: c_uint, height: c_uint, pitch: usize) {
     // NULL means "same picture as last frame" (we answered GET_CAN_DUPE).
     if data.is_null() {
+        return;
+    }
+    #[cfg(not(target_os = "emscripten"))]
+    if data == lr::HW_FRAME_BUFFER_VALID {
+        on_core_thread(|f| {
+            if let Some(gpu) = &f.gpu {
+                gpu.capture(width, height);
+            }
+        });
         return;
     }
     on_core_thread(|f| {

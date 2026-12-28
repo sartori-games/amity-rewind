@@ -51,6 +51,24 @@ pub fn scripted_pads(into: &mut Vec<Pad>, players: usize, frame: usize, seed: us
     }));
 }
 
+/// Runs of differing bytes named in a report; the first ones say which part of the machine it is.
+const RUNS_SHOWN: usize = 12;
+/// Equal bytes that end a run: fewer are a value that happens to share some.
+const RUN_GAP_BYTES: usize = 16;
+
+/// Where two states differ, as `start+length` runs.
+fn differing_runs(a: &[u8], b: &[u8]) -> String {
+    let mut runs: Vec<(usize, usize)> = Vec::new();
+    for at in a.iter().zip(b).enumerate().filter(|(_, (a, b))| a != b).map(|(at, _)| at) {
+        match runs.last_mut() {
+            Some((_, end)) if at - *end < RUN_GAP_BYTES => *end = at,
+            _ => runs.push((at, at)),
+        }
+    }
+    let shown: Vec<String> = runs.iter().take(RUNS_SHOWN).map(|(start, end)| format!("{start}+{}", end - start + 1)).collect();
+    format!("{} ({} runs, {} and {} bytes long)", shown.join(" "), runs.len(), a.len(), b.len())
+}
+
 /// What rewinding costs, a capture into the history and a step back through it, and whether every step back lands
 /// exactly on the state it captured. A console without a history is measured with MEASURED_REWIND.
 fn measure_history(console: &Console, core: &mut Core, pads: &mut Vec<Pad>, players: usize) -> Result<(), String> {
@@ -62,34 +80,37 @@ fn measure_history(console: &Console, core: &mut Core, pads: &mut Vec<Pad>, play
         scripted_pads(pads, players, frame, 3);
         core.set_pads(pads);
         core.run_frame(true);
-        if !history.frame_played() {
-            continue;
-        }
+        let Some(buffer) = history.frame_played(false) else { continue };
         let t = Instant::now();
-        core.save_state(history.capture_buffer()).map_err(|e| e.to_string())?;
+        core.save_state(buffer).map_err(|e| e.to_string())?;
         let saved = t.elapsed();
-        captured.push(state_checksum(history.capture_buffer()));
+        captured.push(state_checksum(buffer));
         let t = Instant::now();
         history.commit();
+        // Waited for, so that the time is the whole work of a capture and the next one is made on its frame.
+        history.depth();
         captures.push(saved + t.elapsed());
     }
     let depth = history.depth();
     println!("history: {depth} of {} captures kept, one every {} frames, in {} MiB", captured.len(), spec.every_frames, spec.bytes_max >> 20);
     let mut steps = Vec::with_capacity(depth);
+    let card = core.save_ram().to_vec();
     let mut state = Vec::new();
     // Two ways to miss: the history giving back other bytes than it was given, or the core not landing on the
     // bytes it loads (a state loaded and saved again differs).
     let mut kept = true;
-    let mut landed = true;
+    let mut missed = None;
     for back in 1..=depth {
         let wanted = captured[captured.len() - 1 - back];
         let t = Instant::now();
         let past = history.step_back().ok_or("the history ended early")?;
         kept &= state_checksum(past) == wanted;
-        core.load_state(past).map_err(|e| e.to_string())?;
+        core.restore(past, &card).map_err(|e| e.to_string())?;
         steps.push(t.elapsed());
         core.save_state(&mut state).map_err(|e| e.to_string())?;
-        landed &= state_checksum(&state) == wanted;
+        if missed.is_none() && state != past {
+            missed = Some(differing_runs(past, &state));
+        }
     }
     report("history capture", captures);
     if !steps.is_empty() {
@@ -98,8 +119,8 @@ fn measure_history(console: &Console, core: &mut Core, pads: &mut Vec<Pad>, play
     if !kept {
         return Err("the history gave back other states than it captured".into());
     }
-    if !landed {
-        return Err("the core did not land on the states it loaded: a state loaded and saved again differs".into());
+    if let Some(runs) = missed {
+        return Err(format!("the core did not land on the states it loaded: a state loaded and saved again differs at bytes {runs}"));
     }
     println!("rewind: every step back landed on the state it captured");
     Ok(())
@@ -150,6 +171,7 @@ pub fn run(console: &'static Console, bios: &Path, disc: &Path, frames: usize, w
 
     core.save_state(&mut state).map_err(|e| e.to_string())?;
     let start = state.clone();
+    let card = core.save_ram().to_vec();
     // The way rollback uses a core: one machine runs straight through, another loads an older
     // state and replays the same inputs. Both save every frame, as GGRS asks; every checksum must match.
     // Run 0 goes straight on. Run 1 loads the state right where it was saved, like a rollback.
@@ -165,7 +187,7 @@ pub fn run(console: &'static Console, bios: &Path, disc: &Path, frames: usize, w
             }
         }
         if run > 0 {
-            core.load_state(&start).map_err(|e| e.to_string())?;
+            core.restore(&start, &card).map_err(|e| e.to_string())?;
         }
         for frame in 0..REPLAY_FRAMES {
             scripted_pads(&mut pads, players, frame, 5);
@@ -196,11 +218,11 @@ pub fn run(console: &'static Console, bios: &Path, disc: &Path, frames: usize, w
         let before = state.clone();
         let mut endings = [0u128; 2];
         for (path, ending) in endings.iter_mut().enumerate() {
-            core.load_state(&before).map_err(|e| e.to_string())?;
+            core.restore(&before, &card).map_err(|e| e.to_string())?;
             if path == 1 {
                 core.set_pads(&guessed);
                 core.run_frame(true);
-                core.load_state(&before).map_err(|e| e.to_string())?;
+                core.restore(&before, &card).map_err(|e| e.to_string())?;
             }
             core.set_pads(&actual);
             core.run_frame(true);

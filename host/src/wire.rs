@@ -142,6 +142,7 @@ pub fn pixel_format_byte(format: PixelFormat) -> u8 {
         PixelFormat::Rgb1555 => 0,
         PixelFormat::Xrgb8888 => 1,
         PixelFormat::Rgb565 => 2,
+        PixelFormat::Rgba8888 => 3,
     }
 }
 
@@ -149,7 +150,7 @@ pub fn pixel_format_byte(format: PixelFormat) -> u8 {
 pub fn bytes_per_pixel(format: u8) -> Option<usize> {
     match format {
         0 | 2 => Some(2),
-        1 => Some(4),
+        1 | 3 => Some(4),
         _ => None,
     }
 }

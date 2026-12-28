@@ -4,7 +4,7 @@
 //! rewind-host serve --token <hex> [console]           talk to the game window over a loopback WebSocket
 //! rewind-host bench --console ps1 --bios <file> --disc <file> [--frames N] [--warmup N] [--players N] [--dump <file>] [--machine solo]
 //! rewind-host trace --console ps1 --bios <file> --disc <file> [--frames N] [--hash ram|state] [--from <state> --start N] [--dump <file> --dump-at N] [--machine solo]
-//! rewind-host pace --console ps2 --bios <file> --disc <file> --from <state> [--frames N] [--machine solo] [--realtime on] [--options k=v,...] [--pads from-to:buttons:x:y;...] [--dump <state>] [--shot <ppm>]
+//! rewind-host pace --console ps2 --bios <file> --disc <file> --from <state> [--frames N] [--machine solo] [--realtime on] [--history off] [--profile <file>] [--options k=v,...] [--pads from-to:buttons:x:y;...] [--dump <state>] [--shot <ppm>]
 //! rewind-host identify --console ps1 --bios <file> | --disc <file>
 //! ```
 
@@ -13,6 +13,8 @@ mod audio;
 mod bench;
 mod consoles;
 mod core;
+#[cfg(not(target_os = "emscripten"))]
+mod gpu;
 mod history;
 mod host;
 mod libretro;
@@ -23,6 +25,8 @@ mod netplay;
 mod pace;
 mod pad;
 mod priority;
+#[cfg(windows)]
+mod sample;
 mod savefile;
 #[cfg(not(target_os = "emscripten"))]
 mod server;
@@ -152,10 +156,12 @@ fn run() -> Result<(), String> {
             frames: args.count("frames", bench::DEFAULT_FRAMES)?,
             solo: args.solo()?,
             realtime: args.get("realtime") == Some("on"),
+            history: args.get("history") != Some("off"),
             options: args.options()?,
             pads: args.get("pads").map(pace::parse_pads).transpose()?,
             dump: args.get("dump").map(std::path::Path::new),
             shot: args.get("shot").map(std::path::Path::new),
+            profile: args.get("profile").map(std::path::Path::new),
         }),
         #[cfg(not(target_os = "emscripten"))]
         "serve" => server::run(args.console()?, args.required("token")?),

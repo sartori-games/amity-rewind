@@ -153,16 +153,24 @@ impl NonBlockingSocket<Seat> for RelaySocket {
 /// Saved states kept for rollback, one buffer per frame GGRS may still load, reused forever:
 /// a PS1 state is 4.3 MB, and allocating one per frame would churn 260 MB/s.
 struct StateRing {
-    slots: Vec<Vec<u8>>,
+    slots: Vec<Saved>,
+}
+
+/// The machine at a frame. The card is not in the core's state: a rollback over a frame that wrote it would leave the
+/// writes, and the replay would read them early.
+#[derive(Clone, Default)]
+struct Saved {
+    state: Vec<u8>,
+    card: Vec<u8>,
 }
 
 impl StateRing {
     fn new() -> Self {
         // GGRS loads at most MAX_PREDICTION_FRAMES back, plus the frame it is on.
-        StateRing { slots: vec![Vec::new(); MAX_PREDICTION_FRAMES + 2] }
+        StateRing { slots: vec![Saved::default(); MAX_PREDICTION_FRAMES + 2] }
     }
 
-    fn slot(&mut self, frame: ggrs::Frame) -> &mut Vec<u8> {
+    fn slot(&mut self, frame: ggrs::Frame) -> &mut Saved {
         let len = self.slots.len();
         &mut self.slots[frame.rem_euclid(len as i32) as usize]
     }
@@ -335,14 +343,17 @@ impl Netplay {
         for request in requests {
             match request {
                 GgrsRequest::SaveGameState { cell, frame } => {
-                    let state = self.states.slot(frame);
-                    core.save_state(state).expect("the core saves its state");
-                    cell.save(frame, Some(frame), Some(state_checksum(state)));
+                    let saved = self.states.slot(frame);
+                    core.save_state(&mut saved.state).expect("the core saves its state");
+                    saved.card.clear();
+                    saved.card.extend_from_slice(core.save_ram());
+                    cell.save(frame, Some(frame), Some(state_checksum(&saved.state)));
                 }
                 GgrsRequest::LoadGameState { cell, frame } => {
-                    let saved = cell.load().expect("GGRS loads only frames it saved");
-                    debug_assert_eq!(saved, frame);
-                    core.load_state(self.states.slot(saved)).expect("the core loads its own state");
+                    let loaded = cell.load().expect("GGRS loads only frames it saved");
+                    debug_assert_eq!(loaded, frame);
+                    let saved = self.states.slot(loaded);
+                    core.restore(&saved.state, &saved.card).expect("the core loads its own state");
                 }
                 GgrsRequest::AdvanceFrame { inputs } => {
                     advanced += 1;
