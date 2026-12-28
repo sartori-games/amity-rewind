@@ -5,6 +5,7 @@ use crate::bench::differing_runs;
 use crate::core::Core;
 use crate::machine::state_checksum;
 use crate::pad::Pad;
+use crate::place::Place;
 
 /// Frames compared: twenty seconds, enough to reach a game's loads and its videos.
 pub const FRAMES: usize = 1200;
@@ -15,27 +16,6 @@ const HELD_FRAMES: usize = 3;
 /// The scripts' seeds: the pads that count, and the ones guessed.
 const PLAYED: usize = 5;
 const GUESSED: usize = 11;
-
-/// A frame's start: the state and the memory card beside it, as netplay.rs keeps them. Every frame played is saved, as
-/// GGRS does: a save may bring the core up to date (the PS1's sound), so a machine that saves less is another one.
-#[derive(Default)]
-struct Start {
-    state: Vec<u8>,
-    card: Vec<u8>,
-}
-
-impl Start {
-    fn save(&mut self, core: &mut Core) -> Result<(), String> {
-        core.save_state(&mut self.state).map_err(|e| e.to_string())?;
-        self.card.clear();
-        self.card.extend_from_slice(core.save_ram());
-        Ok(())
-    }
-
-    fn restore(&self, core: &mut Core) -> Result<(), String> {
-        core.restore(&self.state, &self.card).map_err(|e| e.to_string())
-    }
-}
 
 /// The pad seat `seat` holds at `frame`: any button and any stick, drawn from `seed` alone.
 fn drawn_pad(seat: usize, frame: usize, seed: usize) -> Pad {
@@ -52,6 +32,8 @@ struct Script {
 }
 
 impl Script {
+    /// Every frame played is saved, as GGRS does: a save may bring the core up to date (the PS1's sound), so a machine
+    /// that saves less is another one.
     fn play(&mut self, core: &mut Core, frame: usize, seed: usize, present: bool) -> Result<(), String> {
         self.pads.clear();
         self.pads.extend((0..self.players).map(|seat| drawn_pad(seat, frame, seed)));
@@ -70,8 +52,8 @@ fn depth_at(frame: usize) -> usize {
 /// states at the end of every correction. The core is left at the last frame.
 pub fn check(core: &mut Core, players: usize) -> Result<(), String> {
     let mut script = Script { pads: Vec::with_capacity(players), players, state: Vec::new() };
-    let mut start = Start::default();
-    start.save(core)?;
+    let mut start = Place::default();
+    start.keep(core).map_err(|e| e.to_string())?;
 
     let mut heard = Vec::with_capacity(FRAMES);
     for frame in 0..FRAMES {
@@ -79,16 +61,16 @@ pub fn check(core: &mut Core, players: usize) -> Result<(), String> {
         heard.push(state_checksum(&script.state));
     }
 
-    start.restore(core)?;
-    let mut from = Start::default();
+    start.go_back(core).map_err(|e| e.to_string())?;
+    let mut from = Place::default();
     let mut frame = 0;
     while frame < FRAMES {
         let depth = depth_at(frame).min(FRAMES - frame);
-        from.save(core)?;
+        from.keep(core).map_err(|e| e.to_string())?;
         for ahead in 0..depth {
             script.play(core, frame + ahead, GUESSED, true)?;
         }
-        from.restore(core)?;
+        from.go_back(core).map_err(|e| e.to_string())?;
         for ahead in 0..depth {
             script.play(core, frame + ahead, PLAYED, ahead + 1 == depth)?;
         }
@@ -96,7 +78,7 @@ pub fn check(core: &mut Core, players: usize) -> Result<(), String> {
         if state_checksum(&script.state) != heard[frame - 1] {
             // The straight run again up to here, for its bytes.
             let guessed = std::mem::take(&mut script.state);
-            start.restore(core)?;
+            start.go_back(core).map_err(|e| e.to_string())?;
             for frame in 0..frame {
                 script.play(core, frame, PLAYED, true)?;
             }

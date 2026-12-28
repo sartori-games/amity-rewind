@@ -79,8 +79,8 @@ struct Frontend {
     aspect: f32,
     /// Interleaved stereo samples produced since the last `take_audio`.
     audio: Vec<i16>,
-    /// Inside `restore`: the core is told the state is a rollback's.
-    restoring: bool,
+    /// Inside `save_for_rollback` or `restore`: the core is told the state is a rollback's.
+    rolling_back: bool,
 }
 
 thread_local! {
@@ -317,7 +317,7 @@ impl Core {
                 gpu: None,
                 aspect: DEFAULT_ASPECT,
                 audio: Vec::new(),
-                restoring: false,
+                rolling_back: false,
             })
         });
 
@@ -370,9 +370,10 @@ impl Core {
         });
     }
 
-    /// Emulates one frame. A frame replayed during a rollback skips drawing and sound.
-    pub fn run_frame(&mut self, present: bool) {
-        let flags = if present { lr::AV_ENABLE_VIDEO | lr::AV_ENABLE_AUDIO } else { 0 };
+    /// Emulates one frame, heard only when `heard`: not one replayed in a rollback, whose sound has played already. The
+    /// picture is always the newest frame's, since a game that draws every second frame may draw on the unheard one.
+    pub fn run_frame(&mut self, heard: bool) {
+        let flags = if heard { lr::AV_ENABLE_VIDEO | lr::AV_ENABLE_AUDIO } else { 0 };
         with_frontend(|f| f.av_enable = flags);
         // SAFETY: plain call into the loaded core, on the thread that owns the frontend state.
         unsafe { (self.api.run)() };
@@ -414,6 +415,15 @@ impl Core {
         }
     }
 
+    /// `save_state` for a state `restore` may put back soon: the core also keeps what it shows and leaves out of its
+    /// states, such as a picture drawn sharper than the console's (patches/pcsx_rearmed/0004).
+    pub fn save_for_rollback(&mut self, out: &mut Vec<u8>) -> Result<(), CoreError> {
+        with_frontend(|f| f.rolling_back = true);
+        let saved = self.save_state(out);
+        with_frontend(|f| f.rolling_back = false);
+        saved
+    }
+
     pub fn load_state(&mut self, state: &[u8]) -> Result<(), CoreError> {
         // SAFETY: the core only reads `state.len()` bytes.
         if unsafe { (self.api.unserialize)(state.as_ptr().cast(), state.len()) } {
@@ -426,9 +436,9 @@ impl Core {
     /// Puts the machine back exactly where it was when it saved `state` and its memory card held `card`. Unlike
     /// `load_state`, the game sees no sign of it: the core doesn't mark the card as one that may have changed.
     pub fn restore(&mut self, state: &[u8], card: &[u8]) -> Result<(), CoreError> {
-        with_frontend(|f| f.restoring = true);
+        with_frontend(|f| f.rolling_back = true);
         let loaded = self.load_state(state);
-        with_frontend(|f| f.restoring = false);
+        with_frontend(|f| f.rolling_back = false);
         loaded?;
         let ram = self.save_ram();
         // A core without a card in memory has nothing to put back; a card of another size is another console's.
@@ -568,7 +578,7 @@ unsafe extern "C" fn environment(cmd: c_uint, data: *mut c_void) -> bool {
         return answered;
     }
     on_core_thread(|f| match cmd {
-        lr::ENV_GET_SAVESTATE_CONTEXT if f.restoring => {
+        lr::ENV_GET_SAVESTATE_CONTEXT if f.rolling_back => {
             unsafe { *data.cast::<c_int>() = lr::SAVESTATE_CONTEXT_ROLLBACK };
             true
         }
@@ -706,14 +716,23 @@ unsafe extern "C" fn video_refresh(data: *const c_void, width: c_uint, height: c
     });
 }
 
+impl Frontend {
+    /// Queues what the frame running now sounds like. Not every core asks whether it is heard (PCSX-ReARMed doesn't).
+    fn hear(&mut self, samples: &[i16]) {
+        if self.av_enable & lr::AV_ENABLE_AUDIO != 0 {
+            self.audio.extend_from_slice(samples);
+        }
+    }
+}
+
 unsafe extern "C" fn audio_sample(left: i16, right: i16) {
-    on_core_thread(|f| f.audio.extend_from_slice(&[left, right]));
+    on_core_thread(|f| f.hear(&[left, right]));
 }
 
 unsafe extern "C" fn audio_sample_batch(data: *const i16, frames: usize) -> usize {
     on_core_thread(|f| {
         // SAFETY: the core hands `frames` interleaved stereo frames.
-        f.audio.extend_from_slice(unsafe { std::slice::from_raw_parts(data, frames * 2) });
+        f.hear(unsafe { std::slice::from_raw_parts(data, frames * 2) });
     });
     frames
 }

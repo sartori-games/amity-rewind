@@ -6,6 +6,7 @@
 use std::path::Path;
 use std::time::{Duration, Instant};
 
+use crate::ahead;
 use crate::consoles::{Console, Kind, Netcode, RewindSpec};
 use crate::core::Core;
 use crate::guesses;
@@ -208,6 +209,20 @@ pub fn run(console: &'static Console, bios: &Path, disc: &Path, frames: usize, w
     if let Some(path) = dump {
         std::fs::write(path, &state).map_err(|e| format!("writing {}: {e}", path.display()))?;
     }
+    // A rollback replays frames the players have heard already.
+    {
+        let mut sound = Vec::new();
+        core.take_audio(&mut sound);
+        core.run_frame(true);
+        core.take_audio(&mut sound);
+        let heard = sound.len();
+        core.run_frame(false);
+        core.take_audio(&mut sound);
+        println!("sound of a frame: {heard} samples, of one replayed: {}", sound.len());
+        if heard == 0 || !sound.is_empty() {
+            return Err("a replayed frame is heard again".into());
+        }
+    }
     // The pattern that broke 4-player matches: idle pads, then the first press arrives late, so
     // one machine runs the frame on a guess, loads, and runs it again; another runs it once.
     {
@@ -243,6 +258,7 @@ pub fn run(console: &'static Console, bios: &Path, disc: &Path, frames: usize, w
 
     if console.netcode == Netcode::Rollback {
         guesses::check(core, players)?;
+        ahead::check(core)?;
     }
 
     let mut deterministic = true;

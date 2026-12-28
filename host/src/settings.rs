@@ -5,7 +5,8 @@
 
 use std::collections::BTreeMap;
 
-use crate::consoles::{Console, Kind};
+use crate::ahead;
+use crate::consoles::{Console, Kind, Netcode};
 
 /// The player's choices, by setting: `{"resolution": "2x"}`.
 pub type Selection = BTreeMap<String, String>;
@@ -13,6 +14,9 @@ pub type Selection = BTreeMap<String, String>;
 /// The setting that keeps a console off the GPU, and the choice that does.
 const RENDERER: &str = "renderer";
 const RENDERER_SOFTWARE: &str = "software";
+
+/// The setting that runs a console ahead, by how many frames; anything else is none.
+const RUN_AHEAD: &str = "runAhead";
 
 /// Whose machine a setting changes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -57,6 +61,15 @@ pub struct Runs {
 /// Whether `selection` leaves the picture to the GPU, where there is one.
 pub fn wants_gpu(selection: &Selection) -> bool {
     selection.get(RENDERER).map(String::as_str) != Some(RENDERER_SOFTWARE)
+}
+
+/// How many frames `selection` runs `console` ahead when it plays as `kind`: only alone, and only one that saves and
+/// loads its state well inside a frame, as rollback needs too.
+pub fn run_ahead(console: &Console, kind: Kind, selection: &Selection) -> u32 {
+    if kind != Kind::Solo || console.netcode != Netcode::Rollback {
+        return 0;
+    }
+    selection.get(RUN_AHEAD).and_then(|frames| frames.parse().ok()).filter(|frames| *frames <= ahead::FRAMES_MAX).unwrap_or(0)
 }
 
 /// The core options `console` boots with: its own, those for how it runs, and the player's over them.
@@ -264,6 +277,18 @@ mod tests {
                 }
                 assert_eq!(running, booted(to), "{} {from:?} to {to:?}", console.id);
             }
+        }
+    }
+
+    #[test]
+    fn only_a_solo_console_that_can_roll_back_runs_ahead() {
+        let ps1 = console("ps1").expect("the PS1 is a console");
+        let two = select(&[("runAhead", "2")]);
+        assert_eq!(run_ahead(ps1, Kind::Solo, &two), 2);
+        assert_eq!(run_ahead(ps1, Kind::Native, &two), 0);
+        assert_eq!(run_ahead(ps2(), Kind::Solo, &two), 0);
+        for other in ["off", "-1", "3", "1000000"] {
+            assert_eq!(run_ahead(ps1, Kind::Solo, &select(&[("runAhead", other)])), 0, "{other}");
         }
     }
 

@@ -8,6 +8,7 @@ use std::panic::AssertUnwindSafe;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+use crate::ahead::RunAhead;
 use crate::consoles::{Console, Kind, CPU};
 use crate::core::MAX_PORTS;
 use crate::history::History;
@@ -87,6 +88,7 @@ struct Session {
     disc_id: Option<String>,
     /// Offline only, like everything below.
     speed: Speed,
+    ahead: RunAhead,
     /// The recent past, on consoles that keep one.
     history: Option<History>,
     /// Running backwards through `history`, silent.
@@ -212,7 +214,10 @@ impl<O: Outbox> Host<O> {
             }
             Command::Settings { settings } => {
                 let console = self.console;
-                self.with_session(|s| s.machine.core.set_options(settings::live_options(console, s.machine.runs, &settings)));
+                self.with_session(|s| {
+                    s.machine.core.set_options(settings::live_options(console, s.machine.runs, &settings));
+                    s.ahead.frames = settings::run_ahead(console, s.machine.runs.kind, &settings);
+                });
             }
             Command::Sound { volume, queue_ms } => {
                 let queue_ms = queue_ms.clamp(wire::SOUND_QUEUE_MIN_MS, wire::SOUND_QUEUE_MAX_MS);
@@ -416,6 +421,7 @@ impl<O: Outbox> Host<O> {
             aspect: None,
             disc_id: card,
             speed: Speed::NORMAL,
+            ahead: RunAhead::by(settings::run_ahead(self.console, kind, settings)),
             history: None,
             rewinding: false,
         });
@@ -644,7 +650,13 @@ fn play_offline(session: &mut Session, pads: &[Pad]) -> bool {
     let frame_time = Duration::from_secs_f64(1.0 / core.fps);
     for frame in 1..=frames {
         let started = Instant::now();
-        core.run_frame(frame == frames);
+        // Fast forward shows one frame in several: there is no answer to bring forward.
+        if frames > 1 {
+            core.run_frame(frame == frames);
+        } else if session.ahead.run_frame(core).is_err() {
+            // It just saved the state it can't load: left ahead of itself, it plays on from there.
+            session.ahead.frames = 0;
+        }
         if let Some(history) = &mut session.history
             && let Some(buffer) = history.frame_played(busy(started.elapsed(), frame_time))
             && core.save_state(buffer).is_ok()

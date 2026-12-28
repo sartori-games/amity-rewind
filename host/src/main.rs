@@ -9,6 +9,7 @@
 //! ```
 
 #[cfg(not(target_os = "emscripten"))]
+mod ahead;
 mod audio;
 mod bench;
 mod guesses;
@@ -25,6 +26,7 @@ mod netplay;
 #[cfg(not(target_os = "emscripten"))]
 mod pace;
 mod pad;
+mod place;
 mod priority;
 #[cfg(windows)]
 mod sample;
