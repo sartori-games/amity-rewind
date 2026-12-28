@@ -141,7 +141,7 @@ fn romver_label(romver: &[u8]) -> Option<String> {
 }
 
 /// Makes `system_dir` hold the player's BIOS, and only it, under the name the core looks for.
-/// A link, not a copy: the dump stays where the player keeps it.
+/// A link, not a copy, where the system lets us: the dump stays where the player keeps it.
 pub fn stage_bios(console: &Console, bios: &BiosMatch, dump: &Path, system_dir: &Path) -> io::Result<()> {
     if system_dir.exists() {
         std::fs::remove_dir_all(system_dir)?;
@@ -150,10 +150,11 @@ pub fn stage_bios(console: &Console, bios: &BiosMatch, dump: &Path, system_dir: 
     std::fs::create_dir_all(&dir)?;
     let target = dir.join(bios.file_name);
     #[cfg(unix)]
-    return std::os::unix::fs::symlink(dump, target);
-    // Symlinks need a privilege on Windows; a private copy (4 MiB at most) is the fallback.
-    #[cfg(windows)]
-    return std::fs::copy(dump, target).map(|_| ());
+    if std::os::unix::fs::symlink(dump, &target).is_ok() {
+        return Ok(());
+    }
+    // Symlinks need a privilege on Windows, for the browser's build run there by Node too: a private copy, 4 MiB at most.
+    std::fs::copy(dump, target).map(|_| ())
 }
 
 fn extension(path: &Path) -> String {

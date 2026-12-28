@@ -43,8 +43,8 @@ jobs:
       - run: scripts/build-core.sh ps1
       - run: scripts/build-core.sh ps2
       - run: scripts/package.sh ${{ matrix.target }}
-      # The packaged helper finds the Mac's GPU through the MoltenVK beside it.
-      - if: runner.os == 'macOS'
+      # The packaged helper finds the Mac's GPU through the MoltenVK beside it. The Intel runner has none.
+      - if: matrix.target == 'darwin-arm64'
         run: dist/${{ matrix.target }}/host gpu
       - uses: actions/upload-artifact@v4
         with:

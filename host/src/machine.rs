@@ -48,7 +48,7 @@ fn core_library(console: &Console) -> Result<PathBuf, String> {
 
 #[cfg(not(target_os = "emscripten"))]
 fn gpu_name() -> Option<String> {
-    crate::gpu::adapter_name()
+    crate::gpu::ask_adapter_name()
 }
 
 /// The browser's helper runs in a Worker without WebGPU: its cores draw in memory.

@@ -6,7 +6,7 @@
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-use crate::consoles::{Console, Kind, RewindSpec};
+use crate::consoles::{Console, Kind, Netcode, RewindSpec};
 use crate::core::Core;
 use crate::guesses;
 use crate::history::History;
@@ -20,6 +20,8 @@ pub const DEFAULT_PLAYERS: usize = 2;
 pub const DEFAULT_WARMUP_FRAMES: usize = 600;
 /// How far the determinism check replays: longer than any rollback window we would allow.
 const REPLAY_FRAMES: usize = 120;
+/// The script those frames play, the same in every run compared.
+const REPLAY_SEED: usize = 5;
 /// How long the third run plays elsewhere before loading: a few seconds of a different game.
 const WANDER_FRAMES: usize = 211;
 /// Frames played into the history before rewinding through it: ten seconds.
@@ -192,7 +194,7 @@ pub fn run(console: &'static Console, bios: &Path, disc: &Path, frames: usize, w
             core.restore(&start, &card).map_err(|e| e.to_string())?;
         }
         for frame in 0..REPLAY_FRAMES {
-            scripted_pads(&mut pads, players, frame, 5);
+            scripted_pads(&mut pads, players, frame, REPLAY_SEED);
             core.set_pads(&pads);
             core.run_frame(true);
             core.save_state(&mut state).map_err(|e| e.to_string())?;
@@ -239,7 +241,9 @@ pub fn run(console: &'static Console, bios: &Path, disc: &Path, frames: usize, w
         }
     }
 
-    guesses::check(core, players)?;
+    if console.netcode == Netcode::Rollback {
+        guesses::check(core, players)?;
+    }
 
     let mut deterministic = true;
     for (run, name) in [(1, "replay from the saving point"), (2, "load from elsewhere")] {
@@ -252,9 +256,39 @@ pub fn run(console: &'static Console, bios: &Path, disc: &Path, frames: usize, w
         }
     }
     let _ = std::fs::remove_dir_all(&work_dir);
-    if deterministic {
-        Ok(())
-    } else {
-        Err("the core is not deterministic under replay".into())
+    if !deterministic {
+        return Err("the core is not deterministic under replay".into());
     }
+    drop(machine);
+    join_midway(Boot { console, bios, disc, players, clock: crate::machine::FIXED_CLOCK, kind, settings, work_dir: &work_dir }, &start, &card, &runs[0])
+}
+
+/// A console that just started takes the state `start` and must go on as the one that saved it did (`straight`, its
+/// state after each frame): somebody joins a match under way. What the state leaves out is at its power-on value here,
+/// where the runs above only ever load into a machine that has played.
+fn join_midway(boot: Boot<'_>, start: &[u8], card: &[u8], straight: &[u128]) -> Result<(), String> {
+    let (players, work_dir) = (boot.players, boot.work_dir);
+    let mut machine = Machine::boot(boot)?;
+    let core = &mut machine.core;
+    core.restore(start, card).map_err(|e| e.to_string())?;
+    let mut pads = Vec::with_capacity(players);
+    let mut state = Vec::new();
+    let mut parted = None;
+    for (frame, wanted) in straight.iter().enumerate() {
+        scripted_pads(&mut pads, players, frame, REPLAY_SEED);
+        core.set_pads(&pads);
+        core.run_frame(true);
+        core.save_state(&mut state).map_err(|e| e.to_string())?;
+        if state_checksum(&state) != *wanted {
+            parted = Some(frame);
+            break;
+        }
+    }
+    drop(machine);
+    let _ = std::fs::remove_dir_all(work_dir);
+    match parted {
+        None => println!("a console that just started, from the state, {} frames: same states", straight.len()),
+        Some(frame) => return Err(format!("a console that just started goes on from the state as another machine, at frame {frame}")),
+    }
+    Ok(())
 }

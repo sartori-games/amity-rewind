@@ -76,8 +76,7 @@ build node "${node[@]}"
 cat >"$out/node/rewind-host" <<WRAPPER
 #!/usr/bin/env node
 // The browser's rewind-host as a command line: \`rewind-host trace ...\` as the desktop's binary takes it.
-import { dirname, join } from 'node:path'
-const { default: createRewindHost } = await import(join(dirname(import.meta.filename), '$module'))
+const { default: createRewindHost } = await import(new URL('$module', import.meta.url).href)
 const host = await createRewindHost()
 // main's status, or the one it gave exit(); the core's threads would keep Node running otherwise.
 process.exit(host.callMain(process.argv.slice(2)))

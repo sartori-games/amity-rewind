@@ -10,7 +10,9 @@
 
 use std::cell::{Cell, RefCell};
 use std::ffi::{c_char, c_uint, c_void};
+use std::process::{Command, Stdio};
 use std::sync::{Condvar, Mutex};
+use std::time::{Duration, Instant};
 
 use ash::vk;
 use ash::vk::Handle;
@@ -191,6 +193,42 @@ fn load_vulkan() -> Result<ash::Entry, ash::LoadingError> {
     }
     // SAFETY: as above.
     unsafe { ash::Entry::load() }
+}
+
+/// How long a driver may take to name its GPU before the console starts without it.
+const ASK_WAIT: Duration = Duration::from_secs(5);
+/// How often the asking process is looked at.
+const ASK_POLL: Duration = Duration::from_millis(5);
+
+/// winbase.h.
+#[cfg(windows)]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+/// `adapter_name`, asked by another process of this program (`rewind-host gpu`): a driver that crashes or hangs, as
+/// MoltenVK does on a Mac without Metal, takes that one with it, and the console draws on the processor.
+pub fn ask_adapter_name() -> Option<String> {
+    let mut command = Command::new(std::env::current_exe().ok()?);
+    command.arg("gpu").stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null());
+    // Without it Windows opens a console window over the game for as long as the question takes.
+    #[cfg(windows)]
+    std::os::windows::process::CommandExt::creation_flags(&mut command, CREATE_NO_WINDOW);
+    let mut asking = command.spawn().inspect_err(|e| eprintln!("asking for the GPU: {e}")).ok()?;
+    let deadline = Instant::now() + ASK_WAIT;
+    while asking.try_wait().ok()?.is_none() {
+        if Instant::now() > deadline {
+            eprintln!("the GPU's driver doesn't answer: the processor draws");
+            // Already gone is as good as killed.
+            let _ = asking.kill();
+            break;
+        }
+        std::thread::sleep(ASK_POLL);
+    }
+    let answer = asking.wait_with_output().ok()?;
+    if !answer.status.success() {
+        eprintln!("no GPU to draw on ({}): the processor draws", answer.status);
+        return None;
+    }
+    Some(String::from_utf8_lossy(&answer.stdout).trim().to_owned()).filter(|name| !name.is_empty())
 }
 
 /// What this computer's best GPU is called; none when no Vulkan driver runs on one.

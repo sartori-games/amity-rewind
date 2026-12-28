@@ -9,6 +9,8 @@ apart from one that hadn't:
 - Loading marks both memory cards as new, which the next poll shows the game. That stays for a player's own saves,
   where the card may really have changed since; a rollback (the frontend says which through GET_SAVESTATE_CONTEXT) gets
   the marks the state had, and the frontend puts the cards' contents back with it.
+- A console that had just started took the multitap in the state for one just plugged in, and unplugged every pad for a
+  while: whoever joined a match of three or more half-way parted from it at the first frame.
 - The sound chip: loading played the sound up to the state's time with half of the machine that was running; a voice
   about to start or run dry was forgotten; the CD's samples were resampled again instead of kept; and a reverb area the
   game had just moved was taken on too early, which left the cursor elsewhere.
@@ -101,6 +103,25 @@ index c88abf7f..cbeb54e6 100644
  int SaveState(const char *file);
  int LoadState(const char *file);
  int CheckState(const char *file);
+diff --git a/libpcsxcore/pad.c b/libpcsxcore/pad.c
+index 9fe89e24..797ced11 100644
+--- a/libpcsxcore/pad.c
++++ b/libpcsxcore/pad.c
+@@ -599,10 +599,11 @@ int padFreeze(void *f, int Mode)
+ 				SaveFuncs.seek(f, g.pads[i].saveSize - sizeof(g.pads[i]),
+ 						SEEK_CUR);
+ 			// controllerType 0 also means this pad slot was never
+-			// polled, not an actual type change
+-			if (controllerType && g.pads[i].controllerType)
++			// polled, not an actual type change; nor was its multitap
++			if (controllerType && g.pads[i].controllerType) {
+ 				changed |= controllerType != g.pads[i].controllerType;
+-			changed |= portMultitap != g.pads[i].portMultitap;
++				changed |= portMultitap != g.pads[i].portMultitap;
++			}
+ 		}
+ 	}
+ 	if (changed)
 diff --git a/libpcsxcore/psxcounters.c b/libpcsxcore/psxcounters.c
 index 08c7e6ed..1e7d7f11 100644
 --- a/libpcsxcore/psxcounters.c
