@@ -8,15 +8,15 @@
 //! rewind-host identify --console ps1 --bios <file> | --disc <file>
 //! ```
 
-#[cfg(not(target_os = "emscripten"))]
 mod ahead;
+#[cfg(not(target_os = "emscripten"))]
 mod audio;
 mod bench;
-mod guesses;
 mod consoles;
 mod core;
 #[cfg(not(target_os = "emscripten"))]
 mod gpu;
+mod guesses;
 mod history;
 mod host;
 mod libretro;
