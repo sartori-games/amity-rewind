@@ -4,7 +4,7 @@ name: build
 
 on:
   push:
-    branches: [main]
+    branches: [main, "feat/**"]
     tags: ["v*"]
   pull_request:
 
@@ -15,7 +15,7 @@ jobs:
       matrix:
         include:
           - { os: macos-14, target: darwin-arm64 }
-          - { os: macos-13, target: darwin-x64 }
+          - { os: macos-15-intel, target: darwin-x64 }
           - { os: ubuntu-22.04, target: linux-x64 }
           - { os: windows-2022, target: win32-x64 }
     runs-on: ${{ matrix.os }}
@@ -30,7 +30,7 @@ jobs:
         uses: msys2/setup-msys2@v2
         with:
           msystem: MINGW64
-          install: make mingw-w64-x86_64-gcc
+          install: make mingw-w64-x86_64-gcc mingw-w64-x86_64-cmake mingw-w64-x86_64-ninja
       - if: runner.os == 'Windows'
         run: |
           echo "${{ steps.msys2.outputs.msys2-location }}\mingw64\bin" >> "$GITHUB_PATH"
@@ -41,6 +41,7 @@ jobs:
       - run: cargo test --release --manifest-path host/Cargo.toml
       - run: cargo build --release --manifest-path host/Cargo.toml
       - run: scripts/build-core.sh ps1
+      - run: scripts/build-core.sh ps2
       - run: scripts/package.sh ${{ matrix.target }}
       - uses: actions/upload-artifact@v4
         with:
@@ -61,4 +62,5 @@ jobs:
       - run: cd dist && sha256sum *.tar.gz > SHA256SUMS
       - env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release create "$GITHUB_REF_NAME" dist/* --repo "$GITHUB_REPOSITORY" --title "$GITHUB_REF_NAME" --notes "Rewind helper $GITHUB_REF_NAME for darwin-arm64, darwin-x64, linux-x64 and win32-x64. Source: this tag plus PCSX-ReARMed at the commit pinned in scripts/build-core.sh, with patches/pcsx_rearmed applied (GPL-2.0-or-later)."
+        run: >-
+          gh release create "$GITHUB_REF_NAME" dist/* --repo "$GITHUB_REPOSITORY" --title "$GITHUB_REF_NAME" --notes "Rewind helper $GITHUB_REF_NAME for darwin-arm64, darwin-x64, linux-x64 and win32-x64. Source: this tag plus PCSX-ReARMed and LRPS2 at the commits pinned in scripts/build-core.sh, with patches/ applied."

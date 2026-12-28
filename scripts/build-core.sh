@@ -45,11 +45,12 @@ case "$target:$(uname -s)" in win32-x64:Darwin|win32-x64:Linux) mingw_cross=1 ;;
 # The oldest macOS Amity's desktop app runs on.
 export MACOSX_DEPLOYMENT_TARGET=11.0
 if [ "$console" = ps2 ]; then
-  # LRPS2 builds with CMake. Only the software renderer is used (consoles.rs), so no GPU API is compiled in.
+  # LRPS2 builds with CMake. Two renderers are compiled in: the software one, which every online machine
+  # runs, and Vulkan's for a solo one (consoles.rs; on a Mac it needs libMoltenVK.dylib next to rewind-host).
   # No fused multiply-add the source didn't write: the GS and IPU are built once per x86 ISA tier, a peer
   # runs the tier its CPU has, and a contracted FMA would round differently from the plain tier.
   cflags="-ffp-contract=off${REWIND_LAB:+ -DREWIND_LAB}"
-  cmake_args=(-DCMAKE_BUILD_TYPE=Release -DLIBRETRO=ON -DUSE_VULKAN=OFF -DUSE_OPENGL=OFF
+  cmake_args=(-DCMAKE_BUILD_TYPE=Release -DLIBRETRO=ON -DUSE_VULKAN=ON -DUSE_OPENGL=OFF
     "-DCMAKE_C_FLAGS=$cflags" "-DCMAKE_CXX_FLAGS=$cflags")
   # LTO over the emulator's own sources on Apple (upstream's subset; patches/ps2/0016 makes it link on arm64):
   # 3 % fewer instructions on the interpreter every online machine runs and 8 % fewer on the recompilers, GTA LCS
@@ -62,7 +63,7 @@ if [ "$console" = ps2 ]; then
     linux-x64) lib=pcsx2_libretro.so ;;
     # The interpreters and the C rasterizer only, SIMD through emscripten's SSE headers, threads on
     # (patches/ps2/0011): a static archive build-web.sh links into the browser's rewind-host.
-    web) lib=pcsx2_libretro.a ;;
+    web) cmake_args+=(-DUSE_VULKAN=OFF); lib=pcsx2_libretro.a ;;
     win32-x64)
       lib=pcsx2_libretro.dll
       if [ -n "$mingw_cross" ]; then

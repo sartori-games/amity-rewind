@@ -173,10 +173,27 @@ pub struct Gpu {
     _entry: ash::Entry,
 }
 
+/// The file that gives a Mac Vulkan over Metal, where the player's build carries it: next to this binary.
+#[cfg(target_os = "macos")]
+const MOLTENVK: &str = "libMoltenVK.dylib";
+
+/// This computer's Vulkan: the system's loader, or on a Mac, which has none of its own, the MoltenVK shipped with us.
+fn load_vulkan() -> Result<ash::Entry, ash::LoadingError> {
+    // SAFETY: loading Vulkan runs its initialiser and nothing of ours.
+    let system = unsafe { ash::Entry::load() };
+    #[cfg(target_os = "macos")]
+    if system.is_err()
+        && let Ok(exe) = std::env::current_exe()
+    {
+        // SAFETY: as above, for the library of our own build.
+        return unsafe { ash::Entry::load_from(exe.with_file_name(MOLTENVK)) };
+    }
+    system
+}
+
 /// What this computer's best GPU is called; none when no Vulkan driver runs on one.
 pub fn adapter_name() -> Option<String> {
-    // SAFETY: loading the system's Vulkan loader runs its initialiser and nothing of ours.
-    let entry = unsafe { ash::Entry::load() }.ok()?;
+    let entry = load_vulkan().ok()?;
     let app = vk::ApplicationInfo::default().api_version(vk::API_VERSION_1_1);
     let info = vk::InstanceCreateInfo::default().application_info(&app);
     // SAFETY: the structs outlive the calls, and the instance is destroyed before the loader closes.
@@ -224,8 +241,7 @@ unsafe extern "C" fn create_device(gpu: vk::PhysicalDevice, opaque: *mut c_void,
 impl Gpu {
     /// Makes the instance and the device as the core's `negotiation` asks, ready for its `context_reset`.
     pub fn open(negotiation: &Negotiation) -> Result<Gpu, String> {
-        // SAFETY: loading the system's Vulkan loader runs its initialiser and nothing of ours.
-        let entry = unsafe { ash::Entry::load() }.map_err(|e| format!("Vulkan: {e}"))?;
+        let entry = load_vulkan().map_err(|e| format!("Vulkan: {e}"))?;
         let get_instance_proc_addr = entry.static_fn().get_instance_proc_addr;
         // SAFETY: the calls below follow libretro_vulkan.h: version 2's functions are only read from a version 2
         // interface, the wrappers' opaque pointers outlive the calls they are passed to, and every handle is checked.
