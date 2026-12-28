@@ -28,6 +28,8 @@ const MAX_LAG_FRAMES: u32 = 3;
 /// A frame held for a peer's pad is tried again this soon, not a whole frame later: in lockstep
 /// every pad that lands just after a tick would otherwise cost a frame, halving the frame rate.
 const STALL_RETRY: Duration = Duration::from_millis(1);
+/// The longest this process stays on after its last frame to be heard.
+const LAST_WORDS_WAIT: Duration = Duration::from_secs(1);
 /// How often a picture still being drawn on the GPU is asked for.
 const PICTURE_POLL: Duration = Duration::from_micros(300);
 
@@ -58,8 +60,27 @@ impl SocketOut {
             Ok(()) => {}
             // Non-blocking socket: tungstenite keeps the frame and finishes it on the next flush.
             Err(tungstenite::Error::Io(e)) if e.kind() == std::io::ErrorKind::WouldBlock => {}
-            Err(_) => self.alive = false,
+            Err(e) => self.lost(&e),
         }
+    }
+
+    /// Closes the connection as WebSocket has it, once the window took what is still queued (`stopped` among it) and
+    /// answered, or LAST_WORDS_WAIT passed. Leaving with the window's packets unread would reset the connection
+    /// instead, and lose what is on its way.
+    fn say_the_last(&mut self) {
+        let stream = self.socket.get_ref();
+        let blocking = stream.set_nonblocking(false).and(stream.set_write_timeout(Some(LAST_WORDS_WAIT))).and(stream.set_read_timeout(Some(LAST_WORDS_WAIT)));
+        if !self.alive || blocking.is_err() || self.socket.close(None).is_err() {
+            return;
+        }
+        let deadline = Instant::now() + LAST_WORDS_WAIT;
+        while Instant::now() < deadline && self.socket.read().is_ok() {}
+    }
+
+    /// The socket failed: this process ends, saying why, since nobody is left to be told.
+    fn lost(&mut self, e: &tungstenite::Error) {
+        eprintln!("the window's socket failed: {e}");
+        self.alive = false;
     }
 
     fn flush(&mut self) {
@@ -103,7 +124,7 @@ fn drain_socket(host: &mut Host<SocketOut>) {
             Ok(Message::Close(_)) => host.out.alive = false,
             Ok(_) => {}
             Err(tungstenite::Error::Io(e)) if e.kind() == std::io::ErrorKind::WouldBlock => break,
-            Err(_) => host.out.alive = false,
+            Err(e) => host.out.lost(&e),
         }
         if !host.open || !host.out.alive {
             break;
@@ -144,7 +165,7 @@ fn serve(mut host: Host<SocketOut>) {
         wait_for_frame(&mut host, deadline);
     }
     host.flush_card(true);
-    host.out.flush();
+    host.out.say_the_last();
 }
 
 /// Waits for the next frame's `deadline`, sending the picture still on the GPU as soon as it is back.

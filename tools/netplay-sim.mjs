@@ -21,7 +21,7 @@
 import { spawn } from 'node:child_process'
 import { Worker } from 'node:worker_threads'
 import { randomBytes } from 'node:crypto'
-import { existsSync, mkdtempSync } from 'node:fs'
+import { existsSync, mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
@@ -97,9 +97,17 @@ function receive(host, data) {
   }
 }
 
+/// The match is over: an emulator that ends from here on was told to.
+let ended = false
+
 function startHost(seat) {
   const token = randomBytes(16).toString('hex')
   const child = spawn(opt.host, ['serve', '--token', token, opt.console], { stdio: ['pipe', 'pipe', 'inherit'] })
+  child.once('exit', (code, signal) => {
+    if (ended) return
+    console.error(`seat ${seat}: its emulator ended mid-match (${signal ?? `code ${code}`})`)
+    process.exit(1)
+  })
   return new Promise((done, fail) => {
     child.once('error', fail)
     child.stdout.once('data', (chunk) => {
@@ -196,9 +204,11 @@ play(restartKind, true)
 await new Promise((done) => setTimeout(done, (seconds * 1000) / 2))
 
 clearInterval(padTimer)
+ended = true
 for (const host of hosts) send(host, { type: 'stop' })
 await Promise.all(hosts.map((host) => nextEvent(host, 'stopped')))
 for (const host of hosts) host.child.kill()
+rmSync(process.env.REWIND_DATA_DIR, { recursive: true, force: true, maxRetries: 5 })
 
 for (const { seat, web } of hosts) {
   const series = stats[seat]
