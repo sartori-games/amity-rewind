@@ -17,6 +17,7 @@ use crate::netplay::{NetEvent, Netplay, Roster, Stall};
 use crate::pad::Pad;
 use crate::savefile;
 use crate::store;
+use crate::settings::{self, Selection};
 use crate::wire::{self, Command, Event, Inbound, SlotInfo};
 
 /// How often the window hears the session's numbers.
@@ -30,6 +31,8 @@ pub trait Outbox {
     fn binary(&mut self, bytes: Vec<u8>);
     /// Interleaved stereo samples the core made this frame, at `rate` Hz.
     fn sound(&mut self, samples: &[i16], rate: f64);
+    /// Plays from here on at `volume` (0 to 1), `queue_s` of sound behind the console.
+    fn set_sound(&mut self, volume: f32, queue_s: f64);
 }
 
 enum Mode {
@@ -67,6 +70,8 @@ struct Session {
     card_written: Vec<u8>,
     /// A peer's machine state waiting for the next `play { fromState }`.
     pending_state: Option<wire::MachineState>,
+    /// The shape the window last heard; none before the first picture.
+    aspect: Option<f32>,
     /// The disc's identity the card and slots are named for; none for a guest.
     disc_id: Option<String>,
     /// Booted on the console's solo options: its machine is this computer's alone, so it never plays
@@ -186,8 +191,17 @@ impl<O: Outbox> Host<O> {
                 }
             }
             Command::Identify { id, .. } => self.error(Some(id), "identify takes exactly one of bios or disc"),
-            Command::Boot { bios, disc, players, card, clock, solo } => {
-                self.boot(&bios, &disc, players, card, clock, solo.unwrap_or(false))
+            Command::Boot { bios, disc, players, card, clock, solo, settings } => {
+                self.boot(&bios, &disc, players, card, clock, solo.unwrap_or(false), &settings)
+            }
+            Command::Settings { settings } => {
+                let console = self.console;
+                self.with_session(|s| s.machine.core.set_options(settings::live_options(console, s.machine.runs, &settings)));
+            }
+            Command::Sound { volume, queue_ms } => {
+                let queue_ms = queue_ms.clamp(wire::SOUND_QUEUE_MIN_MS, wire::SOUND_QUEUE_MAX_MS);
+                // `clamp` lets a NaN through; `max` takes the number.
+                self.out.set_sound(volume.max(0.0).min(1.0), f64::from(queue_ms) / 1000.0);
             }
             Command::Play { match_id, players, local, online, input_delay, from_state } => {
                 self.play(Roster { match_id, players, local, input_delay, fps: 0, netcode: self.console.netcode }, online, from_state)
@@ -336,7 +350,7 @@ impl<O: Outbox> Host<O> {
         write_atomically(&store::card(disc)?, &file).map_err(|e| e.to_string())
     }
 
-    fn boot(&mut self, bios: &str, disc: &str, players: usize, card: Option<String>, clock: Option<u64>, solo: bool) {
+    fn boot(&mut self, bios: &str, disc: &str, players: usize, card: Option<String>, clock: Option<u64>, solo: bool, settings: &Selection) {
         // Booting twice would load a second core into this process; the window starts a new host instead.
         if self.session.is_some() {
             return self.error(None, "already booted");
@@ -348,6 +362,7 @@ impl<O: Outbox> Host<O> {
             players,
             clock: clock.unwrap_or_else(unix_now),
             solo,
+            settings,
             work_dir: &self.work_dir,
         });
         let mut machine = match booted {
@@ -371,7 +386,7 @@ impl<O: Outbox> Host<O> {
             card_written = ram.to_vec();
         }
         let fps = machine.core.fps;
-        let booted = Event::Booted { bios: &machine.bios_label, fps, rewind: self.console.rewind.is_some() };
+        let booted = Event::Booted { bios: &machine.bios_label, fps, rewind: self.console.rewind.is_some(), gpu: machine.gpu.as_deref() };
         self.send_event(&booted);
         self.session = Some(Session {
             machine,
@@ -380,6 +395,7 @@ impl<O: Outbox> Host<O> {
             card_path,
             card_written,
             pending_state: None,
+            aspect: None,
             disc_id: card,
             solo,
             speed: Speed::NORMAL,
@@ -525,8 +541,12 @@ impl<O: Outbox> Host<O> {
             (p.serial != self.last_picture && p.width > 0)
                 .then(|| (p.serial, wire::picture_message(p.width, p.height, wire::pixel_format_byte(p.format), &p.pixels)))
         });
+        let aspect = core.aspect();
         if let Some((serial, message)) = picture {
             self.last_picture = serial;
+            if session.aspect.replace(aspect) != Some(aspect) {
+                self.send_event(&Event::Aspect { ratio: aspect });
+            }
             self.out.binary(message);
         }
         coming

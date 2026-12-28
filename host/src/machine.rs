@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use crate::consoles::Console;
 use crate::core::{Core, CoreSetup};
 use crate::media;
+use crate::settings::{self, Runs, Selection};
 
 /// The clock the bench and the trace boot with, so runs on two machines or two days compare:
 /// 2026-01-01 00:00:00 UTC.
@@ -18,6 +19,9 @@ pub struct Machine {
     pub core: Core,
     /// Shown to the player: which BIOS dump was recognised.
     pub bios_label: String,
+    pub runs: Runs,
+    /// The GPU that draws the picture; none when the core draws in memory.
+    pub gpu: Option<String>,
 }
 
 pub struct Boot<'a> {
@@ -29,6 +33,8 @@ pub struct Boot<'a> {
     pub clock: u64,
     /// A machine that never plays with another: it boots on the console's `solo_options`.
     pub solo: bool,
+    /// What the player chose; the console's defaults where they chose nothing.
+    pub settings: &'a Selection,
     /// Private scratch directory for this process (the BIOS link, the core's save directory).
     pub work_dir: &'a Path,
 }
@@ -39,6 +45,17 @@ fn core_library(console: &Console) -> Result<PathBuf, String> {
     let exe = std::env::current_exe().map_err(|e| format!("locating rewind-host: {e}"))?;
     let dir = exe.parent().ok_or("rewind-host has no parent directory")?;
     Ok(dir.join(format!("{}.{}", console.core_stem, std::env::consts::DLL_EXTENSION)))
+}
+
+#[cfg(not(target_os = "emscripten"))]
+fn gpu_name() -> Option<String> {
+    crate::gpu::adapter_name()
+}
+
+/// The browser's helper runs in a Worker without WebGPU: its cores draw in memory.
+#[cfg(target_os = "emscripten")]
+fn gpu_name() -> Option<String> {
+    None
 }
 
 /// The web build carries one core, linked in (`build.rs`): any other console is refused here,
@@ -69,14 +86,9 @@ impl Machine {
         media::stage_bios(console, &bios, boot.bios, &system_dir).map_err(|e| format!("staging the BIOS: {e}"))?;
         std::fs::create_dir_all(&save_dir).map_err(|e| format!("creating {}: {e}", save_dir.display()))?;
 
-        let mut options: Vec<(String, String)> =
-            console.options.iter().map(|(k, v)| ((*k).to_owned(), (*v).to_owned())).collect();
-        if boot.solo {
-            for (key, value) in console.solo_options {
-                options.retain(|(k, _)| k != key);
-                options.push(((*key).to_owned(), (*value).to_owned()));
-            }
-        }
+        let gpu = if boot.solo && !console.gpu_options.is_empty() && settings::wants_gpu(boot.settings) { gpu_name() } else { None };
+        let runs = Runs { solo: boot.solo, gpu: gpu.is_some() };
+        let mut options = settings::core_options(console, runs, boot.settings);
         if let Some(key) = console.bios_option {
             options.push((key.to_owned(), bios.file_name.to_owned()));
         }
@@ -107,7 +119,7 @@ impl Machine {
         let mut state = Vec::new();
         core.save_state(&mut state).map_err(|e| e.to_string())?;
         core.load_state(&state).map_err(|e| e.to_string())?;
-        Ok(Machine { core, bios_label: bios.label })
+        Ok(Machine { core, bios_label: bios.label, runs, gpu })
     }
 }
 

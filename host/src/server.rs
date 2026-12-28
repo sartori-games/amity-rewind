@@ -13,7 +13,7 @@ use tungstenite::handshake::server::{ErrorResponse, Request, Response};
 use tungstenite::http::StatusCode;
 use tungstenite::{Message, WebSocket};
 
-use crate::audio::AudioOut;
+use crate::audio::{AudioOut, DEFAULT_QUEUE_S};
 use crate::consoles::Console;
 use crate::host::{Host, Outbox};
 
@@ -80,6 +80,17 @@ impl Outbox for SocketOut {
     fn sound(&mut self, samples: &[i16], rate: f64) {
         if let Some(audio) = &mut self.audio {
             audio.push(samples, rate);
+        }
+    }
+
+    fn set_sound(&mut self, volume: f32, queue_s: f64) {
+        // The queue is the stream's from its start; another length takes another stream.
+        if self.audio.as_ref().is_some_and(|a| a.queue_s() != queue_s) {
+            self.audio = None;
+            self.audio = AudioOut::open(queue_s);
+        }
+        if let Some(audio) = &mut self.audio {
+            audio.set_volume(volume);
         }
     }
 }
@@ -181,7 +192,7 @@ pub fn run(console: &'static Console, token: &str) -> Result<(), String> {
     socket.get_ref().set_nonblocking(true).map_err(|e| e.to_string())?;
 
     let work_dir = std::env::temp_dir().join(format!("rewind-host-{}", std::process::id()));
-    let out = SocketOut { socket, audio: AudioOut::open(), alive: true };
+    let out = SocketOut { socket, audio: AudioOut::open(DEFAULT_QUEUE_S), alive: true };
     serve(Host::new(out, console, work_dir.clone()));
     // Best effort: the directory holds only a link to the BIOS and an empty save folder.
     let _ = std::fs::remove_dir_all(work_dir);

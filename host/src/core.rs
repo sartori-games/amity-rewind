@@ -51,11 +51,15 @@ pub struct Picture {
     pub serial: u64,
 }
 
-/// What the core may ask from any thread; fixed from `Core::open` until the core is dropped.
+/// What the core may ask from any thread, from `Core::open` until the core is dropped.
 struct Settings {
     system_dir: CString,
     save_dir: CString,
     options: Vec<(CString, CString)>,
+    /// Values `Core::set_options` replaced: the core may still hold their pointers.
+    replaced: Vec<CString>,
+    /// The options changed since the core last asked.
+    changed: bool,
 }
 
 static SETTINGS: RwLock<Option<Settings>> = RwLock::new(None);
@@ -300,7 +304,7 @@ impl Core {
             .map(|(k, v)| (CString::new(k).expect("option key"), CString::new(v).expect("option value")))
             .collect();
         *SETTINGS.write().expect("settings lock") =
-            Some(Settings { system_dir: c_path(setup.system_dir), save_dir: c_path(setup.save_dir), options });
+            Some(Settings { system_dir: c_path(setup.system_dir), save_dir: c_path(setup.save_dir), options, replaced: Vec::new(), changed: false });
         FRONTEND.with(|cell| {
             *cell.borrow_mut() = Some(Frontend {
                 pixel_format: PixelFormat::Rgb1555,
@@ -372,6 +376,21 @@ impl Core {
         with_frontend(|f| f.av_enable = flags);
         // SAFETY: plain call into the loaded core, on the thread that owns the frontend state.
         unsafe { (self.api.run)() };
+    }
+
+    /// Changes options the core reads while it runs; it takes them on at its next frame.
+    pub fn set_options(&mut self, options: Vec<(String, String)>) {
+        let mut settings = SETTINGS.write().expect("settings lock");
+        let Some(s) = settings.as_mut() else { return };
+        for (key, value) in options {
+            let (key, value) = (CString::new(key).expect("option key"), CString::new(value).expect("option value"));
+            match s.options.iter_mut().find(|(k, _)| *k == key) {
+                Some((_, old)) if *old == value => continue,
+                Some((_, old)) => s.replaced.push(std::mem::replace(old, value)),
+                None => s.options.push((key, value)),
+            }
+            s.changed = true;
+        }
     }
 
     pub fn reset(&mut self) {
@@ -608,6 +627,13 @@ unsafe extern "C" fn environment(cmd: c_uint, data: *mut c_void) -> bool {
 
 /// The commands answered from the fixed settings, on any thread; None for every other command.
 unsafe fn shared_setting(cmd: c_uint, data: *mut c_void) -> Option<bool> {
+    if cmd == lr::ENV_GET_VARIABLE_UPDATE {
+        // Taken only when there is a change: the core asks every frame, and its threads read the options meanwhile.
+        let changed = SETTINGS.read().ok()?.as_ref()?.changed && std::mem::take(&mut SETTINGS.write().ok()?.as_mut()?.changed);
+        // SAFETY: the core passes a `bool *`.
+        unsafe { *data.cast::<bool>() = changed };
+        return Some(true);
+    }
     let settings = SETTINGS.read().ok()?;
     let s = settings.as_ref()?;
     Some(match cmd {
@@ -634,18 +660,13 @@ unsafe fn shared_setting(cmd: c_uint, data: *mut c_void) -> Option<bool> {
                 }
             }
         }
-        lr::ENV_GET_VARIABLE_UPDATE => {
-            // Options are fixed for the process's life: the core never has to re-read them.
-            unsafe { *data.cast::<bool>() = false };
-            true
-        }
         lr::ENV_GET_CAN_DUPE | lr::ENV_GET_INPUT_BITMASKS => {
             if !data.is_null() {
                 unsafe { *data.cast::<bool>() = true };
             }
             true
         }
-        // Version 0: the core registers its options with SET_VARIABLES, which we ignore (ours are fixed).
+        // Version 0: the core registers its options with SET_VARIABLES, which we ignore (ours are settings.rs's).
         lr::ENV_GET_CORE_OPTIONS_VERSION => {
             unsafe { *data.cast::<c_uint>() = 0 };
             true

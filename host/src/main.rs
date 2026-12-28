@@ -30,6 +30,7 @@ mod sample;
 mod savefile;
 #[cfg(not(target_os = "emscripten"))]
 mod server;
+mod settings;
 mod store;
 #[cfg(not(target_os = "emscripten"))]
 mod stretch;
@@ -89,13 +90,17 @@ impl Args {
         }
     }
 
-    /// `--options key=value,key=value`: core options changed for one run.
-    fn options(&self) -> Result<Vec<(String, String)>, String> {
-        self.get("options").map_or(Ok(Vec::new()), |list| {
+    /// `--<flag> key=value,key=value`: `options`, the core's, and `settings`, the player's, changed for one run.
+    fn pairs(&self, flag: &str) -> Result<Vec<(String, String)>, String> {
+        self.get(flag).map_or(Ok(Vec::new()), |list| {
             list.split(',')
-                .map(|pair| pair.split_once('=').map(|(k, v)| (k.to_owned(), v.to_owned())).ok_or_else(|| format!("--options: {pair} is not key=value")))
+                .map(|pair| pair.split_once('=').map(|(k, v)| (k.to_owned(), v.to_owned())).ok_or_else(|| format!("--{flag}: {pair} is not key=value")))
                 .collect()
         })
+    }
+
+    fn settings(&self) -> Result<settings::Selection, String> {
+        Ok(self.pairs("settings")?.into_iter().collect())
     }
 
     /// `--console <id>`, or the first plain word.
@@ -119,6 +124,7 @@ fn run() -> Result<(), String> {
             args.count("players", bench::DEFAULT_PLAYERS)?,
             args.get("dump").map(std::path::Path::new),
             args.solo()?,
+            &args.settings()?,
         ),
         "trace" => trace::run(
             args.console()?,
@@ -146,6 +152,7 @@ fn run() -> Result<(), String> {
                 Some(other) => return Err(format!("--hash takes ram or state, not {other}")),
             },
             args.solo()?,
+            &args.settings()?,
         ),
         #[cfg(not(target_os = "emscripten"))]
         "pace" => pace::run(pace::Run {
@@ -157,7 +164,8 @@ fn run() -> Result<(), String> {
             solo: args.solo()?,
             realtime: args.get("realtime") == Some("on"),
             history: args.get("history") != Some("off"),
-            options: args.options()?,
+            settings: args.settings()?,
+            options: args.pairs("options")?,
             pads: args.get("pads").map(pace::parse_pads).transpose()?,
             dump: args.get("dump").map(std::path::Path::new),
             shot: args.get("shot").map(std::path::Path::new),

@@ -11,6 +11,7 @@ use crate::core::Core;
 use crate::history::History;
 use crate::machine::{state_checksum, Boot, Machine};
 use crate::pad::Pad;
+use crate::settings::Selection;
 
 pub const DEFAULT_FRAMES: usize = 1200;
 pub const DEFAULT_PLAYERS: usize = 2;
@@ -127,9 +128,9 @@ fn measure_history(console: &Console, core: &mut Core, pads: &mut Vec<Pad>, play
 }
 
 /// `dump`: where to write the state after the scripted run, to compare two machines byte by byte when they disagree.
-pub fn run(console: &'static Console, bios: &Path, disc: &Path, frames: usize, warmup: usize, players: usize, dump: Option<&Path>, solo: bool) -> Result<(), String> {
+pub fn run(console: &'static Console, bios: &Path, disc: &Path, frames: usize, warmup: usize, players: usize, dump: Option<&Path>, solo: bool, settings: &Selection) -> Result<(), String> {
     let work_dir = std::env::temp_dir().join(format!("rewind-bench-{}", std::process::id()));
-    let mut machine = Machine::boot(Boot { console, bios, disc, players, clock: crate::machine::FIXED_CLOCK, solo, work_dir: &work_dir })?;
+    let mut machine = Machine::boot(Boot { console, bios, disc, players, clock: crate::machine::FIXED_CLOCK, solo, settings, work_dir: &work_dir })?;
     let core = &mut machine.core;
     let mut pads = Vec::with_capacity(players);
     println!("{}: BIOS {}, {:.3} fps, {} Hz audio", console.id, machine.bios_label, core.fps, core.sample_rate);

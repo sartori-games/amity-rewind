@@ -6,6 +6,7 @@ use std::ffi::c_uint;
 use std::ops::RangeInclusive;
 
 use crate::libretro as lr;
+use crate::settings::{PS1_SETTINGS, PS2_SETTINGS, Setting};
 
 /// A BIOS dump the console accepts, recognised by the MD5 of the whole file.
 /// Rewind never ships a BIOS: the player points at their own dump and it is checked against this list.
@@ -61,6 +62,11 @@ pub struct Console {
     /// Options that replace `options` on a machine that plays alone (`Boot::solo`): no other machine
     /// has to compute the same one, so speed wins over portability.
     pub solo_options: &'static [(&'static str, &'static str)],
+    /// Options that replace those on a solo machine that draws with this computer's GPU; empty for a core that only
+    /// draws in memory.
+    pub gpu_options: &'static [(&'static str, &'static str)],
+    /// What its player may change.
+    pub settings: &'static [Setting],
     /// The option that turns on the four-player adapter, and its values.
     pub multitap: Option<Multitap>,
     pub max_players: usize,
@@ -149,17 +155,31 @@ const PS2_OPTIONS: &[(&str, &str)] = &[
     ("pcsx2_portable_cpu", "enabled"),
 ];
 
-/// The PS2 alone runs LRPS2's recompilers, whichever this computer's (arm64 or x86-64). MTVU stays off:
-/// it stalled GTA Liberty City Stories for seconds at a time on an M5.
+/// The PS2 alone runs LRPS2's recompilers, whichever this computer's (arm64 or x86-64).
+///
+/// VU1 gets a thread of its own (MTVU) on x86-64: driving in GTA Liberty City Stories went from 80 to 107 fps back to
+/// back (i9-14900K, software). On an M5 it stalled the same game for seconds at a time, before patches/ps2/0025; it
+/// stays off there until measured again.
 ///
 /// Three rasterizer threads, not the two an online machine runs: on an M5's 4 performance cores GTA
 /// LCS's heaviest drive ran at 65 fps back to back with two, 70 with three and 72 with four, which leaves no core free.
 #[cfg(not(target_os = "emscripten"))]
-const PS2_SOLO_OPTIONS: &[(&str, &str)] =
-    &[("pcsx2_portable_cpu", "disabled"), ("pcsx2_sw_renderer_threads", "3")];
+const PS2_SOLO_OPTIONS: &[(&str, &str)] = &[
+    ("pcsx2_portable_cpu", "disabled"),
+    ("pcsx2_sw_renderer_threads", "3"),
+    ("pcsx2_mtvu", if cfg!(target_arch = "x86_64") { "enabled" } else { "disabled" }),
+];
 /// The browser's core has no recompilers (patches/ps2/0011): alone or not, it runs the portable machine.
 #[cfg(target_os = "emscripten")]
 const PS2_SOLO_OPTIONS: &[(&str, &str)] = &[];
+
+/// GSdx on Vulkan, at twice the console's resolution. Driving in GTA LCS with the computer busy, it ran at 77 fps where
+/// the software renderer ran at 58, and 3x cost no more (i9-14900K, RTX 4070 Ti); 2x is what the window's connection
+/// carries on a slower machine too (4.6 MB a picture).
+#[cfg(not(target_os = "emscripten"))]
+const PS2_GPU_OPTIONS: &[(&str, &str)] = &[("pcsx2_renderer", "Vulkan"), ("pcsx2_upscale_multiplier", "2x")];
+#[cfg(target_os = "emscripten")]
+const PS2_GPU_OPTIONS: &[(&str, &str)] = &[];
 
 /// Bytes of a PS1 state are about 4.3 MB and a card 128 KiB; 16 MiB leaves room.
 const PS1_STATE_MAX_BYTES: usize = 16 << 20;
@@ -199,6 +219,8 @@ pub const CONSOLES: &[Console] = &[
         disc_extensions: &["cue", "chd", "m3u", "bin"],
         options: PS1_OPTIONS,
         solo_options: &[],
+        gpu_options: &[],
+        settings: PS1_SETTINGS,
         multitap: Some(Multitap { key: "pcsx_rearmed_multitap", off: "disabled", on: "port 1", players_without: 2 }),
         max_players: 4,
         netcode: Netcode::Rollback,
@@ -218,6 +240,8 @@ pub const CONSOLES: &[Console] = &[
         disc_extensions: &["iso", "chd", "cso", "cue", "m3u", "bin"],
         options: PS2_OPTIONS,
         solo_options: PS2_SOLO_OPTIONS,
+        gpu_options: PS2_GPU_OPTIONS,
+        settings: PS2_SETTINGS,
         multitap: Some(Multitap { key: "pcsx2_multitap", off: "disabled", on: "port 1", players_without: 2 }),
         max_players: 4,
         netcode: Netcode::Lockstep,

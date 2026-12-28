@@ -10,10 +10,12 @@ use crate::core::PixelFormat;
 use crate::savefile::Thumbnail;
 use crate::netplay::Seat;
 use crate::pad::{Pad, PAD_BYTES};
+use crate::settings::Selection;
 
 /// Bumped when either side's messages change shape. 2 added speed, rewind and slot files; every message of 1 still
-/// means what it did, so a window that knows 2 also drives a host of 1, without those.
-pub const PROTOCOL_VERSION: u32 = 2;
+/// means what it did, so a window that knows 2 also drives a host of 1, without those. 3 added the player's settings,
+/// the sound's volume and delay, pictures from a GPU (`pixel_format_byte` 3) and the shape they are shown at.
+pub const PROTOCOL_VERSION: u32 = 3;
 
 pub const TAG_PAD: u8 = 1;
 pub const TAG_NET: u8 = 2;
@@ -39,7 +41,12 @@ pub enum Command {
     /// window that sends none (Rewind 0.2) gets this machine's clock. `solo` boots a machine that plays
     /// alone for its whole life, on the console's faster options (`Console::solo_options`); a window
     /// that sends none (Rewind 0.3 and older) gets the portable machine every peer can share.
-    Boot { bios: String, disc: String, players: usize, card: Option<String>, clock: Option<u64>, solo: Option<bool> },
+    Boot { bios: String, disc: String, players: usize, card: Option<String>, clock: Option<u64>, solo: Option<bool>, #[serde(default)] settings: Selection },
+    /// The player's settings (settings.rs), all of them: the running console takes on those it can, the next boot the rest.
+    Settings { settings: Selection },
+    /// How loud the console plays, 0 to 1, and how much sound it keeps queued against late frames.
+    #[serde(rename_all = "camelCase")]
+    Sound { volume: f32, queue_ms: u32 },
     /// Starts (or restarts) play. `local` are the seats this machine plays; with `online` the
     /// other seats are peers reached through `TAG_NET`. `from_state` loads the last `TAG_STATE` first.
     /// `match_id` is the same on every peer and new for every (re)start.
@@ -71,6 +78,10 @@ pub enum Command {
     Stop,
 }
 
+/// The least and the most sound a window may ask to keep queued.
+pub const SOUND_QUEUE_MIN_MS: u32 = 40;
+pub const SOUND_QUEUE_MAX_MS: u32 = 200;
+
 /// The slowest and fastest an offline console plays.
 pub const SPEED_MIN: f64 = 0.25;
 pub const SPEED_MAX: f64 = 8.0;
@@ -89,8 +100,11 @@ pub struct SlotInfo {
 pub enum Event<'a> {
     Hello { protocol: u32 },
     Identity { id: u32, bios: Option<&'a str>, disc: Option<String> },
-    /// `rewind`: whether this console can rewind offline (consoles.rs `rewind`).
-    Booted { bios: &'a str, fps: f64, rewind: bool },
+    /// `rewind`: whether this console can rewind offline (consoles.rs `rewind`). `gpu`: what draws the picture, none
+    /// when the processor does.
+    Booted { bios: &'a str, fps: f64, rewind: bool, gpu: Option<&'a str> },
+    /// The shape the pictures from here on are shown at, width over height.
+    Aspect { ratio: f32 },
     Error { id: Option<u32>, message: String },
     Peer { seat: Seat, status: &'static str },
     Desync { frame: i32 },
@@ -327,6 +341,15 @@ mod tests {
         assert!(matches!(import, Command::ImportCard { id: 2, .. }));
         // Slots are numbers in the helper's own folder: a path is refused.
         assert!(serde_json::from_str::<Command>(r#"{"type":"save-slot","path":"/tmp/a"}"#).is_err());
+    }
+
+    #[test]
+    fn a_boot_without_settings_is_an_older_windows_and_names_stay_text() {
+        let older: Command = serde_json::from_str(r#"{"type":"boot","bios":"b","disc":"d","players":1}"#).unwrap();
+        assert!(matches!(older, Command::Boot { settings, .. } if settings.is_empty()));
+        let set: Command = serde_json::from_str(r#"{"type":"settings","settings":{"resolution":"2x"}}"#).unwrap();
+        assert!(matches!(set, Command::Settings { settings } if settings["resolution"] == "2x"));
+        assert!(serde_json::from_str::<Command>(r#"{"type":"settings","settings":{"resolution":2}}"#).is_err());
     }
 
     #[test]

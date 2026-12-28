@@ -13,6 +13,7 @@ use crate::history::History;
 use crate::host::busy;
 use crate::machine::{Boot, Machine, FIXED_CLOCK};
 use crate::pad::Pad;
+use crate::settings::Selection;
 
 /// Frames run before measuring: the recompilers' first pass over the scene is not what play costs.
 const WARMUP_FRAMES: usize = 120;
@@ -35,6 +36,8 @@ pub struct Run<'a> {
     pub realtime: bool,
     /// Keeps the rewind history play keeps; off prices the frames without it.
     pub history: bool,
+    /// The settings a player would have chosen.
+    pub settings: Selection,
     /// Core options changed for this run, to price one.
     pub options: Vec<(String, String)>,
     /// What to hold instead of the walk.
@@ -95,7 +98,7 @@ fn starved_s(times: &[Duration], frame_s: f64, queue_s: f64) -> f64 {
 pub fn run(run: Run<'_>) -> Result<(), String> {
     let work_dir = std::env::temp_dir().join(format!("rewind-pace-{}", std::process::id()));
     let mut machine = Machine::boot_with(
-        Boot { console: run.console, bios: run.bios, disc: run.disc, players: 1, clock: FIXED_CLOCK, solo: run.solo, work_dir: &work_dir },
+        Boot { console: run.console, bios: run.bios, disc: run.disc, players: 1, clock: FIXED_CLOCK, solo: run.solo, settings: &run.settings, work_dir: &work_dir },
         &run.options,
     )?;
     let core = &mut machine.core;
