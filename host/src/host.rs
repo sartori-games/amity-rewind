@@ -33,6 +33,17 @@ pub trait Outbox {
     fn sound(&mut self, samples: &[i16], rate: f64);
     /// Plays from here on at `volume` (0 to 1), `queue_s` of sound behind the console.
     fn set_sound(&mut self, volume: f32, queue_s: f64);
+    /// Whether the window took what it was sent: until then a new picture waits, and an even newer one replaces it.
+    fn caught_up(&self) -> bool {
+        true
+    }
+}
+
+/// The picture the window shows: which of the core's it is, and what its pixels hash to.
+#[derive(Clone, Copy, Default)]
+struct SentPicture {
+    serial: u64,
+    digest: u64,
 }
 
 enum Mode {
@@ -96,7 +107,7 @@ pub struct Host<O: Outbox> {
     session: Option<Session>,
     pads: [Pad; MAX_PORTS],
     audio_buf: Vec<i16>,
-    last_picture: u64,
+    last_picture: SentPicture,
     stats: Stats,
     /// The current frame has waited for a peer: counted once in `stats.stalled`, however many tries it takes.
     waiting: bool,
@@ -131,7 +142,7 @@ impl<O: Outbox> Host<O> {
             session: None,
             pads: [Pad::default(); MAX_PORTS],
             audio_buf: Vec::new(),
-            last_picture: 0,
+            last_picture: SentPicture::default(),
             stats: Stats::default(),
             waiting: false,
             open: true,
@@ -551,13 +562,24 @@ impl<O: Outbox> Host<O> {
         let Some(session) = &mut self.session else { return false };
         let core = &mut session.machine.core;
         let coming = core.collect_picture(false);
+        if !self.out.caught_up() {
+            return coming;
+        }
+        let shown = self.last_picture;
         let picture = core.with_picture(|p| {
-            (p.serial != self.last_picture && p.width > 0)
-                .then(|| (p.serial, wire::picture_message(p.width, p.height, wire::pixel_format_byte(p.format), &p.pixels)))
+            if p.serial == shown.serial || p.width == 0 {
+                return None;
+            }
+            // Many games draw every second or third frame, and the console shows each again meanwhile: the window has
+            // it already, and a large one costs more to send than to recognise.
+            let digest = xxhash_rust::xxh3::xxh3_64_with_seed(&p.pixels, u64::from(p.width));
+            let message = (digest != shown.digest).then(|| wire::picture_message(p.width, p.height, wire::pixel_format_byte(p.format), &p.pixels));
+            Some((SentPicture { serial: p.serial, digest }, message))
         });
         let aspect = core.aspect();
-        if let Some((serial, message)) = picture {
-            self.last_picture = serial;
+        if let Some((sent, message)) = picture {
+            self.last_picture = sent;
+            let Some(message) = message else { return coming };
             if session.aspect.replace(aspect) != Some(aspect) {
                 self.send_event(&Event::Aspect { ratio: aspect });
             }

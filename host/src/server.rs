@@ -33,6 +33,19 @@ const LAST_WORDS_WAIT: Duration = Duration::from_secs(1);
 /// How often a picture still being drawn on the GPU is asked for.
 const PICTURE_POLL: Duration = Duration::from_micros(300);
 
+/// What the system answers when it has no memory left for a socket's bytes: they go out once it has.
+#[cfg(windows)]
+const NO_BUFFERS: i32 = 10055;
+#[cfg(target_os = "macos")]
+const NO_BUFFERS: i32 = 55;
+#[cfg(not(any(windows, target_os = "macos")))]
+const NO_BUFFERS: i32 = 105;
+
+/// Whether a non-blocking socket failed only for now.
+fn for_now(e: &tungstenite::Error) -> bool {
+    matches!(e, tungstenite::Error::Io(e) if e.kind() == std::io::ErrorKind::WouldBlock || e.raw_os_error() == Some(NO_BUFFERS))
+}
+
 fn check_token(token: &str) -> impl FnOnce(&Request, Response) -> Result<Response, ErrorResponse> + '_ {
     move |request, response| {
         let expected = format!("token={token}");
@@ -52,15 +65,26 @@ struct SocketOut {
     audio: Option<AudioOut>,
     /// Cleared when the socket fails: the window is gone.
     alive: bool,
+    /// Some of what was sent is still here: the window reads slower than the console draws.
+    behind: bool,
 }
 
 impl SocketOut {
+    fn new(socket: WebSocket<TcpStream>, audio: Option<AudioOut>) -> Self {
+        SocketOut { socket, audio, alive: true, behind: false }
+    }
+
     fn send(&mut self, message: Message) {
-        match self.socket.send(message) {
-            Ok(()) => {}
-            // Non-blocking socket: tungstenite keeps the frame and finishes it on the next flush.
-            Err(tungstenite::Error::Io(e)) if e.kind() == std::io::ErrorKind::WouldBlock => {}
-            Err(e) => self.lost(&e),
+        let sent = self.socket.send(message);
+        self.settle(sent);
+    }
+
+    /// Takes how a write went. What a non-blocking socket had no room for, tungstenite keeps for the next flush.
+    fn settle(&mut self, written: tungstenite::Result<()>) {
+        self.behind = written.is_err();
+        match written {
+            Err(e) if !for_now(&e) => self.lost(&e),
+            _ => {}
         }
     }
 
@@ -84,8 +108,8 @@ impl SocketOut {
     }
 
     fn flush(&mut self) {
-        // Errors other than WouldBlock surface on the next read.
-        let _ = self.socket.flush();
+        let flushed = self.socket.flush();
+        self.settle(flushed);
     }
 }
 
@@ -96,6 +120,10 @@ impl Outbox for SocketOut {
 
     fn binary(&mut self, bytes: Vec<u8>) {
         self.send(Message::binary(bytes));
+    }
+
+    fn caught_up(&self) -> bool {
+        !self.behind
     }
 
     fn sound(&mut self, samples: &[i16], rate: f64) {
@@ -123,7 +151,7 @@ fn drain_socket(host: &mut Host<SocketOut>) {
             Ok(Message::Binary(bytes)) => host.binary(&bytes),
             Ok(Message::Close(_)) => host.out.alive = false,
             Ok(_) => {}
-            Err(tungstenite::Error::Io(e)) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+            Err(e) if for_now(&e) => break,
             Err(e) => host.out.lost(&e),
         }
         if !host.open || !host.out.alive {
@@ -213,10 +241,42 @@ pub fn run(console: &'static Console, token: &str) -> Result<(), String> {
     socket.get_ref().set_nonblocking(true).map_err(|e| e.to_string())?;
 
     let work_dir = std::env::temp_dir().join(format!("rewind-host-{}", std::process::id()));
-    let out = SocketOut { socket, audio: AudioOut::open(DEFAULT_QUEUE_S), alive: true };
+    let out = SocketOut::new(socket, AudioOut::open(DEFAULT_QUEUE_S));
     serve(Host::new(out, console, work_dir.clone()));
     // Best effort: the directory holds only a link to the BIOS and an empty save folder.
     let _ = std::fs::remove_dir_all(work_dir);
     Ok(())
 }
 
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_window_that_reads_slowly_holds_pictures_back_and_loses_nothing_sent() {
+        const PICTURE_BYTES: usize = 4 << 20;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("ws://{}/", listener.local_addr().unwrap());
+        let window = std::thread::spawn(move || tungstenite::connect(url).unwrap().0);
+        let socket = tungstenite::accept(listener.accept().unwrap().0).unwrap();
+        socket.get_ref().set_nonblocking(true).unwrap();
+        let mut window = window.join().unwrap();
+        let mut out = SocketOut::new(socket, None);
+
+        let mut sent = 0;
+        while out.caught_up() {
+            out.binary(vec![sent; PICTURE_BYTES]);
+            sent += 1;
+            assert!(sent < 50, "pictures pile up for a window that reads none");
+        }
+        let reader = std::thread::spawn(move || (0..sent).all(|n| window.read().is_ok_and(|m| m.len() == PICTURE_BYTES && m.into_data()[0] == n)));
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !out.caught_up() && Instant::now() < deadline {
+            std::thread::sleep(PICTURE_POLL);
+            out.flush();
+        }
+        assert!(out.alive && out.caught_up());
+        assert!(reader.join().unwrap());
+    }
+}
