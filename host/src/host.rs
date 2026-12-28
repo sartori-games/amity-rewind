@@ -94,6 +94,8 @@ struct Session {
     history: Option<History>,
     /// Running backwards through `history`, silent.
     rewinding: bool,
+    /// The console as it was before the last slot loaded over it.
+    before_load: Option<Vec<u8>>,
 }
 
 impl Session {
@@ -247,6 +249,13 @@ impl<O: Outbox> Host<O> {
             Command::LoadSlot { slot, id } => {
                 let done = self.offline(|console, s| load_slot(console, s, slot));
                 self.answer(id, done);
+            }
+            Command::UndoLoad { id } => {
+                let done = self.offline(|_, s| {
+                    let state = s.before_load.take().ok_or("no load to undo")?;
+                    load_over(s, &state)
+                });
+                self.answer(Some(id), done);
             }
             Command::SetSpeed { speed } => {
                 let Some(speed) = Speed::of(speed) else { return self.error(None, "speed out of range") };
@@ -446,6 +455,7 @@ impl<O: Outbox> Host<O> {
             ahead: RunAhead::by(settings::run_ahead(self.console, kind, settings)),
             history: None,
             rewinding: false,
+            before_load: None,
         });
     }
 
@@ -482,6 +492,7 @@ impl<O: Outbox> Host<O> {
         }
         session.speed = Speed::NORMAL;
         session.rewinding = false;
+        session.before_load = None;
         // Only an offline console rewinds; its history starts with each play, so a match's past never carries over.
         session.history = match (&self.console.rewind, online) {
             (Some(spec), false) => Some(History::new(spec, session.machine.core.state_size())),
@@ -711,7 +722,17 @@ fn load_slot(console: &Console, session: &mut Session, slot: u8) -> Result<(), S
     let disc = session.disc_id.as_deref().ok_or("no saves without a card")?;
     let file = std::fs::read(store::slot(disc, slot)?).map_err(|e| e.to_string())?;
     let state = savefile::read(&file, console.id, disc)?.state(console.state_max_bytes)?;
-    session.machine.core.load_state(&state).map_err(|e| e.to_string())
+    load_over(session, &state)
+}
+
+/// Loads `state` and keeps the moment it replaces, for `undo-load`.
+fn load_over(session: &mut Session, state: &[u8]) -> Result<(), String> {
+    let core = &mut session.machine.core;
+    let mut replaced = Vec::new();
+    core.save_state(&mut replaced).map_err(|e| e.to_string())?;
+    core.load_state(state).map_err(|e| e.to_string())?;
+    session.before_load = Some(replaced);
+    Ok(())
 }
 
 /// A slot file's first bytes: enough for its header and thumbnail, without reading a state of tens of megabytes.

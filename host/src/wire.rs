@@ -65,6 +65,8 @@ pub enum Command {
     /// Protocol 1's window sends no `id`.
     SaveSlot { slot: u8, id: Option<u32> },
     LoadSlot { slot: u8, id: Option<u32> },
+    /// Offline only: back to the moment before the last `load-slot`; a second one goes forward to what it loaded again.
+    UndoLoad { id: u32 },
     /// Offline only: plays `speed` times as fast, within `SPEED_MIN..=SPEED_MAX`; above 1, a whole number of frames
     /// per frame of real time.
     SetSpeed { speed: f64 },
