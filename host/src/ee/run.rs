@@ -20,7 +20,7 @@ const PROGRAMS_KEPT: usize = 8;
 /// In `Compiler::visits`: its code is being written.
 const ASKED: u32 = u32::MAX;
 /// Functions written before all are thrown away and written again as needed, so that a long session's don't pile up.
-const REGIONS_MAX: usize = 12_000;
+const REGIONS_MAX: usize = 60_000;
 /// In Config: dual issue, without which every instruction takes twice as long.
 const CONFIG_DUAL_ISSUE: u32 = 1 << 18;
 
@@ -220,7 +220,6 @@ impl Compiler {
         if *visits < COLD_VISITS {
             *visits += 1;
         } else if *visits != ASKED && pc % INSTRUCTION_BYTES == 0 {
-            *visits = ASKED;
             self.ask(offer, &word, pc);
         }
         Err(abi::TO_NEXT_BRANCH)
@@ -237,8 +236,9 @@ impl Compiler {
         };
         // SAFETY: as above; it only looks.
         let program = Program { word, describe: &describe, is_idle: &|code| unsafe { (offer.is_idle)(code) } != 0 };
-        let worth = |pc: u32| self.visits.get(&pc).is_some_and(|visits| *visits >= WARM_VISITS) && !self.versions.contains_key(&pc);
+        let worth = |pc: u32| self.visits.get(&pc).is_some_and(|visits| (WARM_VISITS..ASKED).contains(visits)) && !self.versions.contains_key(&pc);
         let plans: Arc<[Plan]> = program.region(pc, &worth).into();
+        self.visits.extend(plans.iter().map(|plan| (plan.pc, ASKED)));
         let first = self.left.len();
         self.left.extend(plans.iter().map(Left::from));
         let core = Core {
@@ -261,7 +261,8 @@ impl Compiler {
     /// Puts what was written, None when it couldn't be, where `look_up` finds it.
     fn place(&mut self, code: Option<Code>, plans: &[Plan]) {
         self.regions += 1;
-        self.visits.insert(plans[0].pc, COLD_VISITS);
+        // For when another program is there.
+        self.visits.extend(plans.iter().map(|plan| (plan.pc, COLD_VISITS)));
         for (index, plan) in plans.iter().enumerate() {
             let versions = self.versions.entry(plan.pc).or_default();
             if versions.iter().any(|version| (version.from, &*version.words) == (plan.from, &plan.words)) {

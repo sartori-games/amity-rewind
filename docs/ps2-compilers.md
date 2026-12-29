@@ -85,3 +85,7 @@ The console's own frame is 16.7 ms. The last two rows were measured on a busier 
 | the same in Node's wasm | 30 ms | 5.0 ms |
 | 0032, 0033: the EE too | 13.1 ms | |
 | the same in Node's wasm | 30.0 ms | |
+
+On the quieter computer, the heavy frame: 0032 and 0033 took it from 11.1 to 6.7 ms (Node: 27 to 21), and telling the GS
+thread by the batch (0034) to 6.2 (19.5). Asking once for each block, and room for 60,000 of them, took the mean of the
+first 25 seconds of play from 10.1 to 6.8 ms: the code met first is there in half a second, and is not thrown away.
