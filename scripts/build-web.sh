@@ -33,7 +33,7 @@ case "$console" in
   ps1) ;;
   ps2)
     # The pool is made before the module runs: a thread the core starts while its caller waits must
-    # not wait for a Worker to load. LRPS2 runs the EE, the GS (MTGS) and a few helpers; 8 has room.
+    # not wait for a Worker to load. LRPS2 runs the EE, VU1 and up to four rasterizers in it; 8 has room.
     # 256 MB to start: the EE's 32 MB, the IOP's, the VUs', the GS's 4 MB VRAM and its software renderer's
     # buffers are all made at load. setjmp/longjmp as wasm exceptions: the interpreter leaves a block by one.
     threaded=(-pthread -sPTHREAD_POOL_SIZE=8 -sMAXIMUM_MEMORY=4GB -sINITIAL_MEMORY=256MB -sSUPPORT_LONGJMP=wasm -lc++ -lc++abi)

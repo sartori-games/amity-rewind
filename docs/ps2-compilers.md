@@ -70,7 +70,7 @@ executable memory), and what lets the two take turns within one program.
 - `cargo test` runs random programs' code against the same operations carried out one by one, on the processor of the
   machine that tests.
 - With the feature `vu-check` every stretch and every block of a real game runs both ways, and the first difference stops
-  the helper with the program's listing; `REWIND_VU_FUZZ=<programs>` does that with random vector programs instead
+  the helper with the program's listing; `REWIND_VU_FUZZ=<unit>:<programs>` does that with random vector programs instead
   (`check.rs`, `fuzz.rs`). In a browser's build too.
 - `scripts/parity.sh` compares two builds, as for any core patch.
 
@@ -92,3 +92,25 @@ The console's own frame is 16.7 ms. The last two rows were measured on a busier 
 On the quieter computer, the heavy frame: 0032 and 0033 took it from 11.1 to 6.7 ms (Node: 27 to 21), and telling the GS
 thread by the batch (0034) to 6.2 (19.5). Asking once for each block, and room for 60,000 of them, took the mean of the
 first 25 seconds of play from 10.1 to 6.8 ms: the code met first is there in half a second, and is not thrown away.
+
+## VU1 on a thread of its own
+
+VU1 only writes to the GS and hands the EE next to nothing, so it runs beside the EE (LRPS2's MTVU). What little it hands
+over used to arrive when the worker was done, which no two computers agree on, so matches went without the thread. Since
+patches/ps2/0036 every program leaves its results (GS SIGNAL, FINISH and LABEL, the T and D bits) in a ring, and the EE
+takes them at a moment the console alone decides:
+
+- when the game looks: a read or a write of the GS's CSR, SIGLBLID or IMR, or of FBRST;
+- by an event, if one of them may interrupt: 65,536 cycles after the program starts for a game whose VU1 has interrupted
+  within its last 65,536 programs, a quarter of a frame for the many that never do;
+- when 1,024 wait: the older half.
+
+If the worker is not done by then the EE waits for it. A state holds the results not taken, so a computer that joins goes
+on as the others do. Each unit has a compiler of its own (`COMPILERS` in `run.rs`), since each runs on one thread.
+
+Every machine other computers share has the thread, whatever its processor (`pcsx2_mtvu` "always"): a program that
+ends "at once" for one and is waited for by another would be two machines.
+
+With VU1 gone from the EE's thread, a browser waited for its rasterizer, so there it has up to four threads
+(`ps2_thread_options`). GTA's heaviest frame, 0035 against 0036 on a quiet i9-14900K: 6.35 to 5.5 ms, and 26.7 to 16.0 ms in
+Node's wasm.

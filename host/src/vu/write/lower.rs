@@ -244,6 +244,7 @@ impl<E: Emit> Block<'_, E> {
             return in_data;
         }
         let is_register = self.and(at, VU1_REGISTERS);
+        self.e.call_when(is_register, self.unit.wait_for_vu1);
         let within = self.and(at, VU1_REGISTERS_BYTES - 16);
         let registers = self.e.pointer(OTHER);
         let in_registers = self.e.offset(registers, within);

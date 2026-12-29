@@ -4,6 +4,7 @@
 //! newer window's) changes nothing.
 
 use std::collections::BTreeMap;
+use std::num::NonZero;
 
 use crate::ahead;
 use crate::consoles::{Console, Kind, Netcode};
@@ -84,6 +85,7 @@ pub fn core_options(console: &Console, runs: Runs, selection: &Selection) -> Vec
         }
     };
     set(console.options);
+    set((console.thread_options)(std::thread::available_parallelism().map_or(1, NonZero::get)));
     if runs.kind != Kind::Portable {
         set(console.native_options);
     }
@@ -291,7 +293,7 @@ mod tests {
         let selection = select(&[("cpuSpeed", "180"), ("vuThread", "on"), ("widescreen", "16:9")]);
         let options = core_options(ps2(), PORTABLE, &selection);
         assert_eq!(option(&options, "pcsx2_ee_cycle_rate").as_deref(), Some("100% (Normal Speed)"));
-        assert_eq!(option(&options, "pcsx2_mtvu").as_deref(), Some("disabled"));
+        assert_eq!(option(&options, "pcsx2_mtvu").as_deref(), Some("always"));
         assert_eq!(option(&options, "pcsx2_widescreen_hint").as_deref(), Some("enabled (16:9)"));
     }
 

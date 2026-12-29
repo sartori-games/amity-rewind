@@ -115,7 +115,7 @@ fn the_computers_code_computes_what_its_operations_say() {
         micro.resize(abi::MICRO_BYTES[number] as usize, 0);
         let program = Program { unit: number, micro: &micro, describe: &|upper, code| facts(number, upper, code) };
         let plans = region(&program, &Key { pc: 0, pipes: Pipes::default(), cut: 0 });
-        let unit = Unit { number, move_transfer: called };
+        let unit = Unit { number, move_transfer: called, wait_for_vu1: called };
         let target = |plan: usize, way: super::write::Way| {
             let within = following(&program, &plans[plan], way).and_then(|key| plans.iter().position(|p| p.key == key));
             within.map_or(Target::Exit(way.exit(plan)), Target::Block)

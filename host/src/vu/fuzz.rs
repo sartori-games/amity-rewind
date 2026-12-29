@@ -1,5 +1,5 @@
 //! Random programs run compiled and interpreted (check.rs), for a build with the `vu-check` feature:
-//! `REWIND_VU_FUZZ=<programs>` runs so many in place of the game's first one, then stops the program.
+//! `REWIND_VU_FUZZ=<unit>:<programs>` runs so many in place of the unit's first one, then stops the program.
 
 use super::abi::{self, Offer};
 use super::random::{PAIRS, Random};
@@ -8,14 +8,20 @@ use super::random::{PAIRS, Random};
 const RUNS: u32 = 12;
 /// The most cycles of a run.
 const CYCLES_MAX: u32 = 400;
-/// Runs `programs` programs on both units with `run`, which checks what it runs and stops the program where it differs.
+/// What `REWIND_VU_FUZZ` asks of `unit`.
+pub fn programs_asked(unit: usize) -> Option<u32> {
+    let asked = std::env::var("REWIND_VU_FUZZ").ok()?;
+    let (of, programs) = asked.split_once(':')?;
+    (of.parse() == Ok(unit)).then(|| programs.parse().ok())?
+}
+
+/// Runs `programs` programs on unit `number` with `run`, which checks what it runs and stops the program where it differs.
 ///
 /// # Safety
-/// Called where the core calls `VuCompiler::run`, on its offer: the units' registers and memories are overwritten.
-pub unsafe fn fuzz(offer: &Offer, programs: u32, mut run: impl FnMut(usize, u64) -> u32) -> ! {
+/// Called where the core calls `VuCompiler::run`, on its offer: the unit's registers and memories are overwritten.
+pub unsafe fn fuzz(offer: &Offer, number: usize, programs: u32, mut run: impl FnMut(u64) -> u32) -> ! {
     for seed in 0..programs {
         let mut random = Random(u64::from(seed));
-        let number = random.below(2) as usize;
         // SAFETY: the caller's; the slices end before anything else touches the unit.
         let vu = unsafe { &mut *offer.units.add(number) };
         let program = random.program(number);
@@ -35,7 +41,7 @@ pub unsafe fn fuzz(offer: &Offer, programs: u32, mut run: impl FnMut(usize, u64)
             while now() < end {
                 // Often in pieces, as the EE runs VU0.
                 let until = if random.one_in(2) { end } else { end.min(now() + 1 + u64::from(random.below(40))) };
-                let answer = run(number, until);
+                let answer = run(until);
                 if answer == abi::RAN_TO_THE_END {
                     break;
                 }
@@ -52,6 +58,6 @@ pub unsafe fn fuzz(offer: &Offer, programs: u32, mut run: impl FnMut(usize, u64)
             (vu.branch, vu.ebit, vu.take_delay_branch) = (0, 0, 0);
         }
     }
-    eprintln!("{programs} programs ran the same compiled and interpreted");
+    eprintln!("{programs} programs of unit {number} ran the same compiled and interpreted");
     std::process::exit(0);
 }

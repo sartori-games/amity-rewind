@@ -30,6 +30,7 @@ pub struct Unit {
     /// 0 or 1.
     pub number: usize,
     pub move_transfer: unsafe extern "C" fn(),
+    pub wait_for_vu1: unsafe extern "C" fn(),
 }
 
 /// How a block's ways out are told apart in a function's answer.

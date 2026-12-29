@@ -22,8 +22,12 @@ pub fn checked(offer: &Offer, number: usize, run: impl FnOnce() -> u32) -> u32 {
         // What it sends to the GIF can't be sent twice.
         return run();
     }
-    // VU0 reaches VU1's registers.
-    let other_before = unsafe { *other };
+    // VU0 reaches VU1's registers, which stay as they are once it has run what it was given: only the thread this is
+    // on gives it more. VU1 reaches nothing of VU0's, which another thread may be running.
+    let reached = (number == 0).then(|| {
+        unsafe { (offer.wait_for_vu1)() };
+        unsafe { *other }
+    });
     let data_before = data.to_vec();
     let answer = run();
     let cycle = unsafe { (*vu).cycle };
@@ -38,13 +42,18 @@ pub fn checked(offer: &Offer, number: usize, run: impl FnOnce() -> u32) -> u32 {
     let data_compiled = data.to_vec();
     let other_compiled = unsafe { *other };
 
-    unsafe { (*vu, *other) = (before, other_before) };
+    unsafe { *vu = before };
+    if let Some(before) = reached {
+        unsafe { *other = before };
+    }
     data.copy_from_slice(&data_before);
     unsafe { (offer.step_until)(number as i32, cycle) };
     settle(number);
     let stepped = unsafe { *vu };
     let mut differences = differences(&compiled, &stepped);
-    differences.extend(self::differences(&other_compiled, unsafe { &*other }).into_iter().map(|line| format!("the other unit's {line}")));
+    if reached.is_some() {
+        differences.extend(self::differences(&other_compiled, unsafe { &*other }).into_iter().map(|line| format!("the other unit's {line}")));
+    }
     let memory = data.iter().zip(&data_compiled).position(|(a, b)| a != b);
     if !differences.is_empty() || memory.is_some() {
         eprintln!("vu{number} from pc {:#x} at cycle {} to {}: compiled, stepped", before.vi[abi::VI_TPC][0], before.cycle, cycle);

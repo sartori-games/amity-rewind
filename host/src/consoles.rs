@@ -83,6 +83,9 @@ pub struct Console {
     /// Options that replace those on a solo machine that draws with this computer's GPU; empty for a core that only
     /// draws in memory.
     pub gpu_options: &'static [(&'static str, &'static str)],
+    /// Options that replace `options` by how many threads this computer runs at once: how the work is shared out, never
+    /// what the console computes.
+    pub thread_options: fn(usize) -> &'static [(&'static str, &'static str)],
     /// What its player may change.
     pub settings: &'static [Setting],
     /// How its cheat codes are written.
@@ -173,14 +176,14 @@ const PS1_OPTIONS: &[(&str, &str)] = &[
 const PS2_BIOS_BYTES: RangeInclusive<u64> = 4 * 1024 * 1024..=8 * 1024 * 1024;
 
 /// LRPS2 with every option that can make two machines disagree pinned: the software renderer
-/// (a GPU renderer's readbacks differ between GPUs and drivers), VU1 on the EE's thread (MTVU
-/// races it), no cheats, no game patches, no HLE shortcuts and the nominal EE clock.
+/// (a GPU renderer's readbacks differ between GPUs and drivers), VU1 on a thread of its own on every
+/// computer or on none (patches/ps2/0036), no cheats, no game patches, no HLE shortcuts and the nominal EE clock.
 /// Fast boot skips the BIOS's intro, which also makes a match start sooner.
 const PS2_OPTIONS: &[(&str, &str)] = &[
     ("pcsx2_renderer", "Software (SW)"),
     ("pcsx2_fastboot", "enabled"),
     ("pcsx2_fastcdvd", "disabled"),
-    ("pcsx2_mtvu", "disabled"),
+    ("pcsx2_mtvu", "always"),
     ("pcsx2_ee_cycle_rate", "100% (Normal Speed)"),
     ("pcsx2_ee_cycle_skip", "disabled"),
     ("pcsx2_hle_emulation", "disabled"),
@@ -221,6 +224,23 @@ const PS2_SOLO_OPTIONS: &[(&str, &str)] = &[
 /// A browser's threads are too few to give VU1 one.
 #[cfg(target_os = "emscripten")]
 const PS2_SOLO_OPTIONS: &[(&str, &str)] = &[];
+
+/// Rasterizer threads in a browser, beside the three that run the EE, VU1 and the GS. GTA LCS's heaviest drive took
+/// 30 ms a frame with two, 23 with three and 20.5 with four, and 20 with five (Node, i9-14900K, a busy computer).
+/// One in four of the computer's: a phone's eight are half of them slow ones.
+#[cfg(target_os = "emscripten")]
+fn ps2_thread_options(threads: usize) -> &'static [(&'static str, &'static str)] {
+    match threads / 4 {
+        0..=2 => &[],
+        3 => &[("pcsx2_sw_renderer_threads", "3")],
+        _ => &[("pcsx2_sw_renderer_threads", "4")],
+    }
+}
+/// Beside the browser's build the rasterizer has AVX2 or NEON, and more of its threads bought nothing.
+#[cfg(not(target_os = "emscripten"))]
+fn ps2_thread_options(_threads: usize) -> &'static [(&'static str, &'static str)] {
+    &[]
+}
 
 /// GSdx on Vulkan, at twice the console's resolution. Driving in GTA LCS with the computer busy, it ran at 77 fps where
 /// the software renderer ran at 58, and 3x cost no more (i9-14900K, RTX 4070 Ti); 2x is what the window's connection
@@ -270,6 +290,7 @@ pub const CONSOLES: &[Console] = &[
         native_options: &[],
         solo_options: &[],
         gpu_options: &[],
+        thread_options: |_| &[],
         settings: PS1_SETTINGS,
         cheats: cheats::Format::GameShark,
         multitap: PS1_MULTITAP,
@@ -292,6 +313,7 @@ pub const CONSOLES: &[Console] = &[
         native_options: PS2_NATIVE_OPTIONS,
         solo_options: PS2_SOLO_OPTIONS,
         gpu_options: PS2_GPU_OPTIONS,
+        thread_options: ps2_thread_options,
         settings: PS2_SETTINGS,
         cheats: cheats::Format::Ps2Raw,
         multitap: PS2_MULTITAP,

@@ -3,7 +3,7 @@
 use std::ffi::c_void;
 
 /// `VU_COMPILER_VERSION`: this file and the core's agree on everything below.
-pub const VERSION: u32 = 1;
+pub const VERSION: u32 = 2;
 
 /// `run`'s answer when the program ran its last pair; otherwise the pairs to step before asking again.
 pub const RAN_TO_THE_END: u32 = 0x8000_0000;
@@ -164,6 +164,7 @@ pub struct Offer {
     pub step_until: unsafe extern "C" fn(unit: i32, cycle: u64),
     pub finish: unsafe extern "C" fn(unit: i32),
     pub settle: unsafe extern "C" fn(unit: i32),
+    pub wait_for_vu1: unsafe extern "C" fn(),
     pub run: Option<unsafe extern "C" fn(unit: i32, until: u64) -> u32>,
     pub forget: Option<unsafe extern "C" fn(unit: i32)>,
 }

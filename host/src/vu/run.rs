@@ -33,7 +33,8 @@ static OFFER: AtomicPtr<Offer> = AtomicPtr::new(std::ptr::null_mut());
 /// Bumped when a unit's micro memory is written.
 static WRITES: [AtomicU32; 2] = [AtomicU32::new(0), AtomicU32::new(0)];
 
-static COMPILER: Home<Compiler> = Home::new();
+/// Each unit's: VU1 may have a thread of its own.
+static COMPILERS: [Home<Compiler>; 2] = [Home::new(), Home::new()];
 
 /// `super::offer`.
 pub unsafe fn offer(data: *mut c_void) -> bool {
@@ -51,22 +52,22 @@ unsafe extern "C" fn forget(unit: i32) { written(unit as usize & 1) }
 pub fn written(unit: usize) { WRITES[unit].fetch_add(1, Ordering::Release); }
 
 unsafe extern "C" fn run(unit: i32, until: u64) -> u32 {
-    // SAFETY: the core calls from the thread that runs the units and waits.
-    let compiler = unsafe { COMPILER.get(|| Compiler::new(OFFER.load(Ordering::Acquire))) };
     let unit = unit as usize & 1;
+    // SAFETY: the core calls from the thread that runs the unit and waits.
+    let compiler = unsafe { COMPILERS[unit].get(|| Compiler::new(OFFER.load(Ordering::Acquire), unit)) };
     #[cfg(feature = "vu-check")]
     {
         // SAFETY: as in `Compiler::run`.
         let offer = unsafe { &*compiler.offer };
-        let mut checked = |unit, until| super::check::checked(offer, unit, || compiler.run(unit, until));
-        if let Some(programs) = std::env::var("REWIND_VU_FUZZ").ok().and_then(|n| n.parse().ok()) {
+        let mut checked = |until| super::check::checked(offer, unit, || compiler.run(until));
+        if let Some(programs) = super::fuzz::programs_asked(unit) {
             // SAFETY: the core called for its offer's `run`.
-            unsafe { super::fuzz::fuzz(offer, programs, checked) }
+            unsafe { super::fuzz::fuzz(offer, unit, programs, checked) }
         }
-        checked(unit, until)
+        checked(until)
     }
     #[cfg(not(feature = "vu-check"))]
-    compiler.run(unit, until)
+    compiler.run(until)
 }
 
 /// What is known of a place in a program.
@@ -126,15 +127,17 @@ fn recent_of(key: &Key) -> usize { (key.pc / PAIR_BYTES) as usize % RECENT ^ usi
 
 type Places = PlaceMap<Key, Vec<Known>>;
 
+/// One unit's.
 struct Compiler {
     offer: *const Offer,
+    number: usize,
     /// None when this computer has none: everything is interpreted.
     backend: Option<Backend>,
     /// The regions being written again, better, by their index. Not in a browser, which does that by itself.
     careful: Option<Queue<usize>>,
-    places: [Places; 2],
+    places: Places,
     /// By `recent_of` a key: the region it was, while `WRITES` was this.
-    recent: [Box<[Recent]>; 2],
+    recent: Box<[Recent]>,
     regions: Vec<Region>,
     carry: Carry,
 }
@@ -148,12 +151,22 @@ struct Place {
 }
 
 impl Compiler {
-    fn new(offer: *const Offer) -> Compiler {
-        Compiler { offer, backend: Backend::new(Care::Quick), careful: (!cfg!(target_os = "emscripten")).then(Queue::new), places: Default::default(), recent: [(); 2].map(|()| vec![None; RECENT].into()), regions: Vec::new(), carry: Carry::default() }
+    fn new(offer: *const Offer, number: usize) -> Compiler {
+        Compiler {
+            offer,
+            number,
+            backend: Backend::new(Care::Quick),
+            careful: (!cfg!(target_os = "emscripten")).then(Queue::new),
+            places: Places::default(),
+            recent: vec![None; RECENT].into(),
+            regions: Vec::new(),
+            carry: Carry::default(),
+        }
     }
 
     /// `VuCompiler::run`.
-    fn run(&mut self, number: usize, until: u64) -> u32 {
+    fn run(&mut self, until: u64) -> u32 {
+        let number = self.number;
         // wasm can't round as asked: what it writes rounds toward zero, as nearly every game has the units do.
         // SAFETY: as below.
         let as_written = !cfg!(target_os = "emscripten") || unsafe { ((*self.offer).rounds_toward_zero)() } != 0;
@@ -161,7 +174,7 @@ impl Compiler {
             return !abi::RAN_TO_THE_END;
         }
         // SAFETY: the core made the offer before running anything and keeps it; it calls from the thread that runs the
-        // units and waits, so nothing else touches them.
+        // unit and waits, so nothing else touches it.
         let (offer, unit, other) = unsafe {
             let offer = &*self.offer;
             (offer, offer.units.add(number), offer.units.add(1 - number))
@@ -177,7 +190,7 @@ impl Compiler {
             if self.carry.cycle >= until {
                 break 0;
             }
-            let index = match self.next_region(offer, number, micro, &place) {
+            let index = match self.next_region(offer, micro, &place) {
                 Ok(index) => index,
                 Err(pairs) => break pairs,
             };
@@ -221,9 +234,9 @@ impl Compiler {
     }
 
     /// The region that goes on from `place`, or how many pairs to interpret.
-    fn next_region(&mut self, offer: &Offer, number: usize, micro: &[u8], place: &Place) -> Result<usize, u32> {
-        let writes = WRITES[number].load(Ordering::Acquire);
-        let pc = self.carry.pc & (MICRO_BYTES[number] - 1);
+    fn next_region(&mut self, offer: &Offer, micro: &[u8], place: &Place) -> Result<usize, u32> {
+        let writes = WRITES[self.number].load(Ordering::Acquire);
+        let pc = self.carry.pc & (MICRO_BYTES[self.number] - 1);
         if let Some((region, block, way)) = place.from
             && let Some(link) = &self.regions[region].blocks[block].links[way as usize]
             && (link.writes, link.pc, link.cut) == (writes, pc, place.cut)
@@ -231,15 +244,16 @@ impl Compiler {
             return Ok(link.region);
         }
         let key = Key { pc, pipes: place.pipes, cut: place.cut };
-        let region = self.look_up(offer, number, micro, &key, writes)?;
+        let region = self.look_up(offer, micro, &key, writes)?;
         if let Some((from, block, way)) = place.from {
             self.regions[from].blocks[block].links[way as usize] = Some(Link { writes, pc, cut: place.cut, region });
         }
         Ok(region)
     }
 
-    fn look_up(&mut self, offer: &Offer, number: usize, micro: &[u8], key: &Key, writes: u32) -> Result<usize, u32> {
-        let recent = &mut self.recent[number][recent_of(key)];
+    fn look_up(&mut self, offer: &Offer, micro: &[u8], key: &Key, writes: u32) -> Result<usize, u32> {
+        let number = self.number;
+        let recent = &mut self.recent[recent_of(key)];
         if let Some((seen, at, region)) = recent
             && *at == writes
             && *seen == *key
@@ -252,7 +266,7 @@ impl Compiler {
             }
         }
         let program = Program { unit: number, micro, describe: &|upper, code| describe(offer, number, upper, code) };
-        let programs = self.places[number].entry(*key).or_default();
+        let programs = self.places.entry(*key).or_default();
         let same = |known: &Known| known.writes == writes || known.words.iter().all(|(at, words)| micro[*at as usize..][..words.len()] == **words);
         // One seen but not written only knows its own words: programs alike there and not further on all match it.
         let written = |known: &Known| matches!(known.how, How::Written(_)) && same(known);
@@ -279,12 +293,12 @@ impl Compiler {
             How::Cold { .. } => {}
         }
         if self.regions.len() >= REGIONS_MAX {
-            *self = Compiler { carry: self.carry, ..Compiler::new(self.offer) };
+            *self = Compiler { carry: self.carry, ..Compiler::new(self.offer, number) };
             return Err(STEPS_FROM_ODD);
         }
         let written = self.write(offer, &program, key, writes);
         let how = written.how;
-        if let Some(known) = self.places[number].get_mut(key).and_then(|programs| programs.first_mut()) {
+        if let Some(known) = self.places.get_mut(key).and_then(|programs| programs.first_mut()) {
             *known = written;
         }
         match how {
@@ -296,7 +310,7 @@ impl Compiler {
     /// Writes the code of the stretch at `key` and of those it leads to.
     fn write(&mut self, offer: &Offer, program: &Program, key: &Key, writes: u32) -> Known {
         let plans: Arc<[Plan]> = region(program, key).into();
-        let unit = Unit { number: program.unit, move_transfer: offer.move_transfer };
+        let unit = Unit { number: program.unit, move_transfer: offer.move_transfer, wait_for_vu1: offer.wait_for_vu1 };
         let at = |key: &Key| plans.iter().position(|plan| plan.key == *key);
         let target = |index: usize, way: Way| {
             let within = following(program, &plans[index], way).and_then(|key| at(&key));

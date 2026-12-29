@@ -35,7 +35,7 @@ leaves the machine.
       (`docs/ps2-compilers.md`): any computers in one match;
     - `native`, the recompilers: a match between computers of one instruction set (the `cpu` of the helper's `hello`),
       several times as fast. A running console moves between these two with the state a match starts from (`play { kind }`);
-    - `solo`: nobody has to compute it, so it adds a thread for VU1 and the GPU's renderer, and the helper refuses to take
+    - `solo`: nobody has to compute it, so it adds the GPU's renderer, and the helper refuses to take
       it online.
 - **The helper runs as the game in front** (`host/src/priority.rs`): the desktop starts it without a
   window, which macOS and Windows read as background work. It asks for the user-interactive QoS on
