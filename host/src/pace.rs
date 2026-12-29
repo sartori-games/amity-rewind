@@ -48,6 +48,8 @@ pub struct Run<'a> {
     pub shot: Option<&'a Path>,
     /// Where to write what the threads were doing (sample.rs, Windows only).
     pub profile: Option<&'a Path>,
+    /// Where to write each frame's milliseconds, a line a frame, to see how the slow ones fall.
+    pub times: Option<&'a Path>,
 }
 
 /// `--pads from-to:buttons:x:y;…`: what to hold over a stretch of frames (buttons as `Pad::buttons`), in place
@@ -105,10 +107,14 @@ pub fn run(run: Run<'_>) -> Result<(), String> {
     let saved = std::fs::read(run.from).map_err(|e| format!("reading {}: {e}", run.from.display()))?;
     core.load_state(&saved).map_err(|e| e.to_string())?;
     let frame_time = Duration::from_secs_f64(1.0 / core.fps());
+    if run.realtime && cfg!(target_os = "emscripten") {
+        return Err("--realtime: a browser's console is paced by its window".into());
+    }
     let mut times = Vec::with_capacity(run.frames);
     let mut captures = Vec::new();
     let mut audio = Vec::new();
     let mut samples = 0usize;
+    #[cfg(not(target_os = "emscripten"))]
     let mut deadline = Instant::now();
     // Play keeps its rewind history as it goes, so its captures are part of what a frame costs.
     let mut history = run.console.rewind.as_ref().filter(|_| run.history).map(|spec| History::new(spec, core.state_size()));
@@ -145,6 +151,7 @@ pub fn run(run: Run<'_>) -> Result<(), String> {
             times.push(took);
             samples += audio.len() / 2;
         }
+        #[cfg(not(target_os = "emscripten"))]
         if run.realtime {
             deadline = (deadline + frame_time).max(Instant::now());
             crate::server::wait_until(deadline);
@@ -159,6 +166,10 @@ pub fn run(run: Run<'_>) -> Result<(), String> {
     println!("{:.1} fps back to back, {:.1} % of frames over {:.2} ms", times.len() as f64 / total, 100.0 * late as f64 / times.len() as f64, frame_time.as_secs_f64() * 1000.0);
     println!("sound: {:.0} samples a frame; silent {:.2} s of {:.1} with a 40 ms queue, {:.2} s with 120 ms", samples as f64 / times.len() as f64,
         starved_s(&times, frame_time.as_secs_f64(), 0.04), times.len() as f64 * frame_time.as_secs_f64(), starved_s(&times, frame_time.as_secs_f64(), 0.12));
+    if let Some(path) = run.times {
+        let lines: String = times.iter().map(|t| format!("{:.3}\n", t.as_secs_f64() * 1000.0)).collect();
+        std::fs::write(path, lines).map_err(|e| format!("writing {}: {e}", path.display()))?;
+    }
     report("frame", times);
     if !captures.is_empty() {
         let (saves, packs) = captures.into_iter().unzip();
