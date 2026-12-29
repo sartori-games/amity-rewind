@@ -24,6 +24,9 @@ use super::network_stats::NetworkStats;
 const NUM_SYNC_PACKETS: u32 = 5;
 const UDP_SHUTDOWN_TIMER: u64 = 5000;
 const PENDING_OUTPUT_SIZE: usize = 128;
+/// Rewind: received inputs kept to decode the next packets against, at the least. A packet is encoded against the last
+/// frame its sender knows was received, up to a round trip old and never further back than the sender's own queue.
+const MIN_RECV_HISTORY_FRAMES: i32 = PENDING_OUTPUT_SIZE as i32;
 /// How often to re-send handshake packets while waiting for the remote to respond.
 /// Only active during the synchronization phase (typically < 1 second).
 const SYNC_RETRY_INTERVAL: Duration = Duration::from_millis(200);
@@ -765,8 +768,8 @@ impl<T: Config> UdpProtocol<T> {
 
             // delete received inputs that are too old
             let last_recv_frame = self.last_recv_frame();
-            self.recv_inputs
-                .retain(|&k, _| k >= last_recv_frame - 2 * self.max_prediction as i32);
+            let kept = MIN_RECV_HISTORY_FRAMES.max(2 * self.max_prediction as i32);
+            self.recv_inputs.retain(|&k, _| k >= last_recv_frame - kept);
         }
     }
 

@@ -3,9 +3,10 @@
 
 use std::path::{Path, PathBuf};
 
-use crate::consoles::Console;
+use crate::consoles::{Console, Kind};
 use crate::core::{Core, CoreSetup};
 use crate::media;
+use crate::settings::{self, Runs, Selection};
 
 /// The clock the bench and the trace boot with, so runs on two machines or two days compare:
 /// 2026-01-01 00:00:00 UTC.
@@ -18,6 +19,9 @@ pub struct Machine {
     pub core: Core,
     /// Shown to the player: which BIOS dump was recognised.
     pub bios_label: String,
+    pub runs: Runs,
+    /// The GPU that draws the picture; none when the core draws in memory.
+    pub gpu: Option<String>,
 }
 
 pub struct Boot<'a> {
@@ -27,8 +31,9 @@ pub struct Boot<'a> {
     pub players: usize,
     /// The console's clock at power on, in Unix seconds: the same on every peer of a match.
     pub clock: u64,
-    /// A machine that never plays with another: it boots on the console's `solo_options`.
-    pub solo: bool,
+    pub kind: Kind,
+    /// What the player chose; the console's defaults where they chose nothing.
+    pub settings: &'a Selection,
     /// Private scratch directory for this process (the BIOS link, the core's save directory).
     pub work_dir: &'a Path,
 }
@@ -39,6 +44,17 @@ fn core_library(console: &Console) -> Result<PathBuf, String> {
     let exe = std::env::current_exe().map_err(|e| format!("locating rewind-host: {e}"))?;
     let dir = exe.parent().ok_or("rewind-host has no parent directory")?;
     Ok(dir.join(format!("{}.{}", console.core_stem, std::env::consts::DLL_EXTENSION)))
+}
+
+#[cfg(not(target_os = "emscripten"))]
+fn gpu_name() -> Option<String> {
+    crate::gpu::ask_adapter_name()
+}
+
+/// The browser's helper runs in a Worker without WebGPU: its cores draw in memory.
+#[cfg(target_os = "emscripten")]
+fn gpu_name() -> Option<String> {
+    None
 }
 
 /// The web build carries one core, linked in (`build.rs`): any other console is refused here,
@@ -57,36 +73,35 @@ impl Machine {
         Machine::boot_with(boot, &[])
     }
 
+    /// Makes a console others share the `kind` this match needs, from its next frame. Load the match's state too: two
+    /// kinds compute different ones from the frames before it.
+    pub fn share_as(&mut self, console: &Console, kind: Kind) {
+        self.core.set_options(settings::kind_options(console, kind));
+        self.runs.kind = kind;
+    }
+
     /// Boots with `overrides` over the console's options, for tools that price one.
     pub fn boot_with(boot: Boot<'_>, overrides: &[(String, String)]) -> Result<Machine, String> {
         let console = boot.console;
-        if boot.players == 0 || boot.players > console.max_players {
-            return Err(format!("{} takes 1 to {} players", console.id, console.max_players));
-        }
+        let Some(multitap) = console.multitap.value(boot.players).filter(|_| boot.players > 0) else {
+            return Err(format!("{} takes 1 to {} players", console.id, console.multitap.max_players()));
+        };
         let bios = media::identify_bios(console, boot.bios).map_err(|e| e.to_string())?;
         let system_dir = boot.work_dir.join("system");
         let save_dir = boot.work_dir.join("save");
         media::stage_bios(console, &bios, boot.bios, &system_dir).map_err(|e| format!("staging the BIOS: {e}"))?;
         std::fs::create_dir_all(&save_dir).map_err(|e| format!("creating {}: {e}", save_dir.display()))?;
 
-        let mut options: Vec<(String, String)> =
-            console.options.iter().map(|(k, v)| ((*k).to_owned(), (*v).to_owned())).collect();
-        if boot.solo {
-            for (key, value) in console.solo_options {
-                options.retain(|(k, _)| k != key);
-                options.push(((*key).to_owned(), (*value).to_owned()));
-            }
-        }
+        let gpu = if boot.kind == Kind::Solo && !console.gpu_options.is_empty() && settings::wants_gpu(boot.settings) { gpu_name() } else { None };
+        let runs = Runs { kind: boot.kind, gpu: gpu.is_some() };
+        let mut options = settings::core_options(console, runs, boot.settings);
         if let Some(key) = console.bios_option {
             options.push((key.to_owned(), bios.file_name.to_owned()));
         }
         if let Some(key) = console.clock_option {
             options.push((key.to_owned(), boot.clock.to_string()));
         }
-        if let Some(tap) = &console.multitap {
-            let value = if boot.players > tap.players_without { tap.on } else { tap.off };
-            options.push((tap.key.to_owned(), value.to_owned()));
-        }
+        options.push((console.multitap.key.to_owned(), multitap.to_owned()));
         for (key, value) in overrides {
             options.retain(|(k, _)| k != key);
             options.push((key.clone(), value.clone()));
@@ -95,6 +110,10 @@ impl Machine {
         let mut core = Core::open(CoreSetup { library: &library, system_dir: &system_dir, save_dir: &save_dir, options, pad_device: console.pad_device })
             .map_err(|e| e.to_string())?;
         core.load_game(boot.disc).map_err(|e| e.to_string())?;
+        // Said now rather than when the player looks for the save a game told them it made.
+        if core.save_ram().len() != console.card_bytes {
+            return Err(format!("the core gave a memory card of {} bytes, not {}", core.save_ram().len(), console.card_bytes));
+        }
         // Every peer runs the same idle frames before play: the machine powers on inside the first
         // one and the BIOS has polled the pads (configuring the multitap) by the end. A state saved
         // before either can't be replayed identically, so rollback must never reach back there.
@@ -107,7 +126,7 @@ impl Machine {
         let mut state = Vec::new();
         core.save_state(&mut state).map_err(|e| e.to_string())?;
         core.load_state(&state).map_err(|e| e.to_string())?;
-        Ok(Machine { core, bios_label: bios.label })
+        Ok(Machine { core, bios_label: bios.label, runs, gpu })
     }
 }
 

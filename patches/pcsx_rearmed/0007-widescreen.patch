@@ -1,0 +1,113 @@
+A widescreen option: the GTE projects 3D narrower, and the picture is shown as wide as that makes up for. It changes what
+the game reads back from the GTE, so every machine of a match takes the same.
+
+diff --git a/frontend/libretro.c b/frontend/libretro.c
+index 92861d33..1a8a0c9a 100644
+--- a/frontend/libretro.c
++++ b/frontend/libretro.c
+@@ -1265,7 +1265,7 @@ void retro_get_system_av_info(struct retro_system_av_info *info)
+    info->geometry.base_height    = geom_height;
+    info->geometry.max_width      = VOUT_MAX_WIDTH;
+    info->geometry.max_height     = VOUT_MAX_HEIGHT;
+-   info->geometry.aspect_ratio   = 4.0 / 3.0;
++   info->geometry.aspect_ratio   = 4.0 / 3.0 * 256 / (256 - Config.WideScreen);
+ }
+ 
+ /* savestates */
+@@ -2575,6 +2575,20 @@ static void update_variables(bool in_flight)
+    }
+ #endif // !DRC_DISABLE
+ 
++   var.value = NULL;
++   var.key = "pcsx_rearmed_widescreen";
++   if (environ_cb(RETRO_ENVIRONMENT_GET_VARIABLE, &var) && var.value)
++   {
++      if (strcmp(var.value, "16:10") == 0)
++         Config.WideScreen = 43;
++      else if (strcmp(var.value, "16:9") == 0)
++         Config.WideScreen = 64;
++      else if (strcmp(var.value, "21:9") == 0)
++         Config.WideScreen = 110;
++      else
++         Config.WideScreen = 0;
++   }
++
+    var.value = NULL;
+    var.key = "pcsx_rearmed_psxclock";
+    if (environ_cb(RETRO_ENVIRONMENT_GET_VARIABLE, &var) && var.value)
+diff --git a/frontend/libretro_core_options.h b/frontend/libretro_core_options.h
+index e12c1287..83a4183d 100644
+--- a/frontend/libretro_core_options.h
++++ b/frontend/libretro_core_options.h
+@@ -540,6 +540,22 @@ struct retro_core_option_v2_definition option_defs_us[] = {
+       },
+       "auto",
+    },
++   {
++      "pcsx_rearmed_widescreen",
++      "(GPU) Widescreen (Restart)",
++      NULL,
++      "Projects 3D for a wide screen, which shows more of the scene to each side. 2D pictures are stretched.",
++      NULL,
++      "video",
++      {
++         { "disabled", NULL },
++         { "16:10", NULL },
++         { "16:9", NULL },
++         { "21:9", NULL },
++         { NULL, NULL },
++      },
++      "disabled",
++   },
+    {
+       "pcsx_rearmed_show_overscan",
+       "(GPU) Horizontal overscan",
+diff --git a/libpcsxcore/gte.c b/libpcsxcore/gte.c
+index ee088bb7..2fbdbbb4 100644
+--- a/libpcsxcore/gte.c
++++ b/libpcsxcore/gte.c
+@@ -565,6 +565,14 @@ static u32 gteMAC123f(psxCP2Regs *regs, s32 vx, s32 vy, s32 vz,
+ 
+ #endif
+ 
++// A point's distance from the middle of the screen, narrower on a wide one: the picture, 4:3 to the game, is shown wide
++// and holds more of the scene to each side.
++static inline force_inline s64 projectX(s32 ir1, s32 quotient)
++{
++	s64 x = (s64)ir1 * quotient;
++	return x - ((x * Config.WideScreen) >> 8);
++}
++
+ static inline force_inline void gteRTPS(psxCP2Regs *regs, int shift, int lm)
+ {
+ 	s32 vx = gteVX0, vy = gteVY0, vz = gteVZ0;
+@@ -592,7 +600,7 @@ static inline force_inline void gteRTPS(psxCP2Regs *regs, int shift, int lm)
+ 	gteSXY0 = gteSXY1;
+ 	gteSXY1 = gteSXY2;
+ 
+-	gteSX2 = limG1(&flags, mac0flags(&flags, gteOFX + (s64)gteIR1 * quotient) >> 16);
++	gteSX2 = limG1(&flags, mac0flags(&flags, gteOFX + projectX(gteIR1, quotient)) >> 16);
+ 	gteSY2 = limG2(&flags, mac0flags(&flags, gteOFY + (s64)gteIR2 * quotient) >> 16);
+ 
+ 	gteMAC0 = mac0 = mac0flags(&flags, gteDQB + (s64)gteDQA * quotient);
+@@ -628,7 +636,7 @@ static inline force_inline void gteRTPT(psxCP2Regs *regs, int shift, int lm)
+ 		sz3 = limD(&flags, sz3);
+ 		quotient = divide(&flags, h, sz3);
+ 		fSZ(v) = sz3;
+-		fSX(v) = limG1(&flags, mac0flags(&flags, gteOFX + (s64)ir1 * quotient) >> 16);
++		fSX(v) = limG1(&flags, mac0flags(&flags, gteOFX + projectX(ir1, quotient)) >> 16);
+ 		fSY(v) = limG2(&flags, mac0flags(&flags, gteOFY + (s64)ir2 * quotient) >> 16);
+ 	}
+ 
+diff --git a/libpcsxcore/psxcommon.h b/libpcsxcore/psxcommon.h
+index 1aefd273..13efd2eb 100644
+--- a/libpcsxcore/psxcommon.h
++++ b/libpcsxcore/psxcommon.h
+@@ -133,6 +133,7 @@ typedef struct {
+ 	int cycle_multiplier; // 100 for 1.0
+ 	int cycle_multiplier_override;
+ 	int gpu_timing_override;
++	u8 WideScreen; // how much narrower 3D is projected, in 1/256: 0 for a 4:3 screen
+ 	s8 GpuListWalking; // -1..1: -1 = auto, 0/1 = off/on
+ 	s8 FractionalFramerate; // -1..1, ~49.75 and ~59.81 instead of 50 and 60
+ 	s8 AlternativeFlip; // -1..1

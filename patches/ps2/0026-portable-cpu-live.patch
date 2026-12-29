@@ -1,0 +1,36 @@
+Portable CPU, live: the option is taken on while the game runs. A match between computers of one kind runs on their
+recompilers and moves to the interpreters when a computer of another kind joins, from the state everyone loads.
+
+--- a/libretro/main.c
++++ b/libretro/main.c
+@@ -1641,9 +1641,11 @@
+ 
+ 	/* Portable CPU: every processor on its interpreter. The recompilers differ between x86-64 and
+ 	 * arm64 in what they compute, the interpreters do not, so machines of either kind that must
+-	 * stay in step (netplay) run this. */
++	 * stay in step (netplay) run this. Live: a match moves onto it when a
++	 * peer of the other kind joins. */
+ 	var.key = "pcsx2_portable_cpu";
+ 	{
++		static bool was_portable = false;
+ 		const bool portable = environ_cb(RETRO_ENVIRONMENT_GET_VARIABLE, &var) && var.value
+ 			&& !strcmp(var.value, "enabled");
+ 		if (portable)
+@@ -1654,6 +1656,17 @@
+ 			s_option_config.Cpu.Recompiler.EnableVU0     = false;
+ 			s_option_config.Cpu.Recompiler.EnableVU1     = false;
+ 		}
++		else if (was_portable)
++		{
++			s_option_config.Cpu.Recompiler.EnableEE      = true;
++			s_option_config.Cpu.Recompiler.EnableFastmem = vm_fastmem_menu_default;
++			s_option_config.Cpu.Recompiler.EnableIOP     = true;
++			s_option_config.Cpu.Recompiler.EnableVU0     = true;
++			s_option_config.Cpu.Recompiler.EnableVU1     = true;
++		}
++		if (portable != was_portable)
++			updated = true;
++		was_portable = portable;
+ 		/* Interpreter.c: idle loops jump to the next event, the same way on every machine. */
+ 		intIdleSkip = portable;
+ 	}

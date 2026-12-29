@@ -2,34 +2,45 @@
 //!
 //! ```text
 //! rewind-host serve --token <hex> [console]           talk to the game window over a loopback WebSocket
-//! rewind-host bench --console ps1 --bios <file> --disc <file> [--frames N] [--warmup N] [--players N] [--dump <file>] [--machine solo]
-//! rewind-host trace --console ps1 --bios <file> --disc <file> [--frames N] [--hash ram|state] [--from <state> --start N] [--dump <file> --dump-at N] [--machine solo]
-//! rewind-host pace --console ps2 --bios <file> --disc <file> --from <state> [--frames N] [--machine solo] [--realtime on] [--options k=v,...] [--pads from-to:buttons:x:y;...] [--dump <state>] [--shot <ppm>]
+//! rewind-host bench --console ps1 --bios <file> --disc <file> [--frames N] [--warmup N] [--players N] [--dump <file>] [--machine portable|native|solo]
+//! rewind-host trace --console ps1 --bios <file> --disc <file> [--frames N] [--hash ram|state] [--from <state> --start N [--warm N [--warm-as <machine>]]] [--dump <file> --dump-at N] [--machine portable|native|solo]
+//! rewind-host pace --console ps2 --bios <file> --disc <file> --from <state> [--frames N] [--machine portable|native|solo] [--realtime on] [--history off] [--profile <file>] [--times <file>] [--options k=v,...] [--pads from-to:buttons:x:y;...] [--dump <state>] [--shot <ppm>]
 //! rewind-host identify --console ps1 --bios <file> | --disc <file>
 //! ```
 
+mod ahead;
 #[cfg(not(target_os = "emscripten"))]
 mod audio;
 mod bench;
+mod cheats;
 mod consoles;
 mod core;
+mod ee;
+#[cfg(not(target_os = "emscripten"))]
+mod gpu;
+mod guesses;
 mod history;
 mod host;
 mod libretro;
 mod machine;
 mod media;
 mod netplay;
-#[cfg(not(target_os = "emscripten"))]
 mod pace;
 mod pad;
+mod place;
 mod priority;
+#[cfg(windows)]
+mod sample;
 mod savefile;
 #[cfg(not(target_os = "emscripten"))]
 mod server;
+mod settings;
 mod store;
 #[cfg(not(target_os = "emscripten"))]
 mod stretch;
 mod trace;
+mod jit;
+mod vu;
 #[cfg(target_os = "emscripten")]
 mod web;
 mod wire;
@@ -38,7 +49,7 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use consoles::Console;
+use consoles::{Console, Kind};
 
 /// `--key value` pairs after the command, and the plain words among them (the desktop passes the console as one).
 struct Args(HashMap<String, String>, Vec<String>);
@@ -75,23 +86,33 @@ impl Args {
         self.required(key).map(PathBuf::from)
     }
 
-    /// `--machine solo` boots the machine a solo session plays (`Console::solo_options`); the default
-    /// `portable` one is what every online peer runs.
-    fn solo(&self) -> Result<bool, String> {
-        match self.get("machine") {
-            None | Some("portable") => Ok(false),
-            Some("solo") => Ok(true),
-            Some(other) => Err(format!("--machine takes portable or solo, not {other}")),
+    /// `--<flag> portable|native|solo`: a kind of machine (consoles.rs `Kind`).
+    fn kind(&self, flag: &str) -> Result<Option<Kind>, String> {
+        match self.get(flag) {
+            None => Ok(None),
+            Some("portable") => Ok(Some(Kind::Portable)),
+            Some("native") => Ok(Some(Kind::Native)),
+            Some("solo") => Ok(Some(Kind::Solo)),
+            Some(other) => Err(format!("--{flag} takes portable, native or solo, not {other}")),
         }
     }
 
-    /// `--options key=value,key=value`: core options changed for one run.
-    fn options(&self) -> Result<Vec<(String, String)>, String> {
-        self.get("options").map_or(Ok(Vec::new()), |list| {
+    /// `--machine`, what the run boots; portable by default.
+    fn machine(&self) -> Result<Kind, String> {
+        Ok(self.kind("machine")?.unwrap_or(Kind::Portable))
+    }
+
+    /// `--<flag> key=value,key=value`: `options`, the core's, and `settings`, the player's, changed for one run.
+    fn pairs(&self, flag: &str) -> Result<Vec<(String, String)>, String> {
+        self.get(flag).map_or(Ok(Vec::new()), |list| {
             list.split(',')
-                .map(|pair| pair.split_once('=').map(|(k, v)| (k.to_owned(), v.to_owned())).ok_or_else(|| format!("--options: {pair} is not key=value")))
+                .map(|pair| pair.split_once('=').map(|(k, v)| (k.to_owned(), v.to_owned())).ok_or_else(|| format!("--{flag}: {pair} is not key=value")))
                 .collect()
         })
+    }
+
+    fn settings(&self) -> Result<settings::Selection, String> {
+        Ok(self.pairs("settings")?.into_iter().collect())
     }
 
     /// `--console <id>`, or the first plain word.
@@ -103,7 +124,7 @@ impl Args {
 
 fn run() -> Result<(), String> {
     let mut argv = std::env::args().skip(1);
-    let command = argv.next().ok_or("usage: rewind-host <serve|bench|trace|pace|identify> [--flags]")?;
+    let command = argv.next().ok_or("usage: rewind-host <serve|bench|trace|pace|identify|gpu> [--flags]")?;
     let args = Args::parse(argv)?;
     match command.as_str() {
         "bench" => bench::run(
@@ -114,7 +135,8 @@ fn run() -> Result<(), String> {
             args.count("warmup", bench::DEFAULT_WARMUP_FRAMES)?,
             args.count("players", bench::DEFAULT_PLAYERS)?,
             args.get("dump").map(std::path::Path::new),
-            args.solo()?,
+            args.machine()?,
+            &args.settings()?,
         ),
         "trace" => trace::run(
             args.console()?,
@@ -123,7 +145,7 @@ fn run() -> Result<(), String> {
             args.count("frames", bench::DEFAULT_FRAMES)?,
             args.count("players", bench::DEFAULT_PLAYERS)?,
             match args.get("from") {
-                Some(path) => Some(trace::Resume { frame: args.count("start", 0)?, path: path.as_ref() }),
+                Some(path) => Some(trace::Resume { frame: args.count("start", 0)?, warm: args.count("warm", 0)?, warm_as: args.kind("warm-as")?, path: path.as_ref() }),
                 None => None,
             },
             match (args.get("dump"), args.get("dump-ram")) {
@@ -141,24 +163,34 @@ fn run() -> Result<(), String> {
                 Some("state") => trace::Hash::State,
                 Some(other) => return Err(format!("--hash takes ram or state, not {other}")),
             },
-            args.solo()?,
+            args.machine()?,
+            &args.settings()?,
         ),
-        #[cfg(not(target_os = "emscripten"))]
         "pace" => pace::run(pace::Run {
             console: args.console()?,
             bios: &args.path("bios")?,
             disc: &args.path("disc")?,
             from: &args.path("from")?,
             frames: args.count("frames", bench::DEFAULT_FRAMES)?,
-            solo: args.solo()?,
+            kind: args.machine()?,
             realtime: args.get("realtime") == Some("on"),
-            options: args.options()?,
+            history: args.get("history") != Some("off"),
+            settings: args.settings()?,
+            options: args.pairs("options")?,
             pads: args.get("pads").map(pace::parse_pads).transpose()?,
             dump: args.get("dump").map(std::path::Path::new),
             shot: args.get("shot").map(std::path::Path::new),
+            profile: args.get("profile").map(std::path::Path::new),
+            times: args.get("times").map(std::path::Path::new),
         }),
         #[cfg(not(target_os = "emscripten"))]
         "serve" => server::run(args.console()?, args.required("token")?),
+        // The GPU a solo PS2 would draw on: what to run first where its picture is slow.
+        #[cfg(not(target_os = "emscripten"))]
+        "gpu" => {
+            println!("{}", gpu::adapter_name().ok_or("no GPU with a Vulkan driver: the processor draws")?);
+            Ok(())
+        }
         "identify" => {
             let console = args.console()?;
             let line = match (args.get("bios"), args.get("disc")) {

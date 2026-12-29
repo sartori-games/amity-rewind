@@ -22,24 +22,25 @@ root="$(cd "$(dirname "$0")/.." && pwd)"
 console="${1:?usage: build-web.sh <console> [out-dir]}"
 out="${2:-$root/dist/web-$console}"
 # threaded: the console's extra link flags; cargo_args and rustflags how rust-std is built for them. PS1 leaves
-# them empty, so they expand as ${a[@]+"${a[@]}"}: macOS's bash 3.2 calls an empty array unbound under `set -u`.
+# the first two empty, so they expand as ${a[@]+"${a[@]}"}: macOS's bash 3.2 calls an empty array unbound under `set -u`.
 threaded=()
 module=rewind-host.js
 toolchain=()
 cargo_args=()
-rustflags=()
+# Every browser that can open the window has them (Safari since 16.4), and states are hashed with them.
+rustflags=(-C target-feature=+simd128)
 case "$console" in
   ps1) ;;
   ps2)
     # The pool is made before the module runs: a thread the core starts while its caller waits must
-    # not wait for a Worker to load. LRPS2 runs the EE, the GS (MTGS) and a few helpers; 8 has room.
+    # not wait for a Worker to load. LRPS2 runs the EE, VU1 and up to four rasterizers in it; 8 has room.
     # 256 MB to start: the EE's 32 MB, the IOP's, the VUs', the GS's 4 MB VRAM and its software renderer's
     # buffers are all made at load. setjmp/longjmp as wasm exceptions: the interpreter leaves a block by one.
     threaded=(-pthread -sPTHREAD_POOL_SIZE=8 -sMAXIMUM_MEMORY=4GB -sINITIAL_MEMORY=256MB -sSUPPORT_LONGJMP=wasm -lc++ -lc++abi)
     module=rewind_host.js
     toolchain=(+nightly)
     cargo_args=(-Z build-std=std,panic_unwind)
-    rustflags=(-C target-feature=+atomics,+bulk-memory,+mutable-globals)
+    rustflags+=(-C target-feature=+atomics,+bulk-memory,+mutable-globals)
     ;;
   *) echo "unknown console $console" >&2; exit 1 ;;
 esac
@@ -76,8 +77,7 @@ build node "${node[@]}"
 cat >"$out/node/rewind-host" <<WRAPPER
 #!/usr/bin/env node
 // The browser's rewind-host as a command line: \`rewind-host trace ...\` as the desktop's binary takes it.
-import { dirname, join } from 'node:path'
-const { default: createRewindHost } = await import(join(dirname(import.meta.filename), '$module'))
+const { default: createRewindHost } = await import(new URL('$module', import.meta.url).href)
 const host = await createRewindHost()
 // main's status, or the one it gave exit(); the core's threads would keep Node running otherwise.
 process.exit(host.callMain(process.argv.slice(2)))

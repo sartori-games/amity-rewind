@@ -1,0 +1,20 @@
+A copy within the vram whose source and destination overlap (a game that scrolls a picture) went through memcpy, whose
+result there is each C library's own: a Windows, a Mac and a browser could compute different machines. The console reads
+ahead of what it writes, as memmove does.
+
+diff --git a/plugins/gpulib/gpu.c b/plugins/gpulib/gpu.c
+index 81aff999..d2ba5bf8 100644
+--- a/plugins/gpulib/gpu.c
++++ b/plugins/gpulib/gpu.c
+@@ -689,8 +689,9 @@ int do_vram_copy(uint16_t *vram, const uint32_t *ex_regs, const uint32_t *params
+   {
+     uint32_t sy1 = sy, dy1 = dy;
+     for (y = 0; y < h; y++, sy1++, dy1++) {
+-      memcpy(VRAM_MEM_XY(vram, dx, dy1 & 0x1ff),
+-             VRAM_MEM_XY(vram, sx, sy1 & 0x1ff), w * 2);
++      // the two may overlap, and each platform's memcpy then leaves something else in vram
++      memmove(VRAM_MEM_XY(vram, dx, dy1 & 0x1ff),
++              VRAM_MEM_XY(vram, sx, sy1 & 0x1ff), w * 2);
+     }
+   }
+ 

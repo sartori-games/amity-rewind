@@ -1,0 +1,3655 @@
+The vector units' interpreters, three times as fast. A pair of instructions is decoded once and kept until its words
+change; the four lanes of a register are computed together (VUvec.h: SSE4.1, NEON and wasm); and what a pair waits for is
+read from a table by register instead of from the pipelines' queue. Cycles, stalls and flags' timing are the old
+interpreter's: with its arithmetic behind the new step, the machine ends 320 frames of GTA Liberty City Stories in the same state.
+
+The arithmetic is now the recompilers' (microVU's): IEEE single under the unit's control register (toward zero, denormals
+as zero), operands of the largest exponent clamped to the largest float, never fused, and only Z and S in the MAC flags.
+It costs a few instructions where ps2float's integers cost a hundred, and gives the same bits on x86-64, on ARM and in
+wasm, which has no such register: there a sum's error (TwoSum) or a product in double says which way it was rounded.
+
+diff --git a/common/FPControl.h b/common/FPControl.h
+index b9a220c84..795211810 100644
+--- a/common/FPControl.h
++++ b/common/FPControl.h
+@@ -26,7 +26,7 @@ enum FPRoundMode
+ /* wasm has one floating-point environment: nearest rounding, no flush to zero, no traps. The register
+  * is kept per thread, as the hardware's is, so the configuration code reads what it wrote and the few
+  * host-float instructions round the way the desktop's register would make them (pcsx2/HostFloatRounding.h); the
+- * rest of the PS2's arithmetic is ps2float's, in integers, and never reads it. */
++ * rest of the arithmetic there is made without it: the vector units' by VUvec.h, the EE's in ps2float's integers. */
+ typedef struct FPControlRegister
+ {
+ 	u32 bitmask;
+diff --git a/pcsx2/HostFloatRounding.h b/pcsx2/HostFloatRounding.h
+index 46ad9e18d..06ed6e5a7 100644
+--- a/pcsx2/HostFloatRounding.h
++++ b/pcsx2/HostFloatRounding.h
+@@ -1,6 +1,6 @@
+ /* Host float arithmetic under a rounding mode wasm does not have.
+  *
+- * A few instructions compute in host float and double rather than in ps2float's integers: the EFU's
++ * A few instructions compute in host double and through the C library, not by lanes (VUvec.h) or in ps2float's integers: the EFU's
+  * ESADD, ERSADD, ELENG, ERLENG, ESUM, EATAN* and ESIN, and the EE's CVT.S. The desktop runs them with
+  * the EE's or the VU's control register live, by default rounding toward zero with denormals flushed
+  * (fpcr_emu_default). wasm rounds to nearest and has no control register, so the browser's machine
+diff --git a/pcsx2/VU0microInterp.c b/pcsx2/VU0microInterp.c
+index 5ff5320fc..d308dc99c 100644
+--- a/pcsx2/VU0microInterp.c
++++ b/pcsx2/VU0microInterp.c
+@@ -22,191 +22,16 @@
+ #include "ps2/HwInternal.h"
+ #include "HotConfig.h"
+ 
+-static void _vu0ExecUpper(VURegs* VU, u32* ptr)
++/* The program that just ran its last pair is over: its results have landed. */
++static void vu_program_ended(VURegs* VU)
+ {
+-	VU->code = ptr[1];
+-	VU0_UPPER_OPCODE[VU->code & 0x3f]();
++	vuRegs[0].VI[REG_VPU_STAT].UL &= ~0x1;
++	vif0Regs.stat.VEW = false;
+ }
+ 
+-static void _vu0ExecLower(VURegs* VU, u32* ptr)
+-{
+-	VU->code = ptr[0];
+-	VU0_LOWER_OPCODE[VU->code >> 25]();
+-}
+-
+-static void _vu0Exec(VURegs* VU)
+-{
+-	_VURegsNum lregs;
+-	_VURegsNum uregs;
+-	u64 cyclesBeforeOp;
+-	u32* ptr = (u32*)&VU->Micro[VU->VI[REG_TPC].UL];
+-	VU->VI[REG_TPC].UL += 8;
+-
+-	if (ptr[1] & 0x40000000) /* E flag */
+-	{
+-		VU->ebit = 2;
+-	}
+-	if (ptr[1] & 0x20000000 && VU == &vuRegs[0]) /* M flag */
+-	{
+-		VU->flags |= VUFLAG_MFLAGSET;
+-	}
+-	if (ptr[1] & 0x10000000) /* D flag */
+-	{
+-		if (vuRegs[0].VI[REG_FBRST].UL & 0x4)
+-		{
+-			vuRegs[0].VI[REG_VPU_STAT].UL |= 0x2;
+-			hwIntcIrq(INTC_VU0);
+-			VU->ebit = 1;
+-		}
+-	}
+-	if (ptr[1] & 0x08000000) /* T flag */
+-	{
+-		if (vuRegs[0].VI[REG_FBRST].UL & 0x8)
+-		{
+-			vuRegs[0].VI[REG_VPU_STAT].UL |= 0x4;
+-			hwIntcIrq(INTC_VU0);
+-			VU->ebit = 1;
+-		}
+-	}
+-
+-	VU->code = ptr[1];
+-	VU0regs_UPPER_OPCODE[VU->code & 0x3f](&uregs);
+-
+-	cyclesBeforeOp = vuRegs[0].cycle - 1;
+-
+-	_vuTestUpperStalls(VU, &uregs);
+-
+-	/* check upper flags */
+-	if (ptr[1] & 0x80000000) /* I flag */
+-	{
+-		_vuTestPipes(VU);
+-
+-		if (VU->VIBackupCycles > 0)
+-			VU->VIBackupCycles -= pcsx2_min_i((u8)(vuRegs[0].cycle - cyclesBeforeOp), VU->VIBackupCycles);
+-
+-		_vu0ExecUpper(VU, ptr);
+-
+-		VU->VI[REG_I].UL = ptr[0];
+-		memset(&lregs, 0, sizeof(lregs));
+-	}
+-	else
+-	{
+-		VECTOR _VF;
+-		VECTOR _VFc;
+-		REG_VI _VI;
+-		REG_VI _VIc;
+-		int vfreg = 0;
+-		int vireg = 0;
+-		int discard = 0;
+-
+-		VU->code = ptr[0];
+-		lregs.cycles = 0;
+-		VU0regs_LOWER_OPCODE[VU->code >> 25](&lregs);
+-		_vuTestLowerStalls(VU, &lregs);
+-
+-		_vuTestPipes(VU);
+-		if (VU->VIBackupCycles > 0)
+-			VU->VIBackupCycles -= pcsx2_min_i((u8)(vuRegs[0].cycle - cyclesBeforeOp), VU->VIBackupCycles);
+-
+-		if (uregs.VFwrite)
+-		{
+-			if (lregs.VFwrite == uregs.VFwrite)
+-			{
+-				/* log_cb(RETRO_LOG_WARN, "*PCSX2*: Warning, VF write to the same reg in both lower/upper cycle\n"); */
+-				discard = 1;
+-			}
+-			if (lregs.VFread0 == uregs.VFwrite ||
+-				lregs.VFread1 == uregs.VFwrite)
+-			{
+-				_VF = VU->VF[uregs.VFwrite];
+-				vfreg = uregs.VFwrite;
+-			}
+-		}
+-		if (uregs.VIread & (1 << REG_CLIP_FLAG))
+-		{
+-			if (lregs.VIwrite & (1 << REG_CLIP_FLAG))
+-			{
+-				/* log_cb(RETRO_LOG_WARN, "*PCSX2*: Warning, VI write to the same reg in both lower/upper cycle\n"); */
+-				discard = 1;
+-			}
+-			if (lregs.VIread & (1 << REG_CLIP_FLAG))
+-			{
+-				_VI   = vuRegs[0].VI[REG_CLIP_FLAG];
+-				vireg = REG_CLIP_FLAG;
+-			}
+-		}
+-
+-		_vu0ExecUpper(VU, ptr);
+-
+-		if (discard == 0)
+-		{
+-			if (vfreg)
+-			{
+-				_VFc = VU->VF[vfreg];
+-				VU->VF[vfreg] = _VF;
+-			}
+-			if (vireg)
+-			{
+-				_VIc = VU->VI[vireg];
+-				VU->VI[vireg] = _VI;
+-			}
+-
+-			_vu0ExecLower(VU, ptr);
+-
+-			if (vfreg)
+-			{
+-				VU->VF[vfreg] = _VFc;
+-			}
+-			if (vireg)
+-			{
+-				VU->VI[vireg] = _VIc;
+-			}
+-		}
+-	}
++#include "VUstep.h"
+ 
+-	if (uregs.pipe == VUPIPE_FMAC || lregs.pipe == VUPIPE_FMAC)
+-		_vuClearFMAC(VU);
+-
+-	_vuAddUpperStalls(VU, &uregs);
+-	_vuAddLowerStalls(VU, &lregs);
+-
+-	if (VU->branch > 0)
+-	{
+-		if (VU->branch-- == 1)
+-		{
+-			VU->VI[REG_TPC].UL = VU->branchpc;
+-
+-			if (VU->takedelaybranch)
+-			{
+-				VU->branch = 1;
+-				VU->branchpc = VU->delaybranchpc;
+-				VU->takedelaybranch = false;
+-			}
+-		}
+-	}
+-
+-	if (VU->ebit > 0)
+-	{
+-		if (VU->ebit-- == 1)
+-		{
+-			VU->VIBackupCycles = 0;
+-			_vuFlushAll(VU);
+-			vuRegs[0].VI[REG_VPU_STAT].UL &= ~0x1; /* E flag */
+-			vif0Regs.stat.VEW = false;
+-		}
+-	}
+-
+-	/* Progress the write position of the FMAC pipeline by one place */
+-	if (uregs.pipe == VUPIPE_FMAC || lregs.pipe == VUPIPE_FMAC)
+-		VU->fmacwritepos = (VU->fmacwritepos + 1) & 3;
+-}
+-
+-void vu0Exec(VURegs* VU)
+-{
+-	vuRegs[0].VI[REG_TPC].UL &= VU0_PROGMASK;
+-	VU->cycle++;
+-	_vu0Exec(VU);
+-}
++static VuPair vu0_pairs[VU0_PROGSIZE / 8];
+ 
+ /* -------------------------------------------------------------------------------------- */
+ /* VU0microInterpreter */
+@@ -230,11 +55,13 @@ static void interp_vu0_execute(u32 cycles)
+ {
+ 	const u64 fpcr = emu_fpcr_set_vu(0);
+ 	const int cycle_rate = emu_hot_ee_cycle_rate;
++	VuReady ready;
+ 	u64 startcycles;
+ 
+ 	vuRegs[0].VI[REG_TPC].UL <<= 3;
+ 	vuRegs[0].flags &= ~VUFLAG_MFLAGSET;
+ 	startcycles = vuRegs[0].cycle;
++	vu_ready_start(&vuRegs[0], &ready);
+ 	while ((vuRegs[0].cycle - startcycles) < cycles)
+ 	{
+ 		if (!(vuRegs[0].VI[REG_VPU_STAT].UL & 0x1))
+@@ -250,7 +77,7 @@ static void interp_vu0_execute(u32 cycles)
+ 		if (vuRegs[0].flags & VUFLAG_MFLAGSET)
+ 			break;
+ 
+-		vu0Exec(&vuRegs[0]);
++		vu_step(&vuRegs[0], vu0_pairs, &ready, VU0_PROGMASK, 0);
+ 	}
+ 
+ 	vuRegs[0].VI[REG_TPC].UL >>= 3;
+diff --git a/pcsx2/VU1microInterp.c b/pcsx2/VU1microInterp.c
+index 6ddc97c47..745416d1a 100644
+--- a/pcsx2/VU1microInterp.c
++++ b/pcsx2/VU1microInterp.c
+@@ -27,6 +27,22 @@
+ /* REWIND_PS2_VU1TRACE: at the end of every VU1 program, where it started, the VU's clock and a hash
+  * of its registers and data memory, to name the first program two engines disagree on. */
+ static u32 lab_vu1_pairs;
++
++/* REWIND_PS2_VU1PC: every 1024th pair's address and words, for where VU1 spends its time. */
++static void lab_vu1_pair(const VURegs* VU)
++{
++	static int pcs = -1;
++	lab_vu1_pairs++;
++	if (pcs < 0)
++		pcs = getenv("REWIND_PS2_VU1PC") != NULL;
++	if (pcs && (lab_vu1_pairs & 1023) == 0)
++	{
++		const u32 pc = VU->VI[REG_TPC].UL & VU1_PROGMASK;
++		const u32* const words = (const u32*)&VU->Micro[pc];
++		fprintf(stderr, "vpc %04x %08x %08x\n", pc, words[1], words[0]);
++	}
++}
++
+ static void lab_vu1_program_end(VURegs* VU)
+ {
+ 	static int on = -1;
+@@ -47,216 +63,29 @@ static void lab_vu1_program_end(VURegs* VU)
+ }
+ #endif
+ 
+-static void _vu1ExecUpper(VURegs* VU, u32* ptr)
+-{
+-	VU->code = ptr[1];
+-	VU1_UPPER_OPCODE[VU->code & 0x3f]();
+-}
+-
+-static void _vu1ExecLower(VURegs* VU, u32* ptr)
++/* The program that just ran its last pair is over: its results have landed. */
++static void vu_program_ended(VURegs* VU)
+ {
+-	VU->code = ptr[0];
+-	VU1_LOWER_OPCODE[VU->code >> 25]();
+-}
+-
+-static void _vu1Exec(VURegs* VU)
+-{
+-	_VURegsNum lregs;
+-	_VURegsNum uregs;
+-	u64 cyclesBeforeOp;
+-	u32* ptr;
+-
+-	ptr = (u32*)&VU->Micro[VU->VI[REG_TPC].UL];
+-	VU->VI[REG_TPC].UL += 8;
+-#ifdef REWIND_LAB
+-	lab_vu1_pairs++;
+-	{
+-		/* REWIND_PS2_VU1PC: every 1024th pair's address and words, for where VU1 spends its time. */
+-		static int pcs = -1;
+-		if (pcs < 0)
+-			pcs = getenv("REWIND_PS2_VU1PC") != NULL;
+-		if (pcs && (lab_vu1_pairs & 1023) == 0)
+-			fprintf(stderr, "vpc %04x %08x %08x\n", VU->VI[REG_TPC].UL - 8, ptr[1], ptr[0]);
+-	}
+-#endif
+-
+-	if (ptr[1] & 0x40000000) /* E flag */
+-	{
+-		VU->ebit = 2;
+-	}
+-	if (ptr[1] & 0x10000000) /* D flag */
+-	{
+-		if (vuRegs[0].VI[REG_FBRST].UL & 0x400)
+-		{
+-			vuRegs[0].VI[REG_VPU_STAT].UL |= 0x200;
+-			hwIntcIrq(INTC_VU1);
+-			VU->ebit = 1;
+-		}
+-	}
+-	if (ptr[1] & 0x08000000) /* T flag */
+-	{
+-		if (vuRegs[0].VI[REG_FBRST].UL & 0x800)
+-		{
+-			vuRegs[0].VI[REG_VPU_STAT].UL |= 0x400;
+-			hwIntcIrq(INTC_VU1);
+-			VU->ebit = 1;
+-		}
+-	}
+-
+-	VU->code = ptr[1];
+-	VU1regs_UPPER_OPCODE[VU->code & 0x3f](&uregs);
+-
+-	cyclesBeforeOp = vuRegs[1].cycle - 1;
+-
+-	_vuTestUpperStalls(VU, &uregs);
+-
+-	/* check upper flags */
+-	if (ptr[1] & 0x80000000) /* I Flag (Lower op is a float) */
+-	{
+-		_vuTestPipes(VU);
+-
+-		if (VU->VIBackupCycles > 0)
+-			VU->VIBackupCycles -= pcsx2_min_i((u8)(vuRegs[1].cycle - cyclesBeforeOp), VU->VIBackupCycles);
+-
+-		_vu1ExecUpper(VU, ptr);
+-
+-		VU->VI[REG_I].UL = ptr[0];
+-		/* Lower not used, set to 0 to fill in the FMAC stall gap */
+-		/* Could probably get away with just running upper stalls, but lets not tempt fate. */
+-		memset(&lregs, 0, sizeof(lregs));
+-	}
+-	else
+-	{
+-		VECTOR _VF;
+-		VECTOR _VFc;
+-		REG_VI _VI;
+-		REG_VI _VIc;
+-		int vfreg = 0;
+-		int vireg = 0;
+-		int discard = 0;
+-
+-		VU->code = ptr[0];
+-		lregs.cycles = 0;
+-		VU1regs_LOWER_OPCODE[VU->code >> 25](&lregs);
+-
+-		_vuTestLowerStalls(VU, &lregs);
+-		_vuTestPipes(VU);
+-
+-		if (VU->VIBackupCycles > 0)
+-			VU->VIBackupCycles-= pcsx2_min_i((u8)(vuRegs[1].cycle- cyclesBeforeOp), VU->VIBackupCycles);
+-
+-		if (uregs.VFwrite)
+-		{
+-			if (lregs.VFwrite == uregs.VFwrite)
+-			{
+-				/* log_cb(RETRO_LOG_WARN, "*PCSX2*: Warning, VF write to the same reg in both lower/upper cycle pc=%x\n", VU->VI[REG_TPC].UL); */
+-				discard = 1;
+-			}
+-			if (lregs.VFread0 == uregs.VFwrite ||
+-				lregs.VFread1 == uregs.VFwrite)
+-			{
+-				_VF = VU->VF[uregs.VFwrite];
+-				vfreg = uregs.VFwrite;
+-			}
+-		}
+-		if (uregs.VIwrite & (1 << REG_CLIP_FLAG))
+-		{
+-			if (lregs.VIwrite & (1 << REG_CLIP_FLAG))
+-			{
+-				/* log_cb(RETRO_LOG_WARN, "*PCSX2*: Warning, VI write to the same reg in both lower/upper cyclepc=%x\n", VU->VI[REG_TPC].UL); */
+-				discard = 1;
+-			}
+-			if (lregs.VIread & (1 << REG_CLIP_FLAG))
+-			{
+-				/* log_cb(RETRO_LOG_WARN, "*PCSX2*: Warning, VI read same cycle as write pc=%x\n", VU->VI[REG_TPC].UL); */
+-				_VI = VU->VI[REG_CLIP_FLAG];
+-				vireg = REG_CLIP_FLAG;
+-			}
+-		}
+-
+-		_vu1ExecUpper(VU, ptr);
+-
+-		if (discard == 0)
+-		{
+-			if (vfreg)
+-			{
+-				_VFc = VU->VF[vfreg];
+-				VU->VF[vfreg] = _VF;
+-			}
+-			if (vireg)
+-			{
+-				_VIc = VU->VI[vireg];
+-				VU->VI[vireg] = _VI;
+-			}
+-
+-			_vu1ExecLower(VU, ptr);
+-
+-			if (vfreg)
+-			{
+-				VU->VF[vfreg] = _VFc;
+-			}
+-			if (vireg)
+-			{
+-				VU->VI[vireg] = _VIc;
+-			}
+-		}
+-	}
+-	/* Clear an FMAC read for use */
+-	if (uregs.pipe == VUPIPE_FMAC || lregs.pipe == VUPIPE_FMAC)
+-		_vuClearFMAC(VU);
+-
+-	_vuAddUpperStalls(VU, &uregs);
+-	_vuAddLowerStalls(VU, &lregs);
+-
+-	if (VU->branch > 0)
+-	{
+-		if (VU->branch-- == 1)
+-		{
+-			VU->VI[REG_TPC].UL = VU->branchpc;
+-
+-			if (VU->takedelaybranch)
+-			{
+-				VU->branch = 1;
+-				VU->branchpc = VU->delaybranchpc;
+-				VU->takedelaybranch = false;
+-			}
+-		}
+-	}
+-
+-	if (VU->ebit > 0)
+-	{
+-		if (VU->ebit-- == 1)
+-		{
+-			VU->VIBackupCycles = 0;
+-			_vuFlushAll(VU);
+ #ifdef REWIND_LAB
+-			lab_vu1_program_end(VU);
++	lab_vu1_program_end(VU);
+ #endif
+-			vuRegs[0].VI[REG_VPU_STAT].UL &= ~0x100;
+-			vif1Regs.stat.VEW = false;
+-
+-			if(vuRegs[1].xgkickenable)
+-				_vuXGKICKTransfer(0, true);
+-			/* In instant VU mode, VU1 goes WAY ahead of the CPU, */
+-			/* making the XGKick fall way behind */
+-			/* We also have some code to update it in VIF Unpacks too, */
+-			/* since in some games (Aggressive Inline) overwrite the XGKick data */
+-			/* VU currently flushes XGKICK on end, so this isn't needed, yet */
+-			if (EMU_INSTANT_VU1)
+-				vuRegs[1].xgkicklastcycle = cpuRegs.cycle;
+-		}
+-	}
+-
+-	/* Progress the write position of the FMAC pipeline by one place */
+-	if (uregs.pipe == VUPIPE_FMAC || lregs.pipe == VUPIPE_FMAC)
+-		VU->fmacwritepos = (VU->fmacwritepos + 1) & 3;
++	vuRegs[0].VI[REG_VPU_STAT].UL &= ~0x100;
++	vif1Regs.stat.VEW = false;
++
++	if (VU->xgkickenable)
++		_vuXGKICKTransfer(0, true);
++	/* In instant VU mode, VU1 goes WAY ahead of the CPU, */
++	/* making the XGKick fall way behind */
++	/* We also have some code to update it in VIF Unpacks too, */
++	/* since in some games (Aggressive Inline) overwrite the XGKick data */
++	/* VU currently flushes XGKICK on end, so this isn't needed, yet */
++	if (EMU_INSTANT_VU1)
++		VU->xgkicklastcycle = cpuRegs.cycle;
+ }
+ 
+-void vu1Exec(VURegs* VU)
+-{
+-	VU->cycle++;
+-	_vu1Exec(VU);
+-}
++#include "VUstep.h"
++
++static VuPair vu1_pairs[VU1_PROGSIZE / 8];
+ 
+ static void interp_vu1_reset(void)
+ {
+@@ -276,10 +105,12 @@ static void interp_vu1_set_start_pc(u32 startPC)
+ static void interp_vu1_execute(u32 cycles)
+ {
+ 	const u64 fpcr = emu_fpcr_set_vu(1);
++	VuReady ready;
+ 	u64 startcycles;
+ 
+ 	vuRegs[1].VI[REG_TPC].UL <<= 3;
+ 	startcycles = vuRegs[1].cycle;
++	vu_ready_start(&vuRegs[1], &ready);
+ 
+ 	while ((vuRegs[1].cycle - startcycles) < cycles)
+ 	{
+@@ -292,8 +123,10 @@ static void interp_vu1_execute(u32 cycles)
+ 			}
+ 			break;
+ 		}
+-		vuRegs[1].VI[REG_TPC].UL &= VU1_PROGMASK;
+-		vu1Exec(&vuRegs[1]);
++#ifdef REWIND_LAB
++		lab_vu1_pair(&vuRegs[1]);
++#endif
++		vu_step(&vuRegs[1], vu1_pairs, &ready, VU1_PROGMASK, 1);
+ 	}
+ 	vuRegs[1].VI[REG_TPC].UL >>= 3;
+ 	vuRegs[1].nextBlockCycles = (vuRegs[1].cycle - cpuRegs.cycle) + 1;
+diff --git a/pcsx2/VUfmac.h b/pcsx2/VUfmac.h
+new file mode 100755
+index 000000000..f7a1e5ba9
+--- /dev/null
++++ b/pcsx2/VUfmac.h
+@@ -0,0 +1,163 @@
++/* The VU's vector instructions for the interpreters, their four lanes at once (VUvec.h).
++ *
++ * Included by VUops.c alone, after its field macros. An instruction writes the lanes its code names and
++ * leaves the others; the arithmetic ones also write each lane's zero and sign bits to the MAC flags
++ * (x in a nibble's bit 3), clearing those of the lanes they don't write, and their summary to the status
++ * flag. Overflow and underflow are never raised: a result saturates or becomes zero, as the
++ * recompilers have it. */
++
++#ifndef PCSX2_VUFMAC_H
++#define PCSX2_VUFMAC_H
++
++#include "VUvec.h"
++
++/* The lanes an instruction's xyzw field names, all bits set in each. */
++PCSX2_ALIGN(16) static const u32 vu_lane_masks[16][4] = {
++#define VU_LANES(f) { (f) & 8 ? ~0u : 0, (f) & 4 ? ~0u : 0, (f) & 2 ? ~0u : 0, (f) & 1 ? ~0u : 0 }
++	VU_LANES(0), VU_LANES(1), VU_LANES(2),  VU_LANES(3),  VU_LANES(4),  VU_LANES(5),  VU_LANES(6),  VU_LANES(7),
++	VU_LANES(8), VU_LANES(9), VU_LANES(10), VU_LANES(11), VU_LANES(12), VU_LANES(13), VU_LANES(14), VU_LANES(15)
++#undef VU_LANES
++};
++
++/* vv_bits' order (x in bit 0) to the flags' (x in bit 3). */
++static const u8 vu_flag_nibble[16] = { 0, 8, 4, 12, 2, 10, 6, 14, 1, 9, 5, 13, 3, 11, 7, 15 };
++
++#define VU_MASK vv_load(vu_lane_masks[_XYZW])
++#define VU_FS   vv_load(&VU->VF[_Fs_])
++#define VU_FT   vv_load(&VU->VF[_Ft_])
++
++enum VuFmacOp { VU_OP_ADD, VU_OP_SUB, VU_OP_MUL, VU_OP_MADD, VU_OP_MSUB };
++
++static __fi VuVec vu_compute(enum VuFmacOp op, VuVec acc, VuVec fs, VuVec ft)
++{
++	fs = vv_operand(fs);
++	ft = vv_operand(ft);
++	switch (op)
++	{
++		case VU_OP_ADD:  return vv_fadd(fs, ft);
++		case VU_OP_SUB:  return vv_fsub(fs, ft);
++		case VU_OP_MUL:  return vv_fmul(fs, ft);
++		case VU_OP_MADD: return vv_fadd(vv_operand(acc), vv_fmul(fs, ft));
++		case VU_OP_MSUB:
++		default:         return vv_fsub(vv_operand(acc), vv_fmul(fs, ft));
++	}
++}
++
++/* Writes r's lanes under mask to `to` (none for a write to VF0) and the flags they raise. */
++static __fi void vu_write_flagged(VURegs* VU, VECTOR* to, VuVec r, VuVec mask)
++{
++	const u32 zero = vu_flag_nibble[vv_bits(vv_and(vv_eq(vv_add(r, r), vv_splat(0)), mask))];
++	const u32 sign = vu_flag_nibble[vv_bits(vv_and(r, mask))];
++	VU->macflag    = zero | (sign << 4);
++	VU->statusflag = (zero != 0) | ((sign != 0) << 1);
++	if (to != &VU->VF[0])
++		vv_store(to, vv_pick(mask, r, vv_load(to)));
++}
++
++/* Every arithmetic instruction: fs against ft, one ft lane, I or Q; into fd or the accumulator. */
++#define VU_FMAC(NAME, OP, FT, TO) \
++	static __fi void _vu##NAME(VURegs* VU) \
++	{ \
++		vu_write_flagged(VU, TO, vu_compute(OP, vv_load(&VU->ACC), VU_FS, FT), VU_MASK); \
++	}
++
++#define VU_FMAC_FORMS(NAME, OP, TO) \
++	VU_FMAC(NAME,    OP, VU_FT, TO) \
++	VU_FMAC(NAME##i, OP, vv_splat(VU->VI[REG_I].UL), TO) \
++	VU_FMAC(NAME##q, OP, vv_splat(VU->VI[REG_Q].UL), TO) \
++	VU_FMAC(NAME##x, OP, vv_lanes(VU_FT, 0, 0, 0, 0), TO) \
++	VU_FMAC(NAME##y, OP, vv_lanes(VU_FT, 1, 1, 1, 1), TO) \
++	VU_FMAC(NAME##z, OP, vv_lanes(VU_FT, 2, 2, 2, 2), TO) \
++	VU_FMAC(NAME##w, OP, vv_lanes(VU_FT, 3, 3, 3, 3), TO)
++
++VU_FMAC_FORMS(ADD,   VU_OP_ADD,  &VU->VF[_Fd_])
++VU_FMAC_FORMS(SUB,   VU_OP_SUB,  &VU->VF[_Fd_])
++VU_FMAC_FORMS(MUL,   VU_OP_MUL,  &VU->VF[_Fd_])
++VU_FMAC_FORMS(MADD,  VU_OP_MADD, &VU->VF[_Fd_])
++VU_FMAC_FORMS(MSUB,  VU_OP_MSUB, &VU->VF[_Fd_])
++VU_FMAC_FORMS(ADDA,  VU_OP_ADD,  &VU->ACC)
++VU_FMAC_FORMS(SUBA,  VU_OP_SUB,  &VU->ACC)
++VU_FMAC_FORMS(MULA,  VU_OP_MUL,  &VU->ACC)
++VU_FMAC_FORMS(MADDA, VU_OP_MADD, &VU->ACC)
++VU_FMAC_FORMS(MSUBA, VU_OP_MSUB, &VU->ACC)
++
++/* The outer product's halves write x, y and z whatever the field says, and leave w's flags. */
++static __fi void vu_outer_product(VURegs* VU, enum VuFmacOp op, VECTOR* to)
++{
++	const VuVec fs = VU_FS;
++	const VuVec ft = VU_FT;
++	const u32 w_flags = VU->macflag & 0x1111;
++	vu_write_flagged(VU, to, vu_compute(op, vv_load(&VU->ACC), vv_lanes(fs, 1, 2, 0, 3), vv_lanes(ft, 2, 0, 1, 3)),
++		vv_load(vu_lane_masks[0xE]));
++	VU->macflag |= w_flags;
++	VU->statusflag |= ((w_flags & 0x000F) != 0) | (((w_flags & 0x00F0) != 0) << 1);
++}
++
++static __fi void _vuOPMULA(VURegs* VU) { vu_outer_product(VU, VU_OP_MUL, &VU->ACC); }
++static __fi void _vuOPMSUB(VURegs* VU) { vu_outer_product(VU, VU_OP_MSUB, &VU->VF[_Fd_]); }
++
++/* A write without flags, dropped when it names VF0. */
++static __fi void vu_write(VURegs* VU, u32 reg, VuVec r)
++{
++	if (reg != 0)
++		vv_store(&VU->VF[reg], vv_pick(VU_MASK, r, vv_load(&VU->VF[reg])));
++}
++
++/* Floats ordered as the integers their words are; two negative ones order the other way round. */
++static __fi VuVec vu_larger(VuVec a, VuVec b)
++{
++	return vv_pick(vv_signs(vv_and(a, b)), vv_min(a, b), vv_max(a, b));
++}
++
++static __fi VuVec vu_smaller(VuVec a, VuVec b)
++{
++	return vv_pick(vv_signs(vv_and(a, b)), vv_max(a, b), vv_min(a, b));
++}
++
++#define VU_ORDER(NAME, PICK, FT) static __fi void _vu##NAME(VURegs* VU) { vu_write(VU, _Fd_, PICK(VU_FS, FT)); }
++#define VU_ORDER_FORMS(NAME, PICK) \
++	VU_ORDER(NAME,    PICK, VU_FT) \
++	VU_ORDER(NAME##i, PICK, vv_splat(VU->VI[REG_I].UL)) \
++	VU_ORDER(NAME##x, PICK, vv_lanes(VU_FT, 0, 0, 0, 0)) \
++	VU_ORDER(NAME##y, PICK, vv_lanes(VU_FT, 1, 1, 1, 1)) \
++	VU_ORDER(NAME##z, PICK, vv_lanes(VU_FT, 2, 2, 2, 2)) \
++	VU_ORDER(NAME##w, PICK, vv_lanes(VU_FT, 3, 3, 3, 3))
++
++VU_ORDER_FORMS(MAX, vu_larger)
++VU_ORDER_FORMS(MINI, vu_smaller)
++
++static __fi void _vuABS(VURegs* VU)  { vu_write(VU, _Ft_, vv_and(VU_FS, vv_splat(~VV_SIGN))); }
++static __fi void _vuMOVE(VURegs* VU) { vu_write(VU, _Ft_, VU_FS); }
++static __fi void _vuMR32(VURegs* VU) { vu_write(VU, _Ft_, vv_lanes(VU_FS, 1, 2, 3, 0)); }
++
++/* Fixed point with FRACTION bits below the point, to and from floats. */
++#define VU_FIXED(FRACTION) \
++	static __fi void _vuFTOI##FRACTION(VURegs* VU) \
++	{ \
++		vu_write(VU, _Ft_, vv_ftoi(vv_scale(vv_operand(VU_FS), (float)(1 << FRACTION)))); \
++	} \
++	static __fi void _vuITOF##FRACTION(VURegs* VU) \
++	{ \
++		vu_write(VU, _Ft_, vv_scale(vv_itof(VU_FS), 1.0f / (float)(1 << FRACTION))); \
++	}
++
++VU_FIXED(0)
++VU_FIXED(4)
++VU_FIXED(12)
++VU_FIXED(15)
++
++/* Which of x, y and z lie beyond ±|w|, six bits a CLIP, the last four kept. A denormal w counts as the
++ * largest one, so that only normal numbers compare beyond it. */
++static __fi void _vuCLIP(VURegs* VU)
++{
++	/* Bits x, y, z to every second bit: the positive side's, the negative side's a bit above. */
++	static const u8 spread[8] = { 0x00, 0x01, 0x04, 0x05, 0x10, 0x11, 0x14, 0x15 };
++	const u32 w     = VU->VF[_Ft_].i.w;
++	const VuVec bound = vv_splat((w & VV_EXPONENT) ? w & ~VV_SIGN : 0x007fffff);
++	const VuVec fs  = VU_FS;
++	const u32 above = vv_bits(vv_gt(fs, bound)) & 7;
++	const u32 below = vv_bits(vv_gt(vv_xor(fs, vv_splat(VV_SIGN)), bound)) & 7;
++	VU->clipflag = ((VU->clipflag << 6) | spread[above] | (spread[below] << 1)) & 0xFFFFFF;
++}
++
++#endif
+diff --git a/pcsx2/VUmicro.h b/pcsx2/VUmicro.h
+index 66517d647..8db4e6a58 100644
+--- a/pcsx2/VUmicro.h
++++ b/pcsx2/VUmicro.h
+@@ -141,7 +141,6 @@ extern struct retro_asym_eventcount* mtvu_ec_p1_progress(void);
+ 
+ /* VU0 */
+ extern void vu0ResetRegs(void);
+-extern void vu0Exec(VURegs* VU);
+ /* VU0.c; Vif0_Dma.c finishes VU0 through it. */
+ extern void vu0Finish(void);
+ /* VU0.c: runs VU0 until it catches up with the EE. */
+@@ -153,7 +152,6 @@ extern void vu1Finish(bool add_cycles);
+ /* VU1micro.c; Vif_Codes.c starts VU1 programs through it. */
+ extern void vu1ExecMicro(u32 addr);
+ extern void vu1ResetRegs(void);
+-extern void vu1Exec(VURegs* VU);
+ 
+ #ifdef __cplusplus
+ }
+diff --git a/pcsx2/VUops.c b/pcsx2/VUops.c
+index f6d337e09..2823edd38 100644
+--- a/pcsx2/VUops.c
++++ b/pcsx2/VUops.c
+@@ -1,6 +1,7 @@
+ #include "Common.h"
+ #include "ps2float.h"
+ #include "VUops.h"
++#include "VUpipes.h"
+ #include "R5900OpcodeTables.h"
+ #include "GS.h"
+ #include "Gif_Unit.h"
+@@ -34,1739 +35,141 @@
+ 
+ #define VI_BACKUP
+ 
+-PCSX2_ALIGN(16) static VECTOR RDzero;
+-
+-/*****************************************/
+-/*          NEW FLAGS                    */ /* By asadr. Thnkx F|RES :p */
+-/*****************************************/
+-
+-
+-/* Soft-model variant: the result arrives with its exception flags packed
+- * in the high word, so overflow and underflow come from the operation
+- * itself instead of being re-derived from the stored exponent, and the
+- * hardware's clamp-on-overflow is already applied to the raw value. */
+-static __ri u32 VU_MAC_UPDATE_SOFT(int shift, VURegs* VU, u64 res)
+-{
+-	u32 v = ps2f_raw(res);
+-	int is_underflow = 0;
+-
+-	if (v & PS2F_SIGNMASK)
+-		VU->macflag |= 0x0010 << shift;
+-	else
+-		VU->macflag &= ~(0x0010 << shift);
+-
+-	if (res & PS2F_UF)
+-	{
+-		is_underflow = 1;
+-		VU->macflag = (VU->macflag & ~(0x1000 << shift)) | (0x0101 << shift);
+-	}
+-
+-	if ((v & PS2F_MAX_FLOATING_POINT_VALUE) == 0)
+-	{
+-		VU->macflag = (VU->macflag & ~(0x1100 << shift)) | (0x0001 << shift);
+-		return v;
+-	}
+-	else if (res & PS2F_OF) { VU->macflag = (VU->macflag & ~(0x0101 << shift)) | (0x1000 << shift); }
+-	else if (!is_underflow) { VU->macflag = (VU->macflag & ~(0x1101 << shift)); }
+-
+-	return v;
+-}
+-
+-/* Per-field sticky overflow, read back from the MAC flags: this is the
+- * accumulator overflow state the fused Acc chains carry forward. */
+-static __fi int IsOverflowSet(VURegs* VU, int shift)
+-{
+-	return (VU->macflag & (0x1000 << shift)) != 0;
+-}
+-
+-#define VU_MACx_UPDATE_SOFT(VU, x) VU_MAC_UPDATE_SOFT(3, VU, x)
+-#define VU_MACy_UPDATE_SOFT(VU, y) VU_MAC_UPDATE_SOFT(2, VU, y)
+-#define VU_MACz_UPDATE_SOFT(VU, z) VU_MAC_UPDATE_SOFT(1, VU, z)
+-#define VU_MACw_UPDATE_SOFT(VU, w) VU_MAC_UPDATE_SOFT(0, VU, w)
+-#define VU_MACx_CLEAR(VU) ((VU)->macflag &= ~(0x1111<<3))
+-#define VU_MACy_CLEAR(VU) ((VU)->macflag &= ~(0x1111<<2))
+-#define VU_MACz_CLEAR(VU) ((VU)->macflag &= ~(0x1111<<1))
+-#define VU_MACw_CLEAR(VU) ((VU)->macflag &= ~(0x1111<<0))
+-
+-#define VU_STAT_UPDATE(VU) \
+-	VU->statusflag = 0; \
+-	if (VU->macflag & 0x000F) VU->statusflag = 0x1; \
+-	if (VU->macflag & 0x00F0) VU->statusflag |= 0x2; \
+-	if (VU->macflag & 0x0F00) VU->statusflag |= 0x4; \
+-	if (VU->macflag & 0xF000) VU->statusflag |= 0x8
+-
+-static __ri bool _vuFMACflush(VURegs* VU)
+-{
+-	bool didflush = false;
+-	int i;
+-
+-	for (i = VU->fmacreadpos; VU->fmaccount > 0; i = (i + 1) & 3)
+-	{
+-		if ((VU->cycle - VU->fmac[i].sCycle) < VU->fmac[i].Cycle)
+-			break;
+-
+-		/* Clip flags (Affected by CLIP instruction) */
+-		if (VU->fmac[i].flagreg & (1 << REG_CLIP_FLAG))
+-			VU->VI[REG_CLIP_FLAG].UL = VU->fmac[i].clipflag;
+-
+-		/* Normal FMAC instructions only affects Z/S/I/O, */
+-		/* D/I are modified only by FDIV instructions */
+-		/* Sticky flags (Affected by FSSET) */
+-		if (VU->fmac[i].flagreg & (1 << REG_STATUS_FLAG))
+-			VU->VI[REG_STATUS_FLAG].UL = (VU->VI[REG_STATUS_FLAG].UL & 0x30) | (VU->fmac[i].statusflag & 0xFC0) | (VU->fmac[i].statusflag & 0xF);
+-		else
+-			VU->VI[REG_STATUS_FLAG].UL = (VU->VI[REG_STATUS_FLAG].UL & 0xFF0) | (VU->fmac[i].statusflag & 0xF) | ((VU->fmac[i].statusflag & 0xF) << 6);
+-		VU->VI[REG_MAC_FLAG].UL = VU->fmac[i].macflag;
+-
+-		VU->fmacreadpos = (VU->fmacreadpos + 1) & 3;
+-		VU->fmaccount--;
+-
+-		didflush = true;
+-	}
+-
+-	return didflush;
+-}
+-
+-static __ri bool _vuIALUflush(VURegs* VU)
+-{
+-	bool didflush = false;
+-	int i;
+-
+-	for (i = VU->ialureadpos; VU->ialucount > 0; i = (i + 1) & 3)
+-	{
+-		if ((VU->cycle - VU->ialu[i].sCycle) < VU->ialu[i].Cycle)
+-			break;
+-
+-		VU->ialureadpos = (VU->ialureadpos + 1) & 3;
+-		VU->ialucount--;
+-		didflush = true;
+-	}
+-	return didflush;
+-}
+-
+-static __ri bool _vuFDIVflush(VURegs* VU)
+-{
+-	if (VU->fdiv.enable != 0)
+-	{
+-		if ((VU->cycle - VU->fdiv.sCycle) >= VU->fdiv.Cycle)
+-		{
+-			VU->fdiv.enable = 0;
+-			VU->VI[REG_Q].UL = VU->fdiv.reg.UL;
+-			/* FDIV only affects D/I */
+-			VU->VI[REG_STATUS_FLAG].UL = (VU->VI[REG_STATUS_FLAG].UL & 0xFCF) | (VU->fdiv.statusflag & 0xC30);
+-
+-			return true;
+-		}
+-	}
+-	return false;
+-}
+-
+-static __ri bool _vuEFUflush(VURegs* VU)
+-{
+-	if (VU->efu.enable != 0)
+-	{
+-		if ((VU->cycle - VU->efu.sCycle) >= VU->efu.Cycle)
+-		{
+-			VU->efu.enable = 0;
+-			VU->VI[REG_P].UL = VU->efu.reg.UL;
+-
+-			return true;
+-		}
+-	}
+-
+-	return false;
+-}
+-
+-/* called at end of program */
+-void _vuFlushAll(VURegs* VU)
+-{
+-	int i = 0;
+-
+-	if (VU->fdiv.enable)
+-	{
+-		VU->fdiv.enable            = 0;
+-		VU->VI[REG_Q].UL           = VU->fdiv.reg.UL;
+-		VU->VI[REG_STATUS_FLAG].UL = (VU->VI[REG_STATUS_FLAG].UL & 0xFCF) | (VU->fdiv.statusflag & 0xC30);
+-
+-		if ((VU->cycle - VU->fdiv.sCycle) < VU->fdiv.Cycle)
+-			VU->cycle = VU->fdiv.sCycle + VU->fdiv.Cycle;
+-	}
+-
+-	if (VU->efu.enable)
+-	{
+-		VU->efu.enable    = 0;
+-		VU->VI[REG_P].UL  = VU->efu.reg.UL;
+-
+-		if ((VU->cycle - VU->efu.sCycle) < VU->efu.Cycle)
+-			VU->cycle = VU->efu.sCycle + VU->efu.Cycle;
+-	}
+-
+-	for (i = VU->fmacreadpos; VU->fmaccount > 0; i = (i + 1) & 3)
+-	{
+-		/* Clip flags (Affected by CLIP instruction) */
+-		if (VU->fmac[i].flagreg & (1 << REG_CLIP_FLAG))
+-			VU->VI[REG_CLIP_FLAG].UL = VU->fmac[i].clipflag;
+-
+-		/* Normal FMAC instructions only affects Z/S/I/O, */
+-		/* D/I are modified only by FDIV instructions */
+-		/* Sticky flags (Affected by FSSET) */
+-		if (VU->fmac[i].flagreg & (1 << REG_STATUS_FLAG))
+-			VU->VI[REG_STATUS_FLAG].UL = (VU->VI[REG_STATUS_FLAG].UL & 0x30) | (VU->fmac[i].statusflag & 0xFC0) | (VU->fmac[i].statusflag & 0xF);
+-		else
+-			VU->VI[REG_STATUS_FLAG].UL = (VU->VI[REG_STATUS_FLAG].UL & 0xFF0) | (VU->fmac[i].statusflag & 0xF) | ((VU->fmac[i].statusflag & 0xF) << 6);
+-		VU->VI[REG_MAC_FLAG].UL = VU->fmac[i].macflag;
+-
+-		VU->fmacreadpos = (VU->fmacreadpos + 1) & 3;
+-
+-		if ((VU->cycle - VU->fmac[i].sCycle) < VU->fmac[i].Cycle)
+-			VU->cycle = VU->fmac[i].sCycle + VU->fmac[i].Cycle;
+-
+-		VU->fmaccount--;
+-	}
+-
+-	for (i = VU->ialureadpos; VU->ialucount > 0; i = (i + 1) & 3)
+-	{
+-		VU->ialureadpos = (VU->ialureadpos + 1) & 3;
+-
+-		if ((VU->cycle - VU->ialu[i].sCycle) < VU->ialu[i].Cycle)
+-			VU->cycle = VU->ialu[i].sCycle + VU->ialu[i].Cycle;
+-
+-		VU->ialucount--;
+-	}
+-}
+-
+-static __fi void _vuTestPipes_inl(VURegs* VU)
+-{
+-	bool flushed;
+-
+-	do
+-	{
+-		flushed = false;
+-		flushed |= _vuFMACflush(VU);
+-		flushed |= _vuFDIVflush(VU);
+-		flushed |= _vuEFUflush(VU);
+-		flushed |= _vuIALUflush(VU);
+-	} while (flushed);
+-
+-	if (VU == &vuRegs[1])
+-	{
+-		if (vuRegs[1].xgkickenable)
+-			_vuXGKICKTransfer((vuRegs[1].cycle - vuRegs[1].xgkicklastcycle) - 1, false);
+-	}
+-}
+-
+-void _vuTestPipes(VURegs* VU)
+-{
+-	_vuTestPipes_inl(VU);
+-}
+-
+-static void _vuFMACTestStall(VURegs* VU, u32 reg, u32 xyzw)
+-{
+-	u32 i = 0;
+-	int currentpipe;
+-
+-	for (currentpipe = VU->fmacreadpos; i < VU->fmaccount; currentpipe = (currentpipe + 1) & 3, i++)
+-	{
+-		/* Check if enough cycles have passed for this FMAC position */
+-		if ((VU->cycle - VU->fmac[currentpipe].sCycle) >= VU->fmac[currentpipe].Cycle)
+-			continue;
+-
+-		/* Check if the regs match */
+-		if ((VU->fmac[currentpipe].regupper == reg && VU->fmac[currentpipe].xyzwupper & xyzw)
+-			|| (VU->fmac[currentpipe].reglower == reg && VU->fmac[currentpipe].xyzwlower & xyzw))
+-		{
+-			u64 newCycle = VU->fmac[currentpipe].Cycle + VU->fmac[currentpipe].sCycle;
+-
+-			if (newCycle > VU->cycle)
+-				VU->cycle = newCycle;
+-		}
+-	}
+-}
+-
+-static __fi void _vuTestFMACStalls(VURegs* VU, _VURegsNum* VUregsn)
+-{
+-	if (VUregsn->VFread0)
+-	{
+-		_vuFMACTestStall(VU, VUregsn->VFread0, VUregsn->VFr0xyzw);
+-	}
+-	if (VUregsn->VFread1)
+-	{
+-		_vuFMACTestStall(VU, VUregsn->VFread1, VUregsn->VFr1xyzw);
+-	}
+-}
+-
+-static __fi void _vuTestFDIVStalls(VURegs* VU, _VURegsNum* VUregsn)
+-{
+-	_vuTestFMACStalls(VU, VUregsn);
+-
+-	if (VU->fdiv.enable != 0)
+-	{
+-		u64 newCycle = VU->fdiv.Cycle + VU->fdiv.sCycle;
+-		if (newCycle > VU->cycle)
+-			VU->cycle = newCycle;
+-	}
+-}
+-
+-static __fi void _vuTestEFUStalls(VURegs* VU, _VURegsNum* VUregsn)
+-{
+-	_vuTestFMACStalls(VU, VUregsn);
+-
+-	if (VU->efu.enable == 0)
+-		return;
+-
+-	/* With EFU commands they have a throughput/latency that doesn't match, this means if a stall occurs */
+-	/* The stall is released 1 cycle before P is updated. However there is no other command that can read */
+-	/* P on the same cycle as the stall is released, and if the stall is caused by an EFU command other */
+-	/* than WAITP, we're going to overwrite the value in the pipeline, which will break everything. */
+-	/* So the TL;DR of this is that we should be safe to release 1 cycle early and write back P */
+-	VU->efu.Cycle -= 1;
+-	if (VU->efu.sCycle + VU->efu.Cycle > VU->cycle)
+-		VU->cycle = VU->efu.sCycle + VU->efu.Cycle;
+-}
+-
+-static __fi void _vuTestALUStalls(VURegs* VU, _VURegsNum* VUregsn)
+-{
+-	u32 i = 0;
+-	int currentpipe;
+-
+-	for (currentpipe = VU->ialureadpos; i < VU->ialucount; currentpipe = (currentpipe + 1) & 3, i++)
+-	{
+-		if ((VU->cycle - VU->ialu[currentpipe].sCycle) >= VU->ialu[currentpipe].Cycle)
+-			continue;
+-
+-		if (VU->ialu[currentpipe].reg & VUregsn->VIread) /* Read and written VI regs share the same register */
+-		{
+-			u64 newCycle = VU->ialu[currentpipe].Cycle + VU->ialu[currentpipe].sCycle;
+-
+-			if (newCycle > VU->cycle)
+-				VU->cycle = newCycle;
+-		}
+-	}
+-}
+-
+-void _vuTestUpperStalls(VURegs* VU, _VURegsNum* VUregsn)
+-{
+-	if (VUregsn->pipe == VUPIPE_FMAC)
+-		_vuTestFMACStalls(VU, VUregsn);
+-}
+-
+-
+-void _vuTestLowerStalls(VURegs* VU, _VURegsNum* VUregsn)
+-{
+-	switch (VUregsn->pipe)
+-	{
+-		case VUPIPE_FMAC: _vuTestFMACStalls(VU, VUregsn); break;
+-		case VUPIPE_FDIV: _vuTestFDIVStalls(VU, VUregsn); break;
+-		case VUPIPE_EFU:  _vuTestEFUStalls(VU, VUregsn); break;
+-		case VUPIPE_BRANCH: _vuTestALUStalls(VU, VUregsn); break;
+-	}
+-}
+-
+-void _vuClearFMAC(VURegs* VU)
+-{
+-	int i = VU->fmacwritepos;
+-
+-	memset(&VU->fmac[i], 0, sizeof(fmacPipe));
+-	VU->fmaccount++;
+-}
+-
+-static __ri void _vuAddFMACStalls(VURegs* VU, _VURegsNum* VUregsn, bool isUpper)
+-{
+-	int i = VU->fmacwritepos;
+-
+-	VU->fmac[i].sCycle = VU->cycle;
+-	VU->fmac[i].Cycle = 4;
+-
+-	if (isUpper)
+-	{
+-		VU->fmac[i].regupper = VUregsn->VFwrite;
+-		VU->fmac[i].xyzwupper = VUregsn->VFwxyzw;
+-		VU->fmac[i].flagreg = VUregsn->VIwrite;
+-	}
+-	else
+-	{
+-		VU->fmac[i].reglower = VUregsn->VFwrite;
+-		VU->fmac[i].xyzwlower = VUregsn->VFwxyzw;
+-		VU->fmac[i].flagreg |= VUregsn->VIwrite;
+-	}
+-
+-	VU->fmac[i].macflag = VU->macflag;
+-	VU->fmac[i].statusflag = VU->statusflag;
+-	VU->fmac[i].clipflag = VU->clipflag;
+-}
+-
+-
+-static __ri void _vuFDIVAdd(VURegs* VU, int cycles)
+-{
+-	VU->fdiv.enable = 1;
+-	VU->fdiv.sCycle = VU->cycle;
+-	VU->fdiv.Cycle = cycles;
+-	VU->fdiv.reg.F = VU->q.F;
+-	VU->fdiv.statusflag = VU->statusflag;
+-}
+-
+-static __ri void _vuEFUAdd(VURegs* VU, int cycles)
+-{
+-	VU->efu.enable = 1;
+-	VU->efu.sCycle = VU->cycle;
+-	VU->efu.Cycle = cycles;
+-	VU->efu.reg.F = VU->p.F;
+-}
+-
+-static __ri void _vuAddIALUStalls(VURegs* VU, _VURegsNum* VUregsn)
+-{
+-	int i;
+-
+-	if (VUregsn->cycles == 0)
+-		return;
+-
+-	i = VU->ialuwritepos;
+-
+-	VU->ialu[i].sCycle = VU->cycle;
+-	VU->ialu[i].Cycle = VUregsn->cycles;
+-	VU->ialu[i].reg = VUregsn->VIwrite;
+-
+-	VU->ialuwritepos = (VU->ialuwritepos + 1) & 3;
+-	VU->ialucount++;
+-}
+-
+-static __fi void _vuAddFDIVStalls(VURegs* VU, _VURegsNum* VUregsn)
+-{
+-	if (VUregsn->VIwrite & (1 << REG_Q))
+-		_vuFDIVAdd(VU, VUregsn->cycles);
+-}
+-
+-static __fi void _vuAddEFUStalls(VURegs* VU, _VURegsNum* VUregsn)
+-{
+-	if (VUregsn->VIwrite & (1 << REG_P))
+-		_vuEFUAdd(VU, VUregsn->cycles);
+-}
+-
+-void _vuAddUpperStalls(VURegs* VU, _VURegsNum* VUregsn)
+-{
+-	if (VUregsn->pipe == VUPIPE_FMAC)
+-		_vuAddFMACStalls(VU, VUregsn, true);
+-}
+-
+-void _vuAddLowerStalls(VURegs* VU, _VURegsNum* VUregsn)
+-{
+-	switch (VUregsn->pipe)
+-	{
+-		case VUPIPE_FMAC: _vuAddFMACStalls(VU, VUregsn, false); break;
+-		case VUPIPE_FDIV: _vuAddFDIVStalls(VU, VUregsn); break;
+-		case VUPIPE_EFU:  _vuAddEFUStalls(VU, VUregsn); break;
+-		case VUPIPE_IALU: _vuAddIALUStalls(VU, VUregsn); break;
+-	}
+-}
+-
+-static __fi void _vuBackupVI(VURegs* VU, u32 reg)
+-{
+-#ifdef VI_BACKUP
+-	if (VU->VIBackupCycles && reg == VU->VIRegNumber)
+-	{
+-		/* On repeat writes we need to remember the value from before the chain */
+-		VU->VIBackupCycles = 2;
+-		return;
+-	}
+-
+-	VU->VIBackupCycles = 2;
+-	VU->VIRegNumber = reg;
+-	VU->VIOldValue = VU->VI[reg].US[0];
+-#endif
+-}
+-
+-/* interpreter hacks, WIP */
+-/* #define INT_VUDOUBLEHACK */
+-
+-/******************************/
+-/*   VU Upper instructions    */
+-/******************************/
+-static float vuDouble(u32 f)
+-{
+-#ifndef INT_VUDOUBLEHACK
+-	switch (f & 0x7f800000)
+-	{
+-		case 0x0:
+-			f &= 0x80000000;
+-			break;
+-		case 0x7f800000:
+-			if (emu_hot & EMU_HOT_VU0_EXTRA_OVERFLOW)
+-			{
+-				u32 d = (f & 0x80000000) | 0x7f7fffff;
+-				return *(float*)&d;
+-			}
+-			break;
+-	}
+-#endif
+-	return *(float*)&f;
+-}
+-
+-
+-static __fi void applyUnaryFunction(VURegs* VU, u32 (*Fn)(u32))
+-{
+-	if (_Ft_ == 0)
+-		return;
+-
+-	if (_X) { VU->VF[_Ft_].i.x = Fn(VU->VF[_Fs_].i.x); }
+-	if (_Y) { VU->VF[_Ft_].i.y = Fn(VU->VF[_Fs_].i.y); }
+-	if (_Z) { VU->VF[_Ft_].i.z = Fn(VU->VF[_Fs_].i.z); }
+-	if (_W) { VU->VF[_Ft_].i.w = Fn(VU->VF[_Fs_].i.w); }
+-}
+-
+-static __fi u32 vuOpABS(u32 fs)
+-{
+-	/* VU ABS clears the sign bit; this is a pure bit operation, not a float */
+-	/* fabs(), so NaN payloads and the sign bit are handled exactly as hardware. */
+-	return fs & 0x7fffffff;
+-}
+-
+-static __fi void _vuABS(VURegs* VU)
+-{
+-	applyUnaryFunction(VU, vuOpABS);
+-}
+-
+-
+-static __fi void _vuADD(VURegs* VU)
+-{
+-	VECTOR* dst;
+-	if (_Fd_ == 0)
+-		dst = &RDzero;
+-	else
+-		dst = &VU->VF[_Fd_];
+-
+-	if (_X){ dst->i.x = VU_MACx_UPDATE_SOFT(VU, ps2f_add(VU->VF[_Fs_].i.x, VU->VF[_Ft_].i.x)); } else VU_MACx_CLEAR(VU);
+-	if (_Y){ dst->i.y = VU_MACy_UPDATE_SOFT(VU, ps2f_add(VU->VF[_Fs_].i.y, VU->VF[_Ft_].i.y)); } else VU_MACy_CLEAR(VU);
+-	if (_Z){ dst->i.z = VU_MACz_UPDATE_SOFT(VU, ps2f_add(VU->VF[_Fs_].i.z, VU->VF[_Ft_].i.z)); } else VU_MACz_CLEAR(VU);
+-	if (_W){ dst->i.w = VU_MACw_UPDATE_SOFT(VU, ps2f_add(VU->VF[_Fs_].i.w, VU->VF[_Ft_].i.w)); } else VU_MACw_CLEAR(VU);
+-	VU_STAT_UPDATE(VU);
+-}
+-
+-
+-static __fi void _vuADDi(VURegs* VU)
+-{
+-	VECTOR* dst;
+-	if (_Fd_ == 0)
+-		dst = &RDzero;
+-	else
+-		dst = &VU->VF[_Fd_];
+-
+-	/* The TriAce ADDi hack is gone: it emulated the >= 25 exponent
+-	 * distance discard that the exact adder performs by construction. */
+-	if (_X){ dst->i.x = VU_MACx_UPDATE_SOFT(VU, ps2f_add(VU->VF[_Fs_].i.x, VU->VI[REG_I].UL));} else VU_MACx_CLEAR(VU);
+-	if (_Y){ dst->i.y = VU_MACy_UPDATE_SOFT(VU, ps2f_add(VU->VF[_Fs_].i.y, VU->VI[REG_I].UL));} else VU_MACy_CLEAR(VU);
+-	if (_Z){ dst->i.z = VU_MACz_UPDATE_SOFT(VU, ps2f_add(VU->VF[_Fs_].i.z, VU->VI[REG_I].UL));} else VU_MACz_CLEAR(VU);
+-	if (_W){ dst->i.w = VU_MACw_UPDATE_SOFT(VU, ps2f_add(VU->VF[_Fs_].i.w, VU->VI[REG_I].UL));} else VU_MACw_CLEAR(VU);
+-	VU_STAT_UPDATE(VU);
+-}
+-
+-static __fi void _vuADDq(VURegs* VU)
+-{
+-	VECTOR* dst;
+-	if (_Fd_ == 0)
+-		dst = &RDzero;
+-	else
+-		dst = &VU->VF[_Fd_];
+-
+-	if (_X){ dst->i.x = VU_MACx_UPDATE_SOFT(VU, ps2f_add(VU->VF[_Fs_].i.x, VU->VI[REG_Q].UL)); } else VU_MACx_CLEAR(VU);
+-	if (_Y){ dst->i.y = VU_MACy_UPDATE_SOFT(VU, ps2f_add(VU->VF[_Fs_].i.y, VU->VI[REG_Q].UL)); } else VU_MACy_CLEAR(VU);
+-	if (_Z){ dst->i.z = VU_MACz_UPDATE_SOFT(VU, ps2f_add(VU->VF[_Fs_].i.z, VU->VI[REG_Q].UL)); } else VU_MACz_CLEAR(VU);
+-	if (_W){ dst->i.w = VU_MACw_UPDATE_SOFT(VU, ps2f_add(VU->VF[_Fs_].i.w, VU->VI[REG_Q].UL)); } else VU_MACw_CLEAR(VU);
+-	VU_STAT_UPDATE(VU);
+-}
+-
+-
+-static __fi void _vuADDx(VURegs* VU)
+-{
+-	u32 ftx;
+-	VECTOR* dst;
+-	if (_Fd_ == 0)
+-		dst = &RDzero;
+-	else
+-		dst = &VU->VF[_Fd_];
+-
+-	ftx = VU->VF[_Ft_].i.x;
+-	if (_X){ dst->i.x = VU_MACx_UPDATE_SOFT(VU, ps2f_add(VU->VF[_Fs_].i.x, ftx)); } else VU_MACx_CLEAR(VU);
+-	if (_Y){ dst->i.y = VU_MACy_UPDATE_SOFT(VU, ps2f_add(VU->VF[_Fs_].i.y, ftx)); } else VU_MACy_CLEAR(VU);
+-	if (_Z){ dst->i.z = VU_MACz_UPDATE_SOFT(VU, ps2f_add(VU->VF[_Fs_].i.z, ftx)); } else VU_MACz_CLEAR(VU);
+-	if (_W){ dst->i.w = VU_MACw_UPDATE_SOFT(VU, ps2f_add(VU->VF[_Fs_].i.w, ftx)); } else VU_MACw_CLEAR(VU);
+-	VU_STAT_UPDATE(VU);
+-}
+-
+-static __fi void _vuADDy(VURegs* VU)
+-{
+-	u32 fty;
+-	VECTOR* dst;
+-	if (_Fd_ == 0)
+-		dst = &RDzero;
+-	else
+-		dst = &VU->VF[_Fd_];
+-
+-	fty = VU->VF[_Ft_].i.y;
+-	if (_X){ dst->i.x = VU_MACx_UPDATE_SOFT(VU, ps2f_add(VU->VF[_Fs_].i.x, fty));} else VU_MACx_CLEAR(VU);
+-	if (_Y){ dst->i.y = VU_MACy_UPDATE_SOFT(VU, ps2f_add(VU->VF[_Fs_].i.y, fty));} else VU_MACy_CLEAR(VU);
+-	if (_Z){ dst->i.z = VU_MACz_UPDATE_SOFT(VU, ps2f_add(VU->VF[_Fs_].i.z, fty));} else VU_MACz_CLEAR(VU);
+-	if (_W){ dst->i.w = VU_MACw_UPDATE_SOFT(VU, ps2f_add(VU->VF[_Fs_].i.w, fty));} else VU_MACw_CLEAR(VU);
+-	VU_STAT_UPDATE(VU);
+-}
+-
+-static __fi void _vuADDz(VURegs* VU)
+-{
+-	u32 ftz;
+-	VECTOR* dst;
+-	if (_Fd_ == 0)
+-		dst = &RDzero;
+-	else
+-		dst = &VU->VF[_Fd_];
+-
+-	ftz = VU->VF[_Ft_].i.z;
+-	if (_X){ dst->i.x = VU_MACx_UPDATE_SOFT(VU, ps2f_add(VU->VF[_Fs_].i.x, ftz)); } else VU_MACx_CLEAR(VU);
+-	if (_Y){ dst->i.y = VU_MACy_UPDATE_SOFT(VU, ps2f_add(VU->VF[_Fs_].i.y, ftz)); } else VU_MACy_CLEAR(VU);
+-	if (_Z){ dst->i.z = VU_MACz_UPDATE_SOFT(VU, ps2f_add(VU->VF[_Fs_].i.z, ftz)); } else VU_MACz_CLEAR(VU);
+-	if (_W){ dst->i.w = VU_MACw_UPDATE_SOFT(VU, ps2f_add(VU->VF[_Fs_].i.w, ftz)); } else VU_MACw_CLEAR(VU);
+-	VU_STAT_UPDATE(VU);
+-}
+-
+-static __fi void _vuADDw(VURegs* VU)
+-{
+-	u32 ftw;
+-	VECTOR* dst;
+-	if (_Fd_ == 0)
+-		dst = &RDzero;
+-	else
+-		dst = &VU->VF[_Fd_];
+-
+-	ftw = VU->VF[_Ft_].i.w;
+-	if (_X){ dst->i.x = VU_MACx_UPDATE_SOFT(VU, ps2f_add(VU->VF[_Fs_].i.x, ftw)); } else VU_MACx_CLEAR(VU);
+-	if (_Y){ dst->i.y = VU_MACy_UPDATE_SOFT(VU, ps2f_add(VU->VF[_Fs_].i.y, ftw)); } else VU_MACy_CLEAR(VU);
+-	if (_Z){ dst->i.z = VU_MACz_UPDATE_SOFT(VU, ps2f_add(VU->VF[_Fs_].i.z, ftw)); } else VU_MACz_CLEAR(VU);
+-	if (_W){ dst->i.w = VU_MACw_UPDATE_SOFT(VU, ps2f_add(VU->VF[_Fs_].i.w, ftw)); } else VU_MACw_CLEAR(VU);
+-	VU_STAT_UPDATE(VU);
+-}
+-
+-static __fi void _vuADDA(VURegs*  VU) {
+-	if (_X){ VU->ACC.i.x = VU_MACx_UPDATE_SOFT(VU, ps2f_add(VU->VF[_Fs_].i.x, VU->VF[_Ft_].i.x)); } else VU_MACx_CLEAR(VU);
+-	if (_Y){ VU->ACC.i.y = VU_MACy_UPDATE_SOFT(VU, ps2f_add(VU->VF[_Fs_].i.y, VU->VF[_Ft_].i.y)); } else VU_MACy_CLEAR(VU);
+-	if (_Z){ VU->ACC.i.z = VU_MACz_UPDATE_SOFT(VU, ps2f_add(VU->VF[_Fs_].i.z, VU->VF[_Ft_].i.z)); } else VU_MACz_CLEAR(VU);
+-	if (_W){ VU->ACC.i.w = VU_MACw_UPDATE_SOFT(VU, ps2f_add(VU->VF[_Fs_].i.w, VU->VF[_Ft_].i.w)); } else VU_MACw_CLEAR(VU);
+-	VU_STAT_UPDATE(VU);
+-}
+-
+-static __fi void _vuADDAi(VURegs* VU)
+-{
+-	u32 ti = VU->VI[REG_I].UL;
+-
+-	if (_X){ VU->ACC.i.x = VU_MACx_UPDATE_SOFT(VU, ps2f_add(VU->VF[_Fs_].i.x, ti)); } else VU_MACx_CLEAR(VU);
+-	if (_Y){ VU->ACC.i.y = VU_MACy_UPDATE_SOFT(VU, ps2f_add(VU->VF[_Fs_].i.y, ti)); } else VU_MACy_CLEAR(VU);
+-	if (_Z){ VU->ACC.i.z = VU_MACz_UPDATE_SOFT(VU, ps2f_add(VU->VF[_Fs_].i.z, ti)); } else VU_MACz_CLEAR(VU);
+-	if (_W){ VU->ACC.i.w = VU_MACw_UPDATE_SOFT(VU, ps2f_add(VU->VF[_Fs_].i.w, ti)); } else VU_MACw_CLEAR(VU);
+-	VU_STAT_UPDATE(VU);
+-}
+-
+-static __fi void _vuADDAq(VURegs* VU)
+-{
+-	u32 tf = VU->VI[REG_Q].UL;
+-
+-	if (_X){ VU->ACC.i.x = VU_MACx_UPDATE_SOFT(VU, ps2f_add(VU->VF[_Fs_].i.x, tf)); } else VU_MACx_CLEAR(VU);
+-	if (_Y){ VU->ACC.i.y = VU_MACy_UPDATE_SOFT(VU, ps2f_add(VU->VF[_Fs_].i.y, tf)); } else VU_MACy_CLEAR(VU);
+-	if (_Z){ VU->ACC.i.z = VU_MACz_UPDATE_SOFT(VU, ps2f_add(VU->VF[_Fs_].i.z, tf)); } else VU_MACz_CLEAR(VU);
+-	if (_W){ VU->ACC.i.w = VU_MACw_UPDATE_SOFT(VU, ps2f_add(VU->VF[_Fs_].i.w, tf)); } else VU_MACw_CLEAR(VU);
+-	VU_STAT_UPDATE(VU);
+-}
+-
+-static __fi void _vuADDAx(VURegs* VU)
+-{
+-	u32 tx = VU->VF[_Ft_].i.x;
+-
+-	if (_X){ VU->ACC.i.x = VU_MACx_UPDATE_SOFT(VU, ps2f_add(VU->VF[_Fs_].i.x, tx)); } else VU_MACx_CLEAR(VU);
+-	if (_Y){ VU->ACC.i.y = VU_MACy_UPDATE_SOFT(VU, ps2f_add(VU->VF[_Fs_].i.y, tx)); } else VU_MACy_CLEAR(VU);
+-	if (_Z){ VU->ACC.i.z = VU_MACz_UPDATE_SOFT(VU, ps2f_add(VU->VF[_Fs_].i.z, tx)); } else VU_MACz_CLEAR(VU);
+-	if (_W){ VU->ACC.i.w = VU_MACw_UPDATE_SOFT(VU, ps2f_add(VU->VF[_Fs_].i.w, tx)); } else VU_MACw_CLEAR(VU);
+-	VU_STAT_UPDATE(VU);
+-}
+-
+-static __fi void _vuADDAy(VURegs* VU)
+-{
+-	u32 ty = VU->VF[_Ft_].i.y;
+-
+-	if (_X){ VU->ACC.i.x = VU_MACx_UPDATE_SOFT(VU, ps2f_add(VU->VF[_Fs_].i.x, ty)); } else VU_MACx_CLEAR(VU);
+-	if (_Y){ VU->ACC.i.y = VU_MACy_UPDATE_SOFT(VU, ps2f_add(VU->VF[_Fs_].i.y, ty)); } else VU_MACy_CLEAR(VU);
+-	if (_Z){ VU->ACC.i.z = VU_MACz_UPDATE_SOFT(VU, ps2f_add(VU->VF[_Fs_].i.z, ty)); } else VU_MACz_CLEAR(VU);
+-	if (_W){ VU->ACC.i.w = VU_MACw_UPDATE_SOFT(VU, ps2f_add(VU->VF[_Fs_].i.w, ty)); } else VU_MACw_CLEAR(VU);
+-	VU_STAT_UPDATE(VU);
+-}
+-
+-static __fi void _vuADDAz(VURegs* VU)
+-{
+-	u32 tz = VU->VF[_Ft_].i.z;
+-
+-	if (_X){ VU->ACC.i.x = VU_MACx_UPDATE_SOFT(VU, ps2f_add(VU->VF[_Fs_].i.x, tz)); } else VU_MACx_CLEAR(VU);
+-	if (_Y){ VU->ACC.i.y = VU_MACy_UPDATE_SOFT(VU, ps2f_add(VU->VF[_Fs_].i.y, tz)); } else VU_MACy_CLEAR(VU);
+-	if (_Z){ VU->ACC.i.z = VU_MACz_UPDATE_SOFT(VU, ps2f_add(VU->VF[_Fs_].i.z, tz)); } else VU_MACz_CLEAR(VU);
+-	if (_W){ VU->ACC.i.w = VU_MACw_UPDATE_SOFT(VU, ps2f_add(VU->VF[_Fs_].i.w, tz)); } else VU_MACw_CLEAR(VU);
+-	VU_STAT_UPDATE(VU);
+-}
+-
+-static __fi void _vuADDAw(VURegs* VU)
+-{
+-	u32 tw = VU->VF[_Ft_].i.w;
+-
+-	if (_X){ VU->ACC.i.x = VU_MACx_UPDATE_SOFT(VU, ps2f_add(VU->VF[_Fs_].i.x, tw)); } else VU_MACx_CLEAR(VU);
+-	if (_Y){ VU->ACC.i.y = VU_MACy_UPDATE_SOFT(VU, ps2f_add(VU->VF[_Fs_].i.y, tw)); } else VU_MACy_CLEAR(VU);
+-	if (_Z){ VU->ACC.i.z = VU_MACz_UPDATE_SOFT(VU, ps2f_add(VU->VF[_Fs_].i.z, tw)); } else VU_MACz_CLEAR(VU);
+-	if (_W){ VU->ACC.i.w = VU_MACw_UPDATE_SOFT(VU, ps2f_add(VU->VF[_Fs_].i.w, tw)); } else VU_MACw_CLEAR(VU);
+-	VU_STAT_UPDATE(VU);
+-}
+-
+-
+-static __fi void _vuSUB(VURegs* VU)
+-{
+-	VECTOR* dst;
+-	if (_Fd_ == 0)
+-		dst = &RDzero;
+-	else
+-		dst = &VU->VF[_Fd_];
+-
+-	if (_X){ dst->i.x = VU_MACx_UPDATE_SOFT(VU, ps2f_sub(VU->VF[_Fs_].i.x, VU->VF[_Ft_].i.x));  } else VU_MACx_CLEAR(VU);
+-	if (_Y){ dst->i.y = VU_MACy_UPDATE_SOFT(VU, ps2f_sub(VU->VF[_Fs_].i.y, VU->VF[_Ft_].i.y));  } else VU_MACy_CLEAR(VU);
+-	if (_Z){ dst->i.z = VU_MACz_UPDATE_SOFT(VU, ps2f_sub(VU->VF[_Fs_].i.z, VU->VF[_Ft_].i.z));  } else VU_MACz_CLEAR(VU);
+-	if (_W){ dst->i.w = VU_MACw_UPDATE_SOFT(VU, ps2f_sub(VU->VF[_Fs_].i.w, VU->VF[_Ft_].i.w));  } else VU_MACw_CLEAR(VU);
+-	VU_STAT_UPDATE(VU);
+-}
+-
+-static __fi void _vuSUBi(VURegs* VU)
+-{
+-	VECTOR* dst;
+-	if (_Fd_ == 0)
+-		dst = &RDzero;
+-	else
+-		dst = &VU->VF[_Fd_];
+-
+-	if (_X){ dst->i.x = VU_MACx_UPDATE_SOFT(VU, ps2f_sub(VU->VF[_Fs_].i.x, VU->VI[REG_I].UL)); } else VU_MACx_CLEAR(VU);
+-	if (_Y){ dst->i.y = VU_MACy_UPDATE_SOFT(VU, ps2f_sub(VU->VF[_Fs_].i.y, VU->VI[REG_I].UL)); } else VU_MACy_CLEAR(VU);
+-	if (_Z){ dst->i.z = VU_MACz_UPDATE_SOFT(VU, ps2f_sub(VU->VF[_Fs_].i.z, VU->VI[REG_I].UL)); } else VU_MACz_CLEAR(VU);
+-	if (_W){ dst->i.w = VU_MACw_UPDATE_SOFT(VU, ps2f_sub(VU->VF[_Fs_].i.w, VU->VI[REG_I].UL)); } else VU_MACw_CLEAR(VU);
+-	VU_STAT_UPDATE(VU);
+-}
+-
+-static __fi void _vuSUBq(VURegs* VU)
+-{
+-	VECTOR* dst;
+-	if (_Fd_ == 0)
+-		dst = &RDzero;
+-	else
+-		dst = &VU->VF[_Fd_];
+-
+-	if (_X){ dst->i.x = VU_MACx_UPDATE_SOFT(VU, ps2f_sub(VU->VF[_Fs_].i.x, VU->VI[REG_Q].UL)); } else VU_MACx_CLEAR(VU);
+-	if (_Y){ dst->i.y = VU_MACy_UPDATE_SOFT(VU, ps2f_sub(VU->VF[_Fs_].i.y, VU->VI[REG_Q].UL)); } else VU_MACy_CLEAR(VU);
+-	if (_Z){ dst->i.z = VU_MACz_UPDATE_SOFT(VU, ps2f_sub(VU->VF[_Fs_].i.z, VU->VI[REG_Q].UL)); } else VU_MACz_CLEAR(VU);
+-	if (_W){ dst->i.w = VU_MACw_UPDATE_SOFT(VU, ps2f_sub(VU->VF[_Fs_].i.w, VU->VI[REG_Q].UL)); } else VU_MACw_CLEAR(VU);
+-	VU_STAT_UPDATE(VU);
+-}
+-
+-static __fi void _vuSUBx(VURegs* VU)
+-{
+-	u32 ftx;
+-	VECTOR* dst;
+-	if (_Fd_ == 0)
+-		dst = &RDzero;
+-	else
+-		dst = &VU->VF[_Fd_];
+-
+-	ftx = VU->VF[_Ft_].i.x;
+-	if (_X){ dst->i.x = VU_MACx_UPDATE_SOFT(VU, ps2f_sub(VU->VF[_Fs_].i.x, ftx)); } else VU_MACx_CLEAR(VU);
+-	if (_Y){ dst->i.y = VU_MACy_UPDATE_SOFT(VU, ps2f_sub(VU->VF[_Fs_].i.y, ftx)); } else VU_MACy_CLEAR(VU);
+-	if (_Z){ dst->i.z = VU_MACz_UPDATE_SOFT(VU, ps2f_sub(VU->VF[_Fs_].i.z, ftx)); } else VU_MACz_CLEAR(VU);
+-	if (_W){ dst->i.w = VU_MACw_UPDATE_SOFT(VU, ps2f_sub(VU->VF[_Fs_].i.w, ftx)); } else VU_MACw_CLEAR(VU);
+-	VU_STAT_UPDATE(VU);
+-}
+-
+-static __fi void _vuSUBy(VURegs* VU)
+-{
+-	u32 fty;
+-	VECTOR* dst;
+-	if (_Fd_ == 0)
+-		dst = &RDzero;
+-	else
+-		dst = &VU->VF[_Fd_];
+-
+-	fty = VU->VF[_Ft_].i.y;
+-	if (_X){ dst->i.x = VU_MACx_UPDATE_SOFT(VU, ps2f_sub(VU->VF[_Fs_].i.x, fty)); } else VU_MACx_CLEAR(VU);
+-	if (_Y){ dst->i.y = VU_MACy_UPDATE_SOFT(VU, ps2f_sub(VU->VF[_Fs_].i.y, fty)); } else VU_MACy_CLEAR(VU);
+-	if (_Z){ dst->i.z = VU_MACz_UPDATE_SOFT(VU, ps2f_sub(VU->VF[_Fs_].i.z, fty)); } else VU_MACz_CLEAR(VU);
+-	if (_W){ dst->i.w = VU_MACw_UPDATE_SOFT(VU, ps2f_sub(VU->VF[_Fs_].i.w, fty)); } else VU_MACw_CLEAR(VU);
+-	VU_STAT_UPDATE(VU);
+-}
+-
+-static __fi void _vuSUBz(VURegs* VU)
+-{
+-	u32 ftz;
+-	VECTOR* dst;
+-	if (_Fd_ == 0)
+-		dst = &RDzero;
+-	else
+-		dst = &VU->VF[_Fd_];
+-
+-	ftz = VU->VF[_Ft_].i.z;
+-	if (_X){ dst->i.x = VU_MACx_UPDATE_SOFT(VU, ps2f_sub(VU->VF[_Fs_].i.x, ftz)); } else VU_MACx_CLEAR(VU);
+-	if (_Y){ dst->i.y = VU_MACy_UPDATE_SOFT(VU, ps2f_sub(VU->VF[_Fs_].i.y, ftz)); } else VU_MACy_CLEAR(VU);
+-	if (_Z){ dst->i.z = VU_MACz_UPDATE_SOFT(VU, ps2f_sub(VU->VF[_Fs_].i.z, ftz)); } else VU_MACz_CLEAR(VU);
+-	if (_W){ dst->i.w = VU_MACw_UPDATE_SOFT(VU, ps2f_sub(VU->VF[_Fs_].i.w, ftz)); } else VU_MACw_CLEAR(VU);
+-	VU_STAT_UPDATE(VU);
+-}
+-
+-static __fi void _vuSUBw(VURegs* VU)
+-{
+-	u32 ftw;
+-	VECTOR* dst;
+-	if (_Fd_ == 0)
+-		dst = &RDzero;
+-	else
+-		dst = &VU->VF[_Fd_];
+-
+-	ftw = VU->VF[_Ft_].i.w;
+-	if (_X){ dst->i.x = VU_MACx_UPDATE_SOFT(VU, ps2f_sub(VU->VF[_Fs_].i.x, ftw)); } else VU_MACx_CLEAR(VU);
+-	if (_Y){ dst->i.y = VU_MACy_UPDATE_SOFT(VU, ps2f_sub(VU->VF[_Fs_].i.y, ftw)); } else VU_MACy_CLEAR(VU);
+-	if (_Z){ dst->i.z = VU_MACz_UPDATE_SOFT(VU, ps2f_sub(VU->VF[_Fs_].i.z, ftw)); } else VU_MACz_CLEAR(VU);
+-	if (_W){ dst->i.w = VU_MACw_UPDATE_SOFT(VU, ps2f_sub(VU->VF[_Fs_].i.w, ftw)); } else VU_MACw_CLEAR(VU);
+-	VU_STAT_UPDATE(VU);
+-}
+-
+-
+-static __fi void _vuSUBA(VURegs*  VU) {
+-	if (_X){ VU->ACC.i.x = VU_MACx_UPDATE_SOFT(VU, ps2f_sub(VU->VF[_Fs_].i.x, VU->VF[_Ft_].i.x)); } else VU_MACx_CLEAR(VU);
+-	if (_Y){ VU->ACC.i.y = VU_MACy_UPDATE_SOFT(VU, ps2f_sub(VU->VF[_Fs_].i.y, VU->VF[_Ft_].i.y)); } else VU_MACy_CLEAR(VU);
+-	if (_Z){ VU->ACC.i.z = VU_MACz_UPDATE_SOFT(VU, ps2f_sub(VU->VF[_Fs_].i.z, VU->VF[_Ft_].i.z)); } else VU_MACz_CLEAR(VU);
+-	if (_W){ VU->ACC.i.w = VU_MACw_UPDATE_SOFT(VU, ps2f_sub(VU->VF[_Fs_].i.w, VU->VF[_Ft_].i.w)); } else VU_MACw_CLEAR(VU);
+-	VU_STAT_UPDATE(VU);
+-}
+-
+-static __fi void _vuSUBAi(VURegs*  VU) {
+-	if (_X){ VU->ACC.i.x = VU_MACx_UPDATE_SOFT(VU, ps2f_sub(VU->VF[_Fs_].i.x, VU->VI[REG_I].UL)); } else VU_MACx_CLEAR(VU);
+-	if (_Y){ VU->ACC.i.y = VU_MACy_UPDATE_SOFT(VU, ps2f_sub(VU->VF[_Fs_].i.y, VU->VI[REG_I].UL)); } else VU_MACy_CLEAR(VU);
+-	if (_Z){ VU->ACC.i.z = VU_MACz_UPDATE_SOFT(VU, ps2f_sub(VU->VF[_Fs_].i.z, VU->VI[REG_I].UL)); } else VU_MACz_CLEAR(VU);
+-	if (_W){ VU->ACC.i.w = VU_MACw_UPDATE_SOFT(VU, ps2f_sub(VU->VF[_Fs_].i.w, VU->VI[REG_I].UL)); } else VU_MACw_CLEAR(VU);
+-	VU_STAT_UPDATE(VU);
+-}
+-
+-static __fi void _vuSUBAq(VURegs*  VU) {
+-	if (_X){ VU->ACC.i.x = VU_MACx_UPDATE_SOFT(VU, ps2f_sub(VU->VF[_Fs_].i.x, VU->VI[REG_Q].UL)); } else VU_MACx_CLEAR(VU);
+-	if (_Y){ VU->ACC.i.y = VU_MACy_UPDATE_SOFT(VU, ps2f_sub(VU->VF[_Fs_].i.y, VU->VI[REG_Q].UL)); } else VU_MACy_CLEAR(VU);
+-	if (_Z){ VU->ACC.i.z = VU_MACz_UPDATE_SOFT(VU, ps2f_sub(VU->VF[_Fs_].i.z, VU->VI[REG_Q].UL)); } else VU_MACz_CLEAR(VU);
+-	if (_W){ VU->ACC.i.w = VU_MACw_UPDATE_SOFT(VU, ps2f_sub(VU->VF[_Fs_].i.w, VU->VI[REG_Q].UL)); } else VU_MACw_CLEAR(VU);
+-	VU_STAT_UPDATE(VU);
+-}
+-
+-static __fi void _vuSUBAx(VURegs* VU)
+-{
+-	u32 tx = VU->VF[_Ft_].i.x;
+-
+-	if (_X){ VU->ACC.i.x = VU_MACx_UPDATE_SOFT(VU, ps2f_sub(VU->VF[_Fs_].i.x, tx)); } else VU_MACx_CLEAR(VU);
+-	if (_Y){ VU->ACC.i.y = VU_MACy_UPDATE_SOFT(VU, ps2f_sub(VU->VF[_Fs_].i.y, tx)); } else VU_MACy_CLEAR(VU);
+-	if (_Z){ VU->ACC.i.z = VU_MACz_UPDATE_SOFT(VU, ps2f_sub(VU->VF[_Fs_].i.z, tx)); } else VU_MACz_CLEAR(VU);
+-	if (_W){ VU->ACC.i.w = VU_MACw_UPDATE_SOFT(VU, ps2f_sub(VU->VF[_Fs_].i.w, tx)); } else VU_MACw_CLEAR(VU);
+-	VU_STAT_UPDATE(VU);
+-}
+-
+-static __fi void _vuSUBAy(VURegs* VU)
+-{
+-	u32 ty = VU->VF[_Ft_].i.y;
+-
+-	if (_X){ VU->ACC.i.x = VU_MACx_UPDATE_SOFT(VU, ps2f_sub(VU->VF[_Fs_].i.x, ty)); } else VU_MACx_CLEAR(VU);
+-	if (_Y){ VU->ACC.i.y = VU_MACy_UPDATE_SOFT(VU, ps2f_sub(VU->VF[_Fs_].i.y, ty)); } else VU_MACy_CLEAR(VU);
+-	if (_Z){ VU->ACC.i.z = VU_MACz_UPDATE_SOFT(VU, ps2f_sub(VU->VF[_Fs_].i.z, ty)); } else VU_MACz_CLEAR(VU);
+-	if (_W){ VU->ACC.i.w = VU_MACw_UPDATE_SOFT(VU, ps2f_sub(VU->VF[_Fs_].i.w, ty)); } else VU_MACw_CLEAR(VU);
+-	VU_STAT_UPDATE(VU);
+-}
+-
+-static __fi void _vuSUBAz(VURegs* VU)
+-{
+-	u32 tz = VU->VF[_Ft_].i.z;
+-
+-	if (_X){ VU->ACC.i.x = VU_MACx_UPDATE_SOFT(VU, ps2f_sub(VU->VF[_Fs_].i.x, tz)); } else VU_MACx_CLEAR(VU);
+-	if (_Y){ VU->ACC.i.y = VU_MACy_UPDATE_SOFT(VU, ps2f_sub(VU->VF[_Fs_].i.y, tz)); } else VU_MACy_CLEAR(VU);
+-	if (_Z){ VU->ACC.i.z = VU_MACz_UPDATE_SOFT(VU, ps2f_sub(VU->VF[_Fs_].i.z, tz)); } else VU_MACz_CLEAR(VU);
+-	if (_W){ VU->ACC.i.w = VU_MACw_UPDATE_SOFT(VU, ps2f_sub(VU->VF[_Fs_].i.w, tz)); } else VU_MACw_CLEAR(VU);
+-	VU_STAT_UPDATE(VU);
+-}
+-
+-static __fi void _vuSUBAw(VURegs* VU)
+-{
+-	u32 tw = VU->VF[_Ft_].i.w;
+-
+-	if (_X){ VU->ACC.i.x = VU_MACx_UPDATE_SOFT(VU, ps2f_sub(VU->VF[_Fs_].i.x, tw)); } else VU_MACx_CLEAR(VU);
+-	if (_Y){ VU->ACC.i.y = VU_MACy_UPDATE_SOFT(VU, ps2f_sub(VU->VF[_Fs_].i.y, tw)); } else VU_MACy_CLEAR(VU);
+-	if (_Z){ VU->ACC.i.z = VU_MACz_UPDATE_SOFT(VU, ps2f_sub(VU->VF[_Fs_].i.z, tw)); } else VU_MACz_CLEAR(VU);
+-	if (_W){ VU->ACC.i.w = VU_MACw_UPDATE_SOFT(VU, ps2f_sub(VU->VF[_Fs_].i.w, tw)); } else VU_MACw_CLEAR(VU);
+-	VU_STAT_UPDATE(VU);
+-}
+-
+-static __fi void _vuMUL(VURegs* VU)
+-{
+-	VECTOR* dst;
+-	if (_Fd_ == 0)
+-		dst = &RDzero;
+-	else
+-		dst = &VU->VF[_Fd_];
+-
+-	if (_X){ dst->i.x = VU_MACx_UPDATE_SOFT(VU, ps2f_mul(VU->VF[_Fs_].i.x, VU->VF[_Ft_].i.x)); } else VU_MACx_CLEAR(VU);
+-	if (_Y){ dst->i.y = VU_MACy_UPDATE_SOFT(VU, ps2f_mul(VU->VF[_Fs_].i.y, VU->VF[_Ft_].i.y)); } else VU_MACy_CLEAR(VU);
+-	if (_Z){ dst->i.z = VU_MACz_UPDATE_SOFT(VU, ps2f_mul(VU->VF[_Fs_].i.z, VU->VF[_Ft_].i.z)); } else VU_MACz_CLEAR(VU);
+-	if (_W){ dst->i.w = VU_MACw_UPDATE_SOFT(VU, ps2f_mul(VU->VF[_Fs_].i.w, VU->VF[_Ft_].i.w)); } else VU_MACw_CLEAR(VU);
+-	VU_STAT_UPDATE(VU);
+-}
+-
+-static __fi void _vuMULi(VURegs* VU)
+-{
+-	VECTOR* dst;
+-	if (_Fd_ == 0)
+-		dst = &RDzero;
+-	else
+-		dst = &VU->VF[_Fd_];
+-
+-	if (_X){ dst->i.x = VU_MACx_UPDATE_SOFT(VU, ps2f_mul(VU->VF[_Fs_].i.x, VU->VI[REG_I].UL)); } else VU_MACx_CLEAR(VU);
+-	if (_Y){ dst->i.y = VU_MACy_UPDATE_SOFT(VU, ps2f_mul(VU->VF[_Fs_].i.y, VU->VI[REG_I].UL)); } else VU_MACy_CLEAR(VU);
+-	if (_Z){ dst->i.z = VU_MACz_UPDATE_SOFT(VU, ps2f_mul(VU->VF[_Fs_].i.z, VU->VI[REG_I].UL)); } else VU_MACz_CLEAR(VU);
+-	if (_W){ dst->i.w = VU_MACw_UPDATE_SOFT(VU, ps2f_mul(VU->VF[_Fs_].i.w, VU->VI[REG_I].UL)); } else VU_MACw_CLEAR(VU);
+-	VU_STAT_UPDATE(VU);
+-}
+-
+-static __fi void _vuMULq(VURegs* VU)
+-{
+-	VECTOR* dst;
+-	if (_Fd_ == 0)
+-		dst = &RDzero;
+-	else
+-		dst = &VU->VF[_Fd_];
+-
+-	if (_X){ dst->i.x = VU_MACx_UPDATE_SOFT(VU, ps2f_mul(VU->VF[_Fs_].i.x, VU->VI[REG_Q].UL)); } else VU_MACx_CLEAR(VU);
+-	if (_Y){ dst->i.y = VU_MACy_UPDATE_SOFT(VU, ps2f_mul(VU->VF[_Fs_].i.y, VU->VI[REG_Q].UL)); } else VU_MACy_CLEAR(VU);
+-	if (_Z){ dst->i.z = VU_MACz_UPDATE_SOFT(VU, ps2f_mul(VU->VF[_Fs_].i.z, VU->VI[REG_Q].UL)); } else VU_MACz_CLEAR(VU);
+-	if (_W){ dst->i.w = VU_MACw_UPDATE_SOFT(VU, ps2f_mul(VU->VF[_Fs_].i.w, VU->VI[REG_Q].UL)); } else VU_MACw_CLEAR(VU);
+-	VU_STAT_UPDATE(VU);
+-}
+-
+-static __fi void _vuMULx(VURegs* VU)
+-{
+-	u32 ftx;
+-	VECTOR* dst;
+-	if (_Fd_ == 0)
+-		dst = &RDzero;
+-	else
+-		dst = &VU->VF[_Fd_];
+-
+- 	ftx = VU->VF[_Ft_].i.x;
+-	if (_X){ dst->i.x = VU_MACx_UPDATE_SOFT(VU, ps2f_mul(VU->VF[_Fs_].i.x, ftx)); } else VU_MACx_CLEAR(VU);
+-	if (_Y){ dst->i.y = VU_MACy_UPDATE_SOFT(VU, ps2f_mul(VU->VF[_Fs_].i.y, ftx)); } else VU_MACy_CLEAR(VU);
+-	if (_Z){ dst->i.z = VU_MACz_UPDATE_SOFT(VU, ps2f_mul(VU->VF[_Fs_].i.z, ftx)); } else VU_MACz_CLEAR(VU);
+-	if (_W){ dst->i.w = VU_MACw_UPDATE_SOFT(VU, ps2f_mul(VU->VF[_Fs_].i.w, ftx)); } else VU_MACw_CLEAR(VU);
+-	VU_STAT_UPDATE(VU);
+-}
+-
+-
+-static __fi void _vuMULy(VURegs* VU)
+-{
+-	u32 fty;
+-	VECTOR* dst;
+-	if (_Fd_ == 0)
+-		dst = &RDzero;
+-	else
+-		dst = &VU->VF[_Fd_];
+-
+- 	fty = VU->VF[_Ft_].i.y;
+-	if (_X){ dst->i.x = VU_MACx_UPDATE_SOFT(VU, ps2f_mul(VU->VF[_Fs_].i.x, fty)); } else VU_MACx_CLEAR(VU);
+-	if (_Y){ dst->i.y = VU_MACy_UPDATE_SOFT(VU, ps2f_mul(VU->VF[_Fs_].i.y, fty)); } else VU_MACy_CLEAR(VU);
+-	if (_Z){ dst->i.z = VU_MACz_UPDATE_SOFT(VU, ps2f_mul(VU->VF[_Fs_].i.z, fty)); } else VU_MACz_CLEAR(VU);
+-	if (_W){ dst->i.w = VU_MACw_UPDATE_SOFT(VU, ps2f_mul(VU->VF[_Fs_].i.w, fty)); } else VU_MACw_CLEAR(VU);
+-	VU_STAT_UPDATE(VU);
+-}
+-
+-static __fi void _vuMULz(VURegs* VU)
+-{
+-	u32 ftz;
+-	VECTOR* dst;
+-	if (_Fd_ == 0)
+-		dst = &RDzero;
+-	else
+-		dst = &VU->VF[_Fd_];
+-
+- 	ftz = VU->VF[_Ft_].i.z;
+-	if (_X){ dst->i.x = VU_MACx_UPDATE_SOFT(VU, ps2f_mul(VU->VF[_Fs_].i.x, ftz)); } else VU_MACx_CLEAR(VU);
+-	if (_Y){ dst->i.y = VU_MACy_UPDATE_SOFT(VU, ps2f_mul(VU->VF[_Fs_].i.y, ftz)); } else VU_MACy_CLEAR(VU);
+-	if (_Z){ dst->i.z = VU_MACz_UPDATE_SOFT(VU, ps2f_mul(VU->VF[_Fs_].i.z, ftz)); } else VU_MACz_CLEAR(VU);
+-	if (_W){ dst->i.w = VU_MACw_UPDATE_SOFT(VU, ps2f_mul(VU->VF[_Fs_].i.w, ftz)); } else VU_MACw_CLEAR(VU);
+-	VU_STAT_UPDATE(VU);
+-}
+-
+-static __fi void _vuMULw(VURegs* VU)
+-{
+-	u32 ftw;
+-	VECTOR* dst;
+-	if (_Fd_ == 0)
+-		dst = &RDzero;
+-	else
+-		dst = &VU->VF[_Fd_];
+-
+-	ftw = VU->VF[_Ft_].i.w;
+-	if (_X){ dst->i.x = VU_MACx_UPDATE_SOFT(VU, ps2f_mul(VU->VF[_Fs_].i.x, ftw)); } else VU_MACx_CLEAR(VU);
+-	if (_Y){ dst->i.y = VU_MACy_UPDATE_SOFT(VU, ps2f_mul(VU->VF[_Fs_].i.y, ftw)); } else VU_MACy_CLEAR(VU);
+-	if (_Z){ dst->i.z = VU_MACz_UPDATE_SOFT(VU, ps2f_mul(VU->VF[_Fs_].i.z, ftw)); } else VU_MACz_CLEAR(VU);
+-	if (_W){ dst->i.w = VU_MACw_UPDATE_SOFT(VU, ps2f_mul(VU->VF[_Fs_].i.w, ftw)); } else VU_MACw_CLEAR(VU);
+-	VU_STAT_UPDATE(VU);
+-}
+-
+-
+-static __fi void _vuMULA(VURegs*  VU) {
+-	if (_X){ VU->ACC.i.x = VU_MACx_UPDATE_SOFT(VU, ps2f_mul(VU->VF[_Fs_].i.x, VU->VF[_Ft_].i.x)); } else VU_MACx_CLEAR(VU);
+-	if (_Y){ VU->ACC.i.y = VU_MACy_UPDATE_SOFT(VU, ps2f_mul(VU->VF[_Fs_].i.y, VU->VF[_Ft_].i.y)); } else VU_MACy_CLEAR(VU);
+-	if (_Z){ VU->ACC.i.z = VU_MACz_UPDATE_SOFT(VU, ps2f_mul(VU->VF[_Fs_].i.z, VU->VF[_Ft_].i.z)); } else VU_MACz_CLEAR(VU);
+-	if (_W){ VU->ACC.i.w = VU_MACw_UPDATE_SOFT(VU, ps2f_mul(VU->VF[_Fs_].i.w, VU->VF[_Ft_].i.w)); } else VU_MACw_CLEAR(VU);
+-	VU_STAT_UPDATE(VU);
+-}
+-
+-static __fi void _vuMULAi(VURegs*  VU) {
+-	if (_X){ VU->ACC.i.x = VU_MACx_UPDATE_SOFT(VU, ps2f_mul(VU->VF[_Fs_].i.x, VU->VI[REG_I].UL)); } else VU_MACx_CLEAR(VU);
+-	if (_Y){ VU->ACC.i.y = VU_MACy_UPDATE_SOFT(VU, ps2f_mul(VU->VF[_Fs_].i.y, VU->VI[REG_I].UL)); } else VU_MACy_CLEAR(VU);
+-	if (_Z){ VU->ACC.i.z = VU_MACz_UPDATE_SOFT(VU, ps2f_mul(VU->VF[_Fs_].i.z, VU->VI[REG_I].UL)); } else VU_MACz_CLEAR(VU);
+-	if (_W){ VU->ACC.i.w = VU_MACw_UPDATE_SOFT(VU, ps2f_mul(VU->VF[_Fs_].i.w, VU->VI[REG_I].UL)); } else VU_MACw_CLEAR(VU);
+-	VU_STAT_UPDATE(VU);
+-}
+-
+-static __fi void _vuMULAq(VURegs*  VU) {
+-	if (_X){ VU->ACC.i.x = VU_MACx_UPDATE_SOFT(VU, ps2f_mul(VU->VF[_Fs_].i.x, VU->VI[REG_Q].UL)); } else VU_MACx_CLEAR(VU);
+-	if (_Y){ VU->ACC.i.y = VU_MACy_UPDATE_SOFT(VU, ps2f_mul(VU->VF[_Fs_].i.y, VU->VI[REG_Q].UL)); } else VU_MACy_CLEAR(VU);
+-	if (_Z){ VU->ACC.i.z = VU_MACz_UPDATE_SOFT(VU, ps2f_mul(VU->VF[_Fs_].i.z, VU->VI[REG_Q].UL)); } else VU_MACz_CLEAR(VU);
+-	if (_W){ VU->ACC.i.w = VU_MACw_UPDATE_SOFT(VU, ps2f_mul(VU->VF[_Fs_].i.w, VU->VI[REG_Q].UL)); } else VU_MACw_CLEAR(VU);
+-	VU_STAT_UPDATE(VU);
+-}
+-
+-static __fi void _vuMULAx(VURegs*  VU) {
+-	if (_X){ VU->ACC.i.x = VU_MACx_UPDATE_SOFT(VU, ps2f_mul(VU->VF[_Fs_].i.x, VU->VF[_Ft_].i.x)); } else VU_MACx_CLEAR(VU);
+-	if (_Y){ VU->ACC.i.y = VU_MACy_UPDATE_SOFT(VU, ps2f_mul(VU->VF[_Fs_].i.y, VU->VF[_Ft_].i.x)); } else VU_MACy_CLEAR(VU);
+-	if (_Z){ VU->ACC.i.z = VU_MACz_UPDATE_SOFT(VU, ps2f_mul(VU->VF[_Fs_].i.z, VU->VF[_Ft_].i.x)); } else VU_MACz_CLEAR(VU);
+-	if (_W){ VU->ACC.i.w = VU_MACw_UPDATE_SOFT(VU, ps2f_mul(VU->VF[_Fs_].i.w, VU->VF[_Ft_].i.x)); } else VU_MACw_CLEAR(VU);
+-	VU_STAT_UPDATE(VU);
+-}
+-
+-static __fi void _vuMULAy(VURegs*  VU) {
+-	if (_X){ VU->ACC.i.x = VU_MACx_UPDATE_SOFT(VU, ps2f_mul(VU->VF[_Fs_].i.x, VU->VF[_Ft_].i.y)); } else VU_MACx_CLEAR(VU);
+-	if (_Y){ VU->ACC.i.y = VU_MACy_UPDATE_SOFT(VU, ps2f_mul(VU->VF[_Fs_].i.y, VU->VF[_Ft_].i.y)); } else VU_MACy_CLEAR(VU);
+-	if (_Z){ VU->ACC.i.z = VU_MACz_UPDATE_SOFT(VU, ps2f_mul(VU->VF[_Fs_].i.z, VU->VF[_Ft_].i.y)); } else VU_MACz_CLEAR(VU);
+-	if (_W){ VU->ACC.i.w = VU_MACw_UPDATE_SOFT(VU, ps2f_mul(VU->VF[_Fs_].i.w, VU->VF[_Ft_].i.y)); } else VU_MACw_CLEAR(VU);
+-	VU_STAT_UPDATE(VU);
+-}
+-
+-static __fi void _vuMULAz(VURegs* VU)
+-{
+-	if (_X){ VU->ACC.i.x = VU_MACx_UPDATE_SOFT(VU, ps2f_mul(VU->VF[_Fs_].i.x, VU->VF[_Ft_].i.z)); } else VU_MACx_CLEAR(VU);
+-	if (_Y){ VU->ACC.i.y = VU_MACy_UPDATE_SOFT(VU, ps2f_mul(VU->VF[_Fs_].i.y, VU->VF[_Ft_].i.z)); } else VU_MACy_CLEAR(VU);
+-	if (_Z){ VU->ACC.i.z = VU_MACz_UPDATE_SOFT(VU, ps2f_mul(VU->VF[_Fs_].i.z, VU->VF[_Ft_].i.z)); } else VU_MACz_CLEAR(VU);
+-	if (_W){ VU->ACC.i.w = VU_MACw_UPDATE_SOFT(VU, ps2f_mul(VU->VF[_Fs_].i.w, VU->VF[_Ft_].i.z)); } else VU_MACw_CLEAR(VU);
+-	VU_STAT_UPDATE(VU);
+-}
+-
+-static __fi void _vuMULAw(VURegs*  VU) {
+-	if (_X){ VU->ACC.i.x = VU_MACx_UPDATE_SOFT(VU, ps2f_mul(VU->VF[_Fs_].i.x, VU->VF[_Ft_].i.w)); } else VU_MACx_CLEAR(VU);
+-	if (_Y){ VU->ACC.i.y = VU_MACy_UPDATE_SOFT(VU, ps2f_mul(VU->VF[_Fs_].i.y, VU->VF[_Ft_].i.w)); } else VU_MACy_CLEAR(VU);
+-	if (_Z){ VU->ACC.i.z = VU_MACz_UPDATE_SOFT(VU, ps2f_mul(VU->VF[_Fs_].i.z, VU->VF[_Ft_].i.w)); } else VU_MACz_CLEAR(VU);
+-	if (_W){ VU->ACC.i.w = VU_MACw_UPDATE_SOFT(VU, ps2f_mul(VU->VF[_Fs_].i.w, VU->VF[_Ft_].i.w)); } else VU_MACw_CLEAR(VU);
+-	VU_STAT_UPDATE(VU);
+-}
+-
+-static __fi void _vuMADD(VURegs* VU)
+-{
+-	VECTOR* dst;
+-	if (_Fd_ == 0)
+-		dst = &RDzero;
+-	else
+-		dst = &VU->VF[_Fd_];
+-
+-	if (_X) dst->i.x = VU_MACx_UPDATE_SOFT(VU, ps2f_madd(VU->ACC.i.x, VU->VF[_Fs_].i.x, VU->VF[_Ft_].i.x, 0)); else VU_MACx_CLEAR(VU);
+-	if (_Y) dst->i.y = VU_MACy_UPDATE_SOFT(VU, ps2f_madd(VU->ACC.i.y, VU->VF[_Fs_].i.y, VU->VF[_Ft_].i.y, 0)); else VU_MACy_CLEAR(VU);
+-	if (_Z) dst->i.z = VU_MACz_UPDATE_SOFT(VU, ps2f_madd(VU->ACC.i.z, VU->VF[_Fs_].i.z, VU->VF[_Ft_].i.z, 0)); else VU_MACz_CLEAR(VU);
+-	if (_W) dst->i.w = VU_MACw_UPDATE_SOFT(VU, ps2f_madd(VU->ACC.i.w, VU->VF[_Fs_].i.w, VU->VF[_Ft_].i.w, 0)); else VU_MACw_CLEAR(VU);
+-	VU_STAT_UPDATE(VU);
+-}
+-
+-
+-static __fi void _vuMADDi(VURegs* VU)
+-{
+-	VECTOR* dst;
+-	if (_Fd_ == 0)
+-		dst = &RDzero;
+-	else
+-		dst = &VU->VF[_Fd_];
+-
+-	if (_X) dst->i.x = VU_MACx_UPDATE_SOFT(VU, ps2f_madd(VU->ACC.i.x, VU->VF[_Fs_].i.x, VU->VI[REG_I].UL, 0)); else VU_MACx_CLEAR(VU);
+-	if (_Y) dst->i.y = VU_MACy_UPDATE_SOFT(VU, ps2f_madd(VU->ACC.i.y, VU->VF[_Fs_].i.y, VU->VI[REG_I].UL, 0)); else VU_MACy_CLEAR(VU);
+-	if (_Z) dst->i.z = VU_MACz_UPDATE_SOFT(VU, ps2f_madd(VU->ACC.i.z, VU->VF[_Fs_].i.z, VU->VI[REG_I].UL, 0)); else VU_MACz_CLEAR(VU);
+-	if (_W) dst->i.w = VU_MACw_UPDATE_SOFT(VU, ps2f_madd(VU->ACC.i.w, VU->VF[_Fs_].i.w, VU->VI[REG_I].UL, 0)); else VU_MACw_CLEAR(VU);
+-	VU_STAT_UPDATE(VU);
+-}
+-
+-static __fi void _vuMADDq(VURegs* VU)
+-{
+-	VECTOR* dst;
+-	if (_Fd_ == 0)
+-		dst = &RDzero;
+-	else
+-		dst = &VU->VF[_Fd_];
+-
+-	if (_X) dst->i.x = VU_MACx_UPDATE_SOFT(VU, ps2f_madd(VU->ACC.i.x, VU->VF[_Fs_].i.x, VU->VI[REG_Q].UL, 0)); else VU_MACx_CLEAR(VU);
+-	if (_Y) dst->i.y = VU_MACy_UPDATE_SOFT(VU, ps2f_madd(VU->ACC.i.y, VU->VF[_Fs_].i.y, VU->VI[REG_Q].UL, 0)); else VU_MACy_CLEAR(VU);
+-	if (_Z) dst->i.z = VU_MACz_UPDATE_SOFT(VU, ps2f_madd(VU->ACC.i.z, VU->VF[_Fs_].i.z, VU->VI[REG_Q].UL, 0)); else VU_MACz_CLEAR(VU);
+-	if (_W) dst->i.w = VU_MACw_UPDATE_SOFT(VU, ps2f_madd(VU->ACC.i.w, VU->VF[_Fs_].i.w, VU->VI[REG_Q].UL, 0)); else VU_MACw_CLEAR(VU);
+-	VU_STAT_UPDATE(VU);
+-}
+-
+-static __fi void _vuMADDx(VURegs* VU)
+-{
+-	u32 ftx;
+-	VECTOR* dst;
+-	if (_Fd_ == 0)
+-		dst = &RDzero;
+-	else
+-		dst = &VU->VF[_Fd_];
+-
+-	ftx = VU->VF[_Ft_].i.x;
+-	if (_X) dst->i.x = VU_MACx_UPDATE_SOFT(VU, ps2f_madd(VU->ACC.i.x, VU->VF[_Fs_].i.x, ftx, 0)); else VU_MACx_CLEAR(VU);
+-	if (_Y) dst->i.y = VU_MACy_UPDATE_SOFT(VU, ps2f_madd(VU->ACC.i.y, VU->VF[_Fs_].i.y, ftx, 0)); else VU_MACy_CLEAR(VU);
+-	if (_Z) dst->i.z = VU_MACz_UPDATE_SOFT(VU, ps2f_madd(VU->ACC.i.z, VU->VF[_Fs_].i.z, ftx, 0)); else VU_MACz_CLEAR(VU);
+-	if (_W) dst->i.w = VU_MACw_UPDATE_SOFT(VU, ps2f_madd(VU->ACC.i.w, VU->VF[_Fs_].i.w, ftx, 0)); else VU_MACw_CLEAR(VU);
+-	VU_STAT_UPDATE(VU);
+-}
+-
+-static __fi void _vuMADDy(VURegs* VU)
+-{
+-	u32 fty;
+-	VECTOR* dst;
+-	if (_Fd_ == 0)
+-		dst = &RDzero;
+-	else
+-		dst = &VU->VF[_Fd_];
+-
+-	fty = VU->VF[_Ft_].i.y;
+-	if (_X) dst->i.x = VU_MACx_UPDATE_SOFT(VU, ps2f_madd(VU->ACC.i.x, VU->VF[_Fs_].i.x, fty, 0)); else VU_MACx_CLEAR(VU);
+-	if (_Y) dst->i.y = VU_MACy_UPDATE_SOFT(VU, ps2f_madd(VU->ACC.i.y, VU->VF[_Fs_].i.y, fty, 0)); else VU_MACy_CLEAR(VU);
+-	if (_Z) dst->i.z = VU_MACz_UPDATE_SOFT(VU, ps2f_madd(VU->ACC.i.z, VU->VF[_Fs_].i.z, fty, 0)); else VU_MACz_CLEAR(VU);
+-	if (_W) dst->i.w = VU_MACw_UPDATE_SOFT(VU, ps2f_madd(VU->ACC.i.w, VU->VF[_Fs_].i.w, fty, 0)); else VU_MACw_CLEAR(VU);
+-	VU_STAT_UPDATE(VU);
+-}
+-
+-static __fi void _vuMADDz(VURegs* VU)
+-{
+-	u32 ftz;
+-	VECTOR* dst;
+-	if (_Fd_ == 0)
+-		dst = &RDzero;
+-	else
+-		dst = &VU->VF[_Fd_];
+-
+-	ftz = VU->VF[_Ft_].i.z;
+-	if (_X) dst->i.x = VU_MACx_UPDATE_SOFT(VU, ps2f_madd(VU->ACC.i.x, VU->VF[_Fs_].i.x, ftz, 0)); else VU_MACx_CLEAR(VU);
+-	if (_Y) dst->i.y = VU_MACy_UPDATE_SOFT(VU, ps2f_madd(VU->ACC.i.y, VU->VF[_Fs_].i.y, ftz, 0)); else VU_MACy_CLEAR(VU);
+-	if (_Z) dst->i.z = VU_MACz_UPDATE_SOFT(VU, ps2f_madd(VU->ACC.i.z, VU->VF[_Fs_].i.z, ftz, 0)); else VU_MACz_CLEAR(VU);
+-	if (_W) dst->i.w = VU_MACw_UPDATE_SOFT(VU, ps2f_madd(VU->ACC.i.w, VU->VF[_Fs_].i.w, ftz, 0)); else VU_MACw_CLEAR(VU);
+-	VU_STAT_UPDATE(VU);
+-}
+-
+-static __fi void _vuMADDw(VURegs* VU)
+-{
+-	u32 ftw;
+-	VECTOR* dst;
+-	if (_Fd_ == 0)
+-		dst = &RDzero;
+-	else
+-		dst = &VU->VF[_Fd_];
+-
+-	ftw = VU->VF[_Ft_].i.w;
+-    if (_X) dst->i.x = VU_MACx_UPDATE_SOFT(VU, ps2f_madd(VU->ACC.i.x, VU->VF[_Fs_].i.x, ftw, 0)); else VU_MACx_CLEAR(VU);
+-    if (_Y) dst->i.y = VU_MACy_UPDATE_SOFT(VU, ps2f_madd(VU->ACC.i.y, VU->VF[_Fs_].i.y, ftw, 0)); else VU_MACy_CLEAR(VU);
+-    if (_Z) dst->i.z = VU_MACz_UPDATE_SOFT(VU, ps2f_madd(VU->ACC.i.z, VU->VF[_Fs_].i.z, ftw, 0)); else VU_MACz_CLEAR(VU);
+-    if (_W) dst->i.w = VU_MACw_UPDATE_SOFT(VU, ps2f_madd(VU->ACC.i.w, VU->VF[_Fs_].i.w, ftw, 0)); else VU_MACw_CLEAR(VU);
+-    VU_STAT_UPDATE(VU);
+-}
+-
+-static __fi void _vuMADDA(VURegs*  VU) {
+-    if (_X) VU->ACC.i.x = VU_MACx_UPDATE_SOFT(VU, ps2f_madd(VU->ACC.i.x, VU->VF[_Fs_].i.x, VU->VF[_Ft_].i.x, IsOverflowSet(VU, 3))); else VU_MACx_CLEAR(VU);
+-    if (_Y) VU->ACC.i.y = VU_MACy_UPDATE_SOFT(VU, ps2f_madd(VU->ACC.i.y, VU->VF[_Fs_].i.y, VU->VF[_Ft_].i.y, IsOverflowSet(VU, 2))); else VU_MACy_CLEAR(VU);
+-    if (_Z) VU->ACC.i.z = VU_MACz_UPDATE_SOFT(VU, ps2f_madd(VU->ACC.i.z, VU->VF[_Fs_].i.z, VU->VF[_Ft_].i.z, IsOverflowSet(VU, 1))); else VU_MACz_CLEAR(VU);
+-    if (_W) VU->ACC.i.w = VU_MACw_UPDATE_SOFT(VU, ps2f_madd(VU->ACC.i.w, VU->VF[_Fs_].i.w, VU->VF[_Ft_].i.w, IsOverflowSet(VU, 0))); else VU_MACw_CLEAR(VU);
+-    VU_STAT_UPDATE(VU);
+-}
+-
+-static __fi void _vuMADDAi(VURegs* VU)
+-{
+-	u32 ti = VU->VI[REG_I].UL;
+-
+-    if (_X) VU->ACC.i.x = VU_MACx_UPDATE_SOFT(VU, ps2f_madd(VU->ACC.i.x, VU->VF[_Fs_].i.x, ti, IsOverflowSet(VU, 3))); else VU_MACx_CLEAR(VU);
+-    if (_Y) VU->ACC.i.y = VU_MACy_UPDATE_SOFT(VU, ps2f_madd(VU->ACC.i.y, VU->VF[_Fs_].i.y, ti, IsOverflowSet(VU, 2))); else VU_MACy_CLEAR(VU);
+-    if (_Z) VU->ACC.i.z = VU_MACz_UPDATE_SOFT(VU, ps2f_madd(VU->ACC.i.z, VU->VF[_Fs_].i.z, ti, IsOverflowSet(VU, 1))); else VU_MACz_CLEAR(VU);
+-    if (_W) VU->ACC.i.w = VU_MACw_UPDATE_SOFT(VU, ps2f_madd(VU->ACC.i.w, VU->VF[_Fs_].i.w, ti, IsOverflowSet(VU, 0))); else VU_MACw_CLEAR(VU);
+-    VU_STAT_UPDATE(VU);
+-}
+-
+-static __fi void _vuMADDAq(VURegs* VU)
+-{
+-	u32 tq = VU->VI[REG_Q].UL;
+-
+-    if (_X) VU->ACC.i.x = VU_MACx_UPDATE_SOFT(VU, ps2f_madd(VU->ACC.i.x, VU->VF[_Fs_].i.x, tq, IsOverflowSet(VU, 3))); else VU_MACx_CLEAR(VU);
+-    if (_Y) VU->ACC.i.y = VU_MACy_UPDATE_SOFT(VU, ps2f_madd(VU->ACC.i.y, VU->VF[_Fs_].i.y, tq, IsOverflowSet(VU, 2))); else VU_MACy_CLEAR(VU);
+-    if (_Z) VU->ACC.i.z = VU_MACz_UPDATE_SOFT(VU, ps2f_madd(VU->ACC.i.z, VU->VF[_Fs_].i.z, tq, IsOverflowSet(VU, 1))); else VU_MACz_CLEAR(VU);
+-    if (_W) VU->ACC.i.w = VU_MACw_UPDATE_SOFT(VU, ps2f_madd(VU->ACC.i.w, VU->VF[_Fs_].i.w, tq, IsOverflowSet(VU, 0))); else VU_MACw_CLEAR(VU);
+-    VU_STAT_UPDATE(VU);
+-}
+-
+-static __fi void _vuMADDAx(VURegs*  VU) {
+-    if (_X) VU->ACC.i.x = VU_MACx_UPDATE_SOFT(VU, ps2f_madd(VU->ACC.i.x, VU->VF[_Fs_].i.x, VU->VF[_Ft_].i.x, IsOverflowSet(VU, 3))); else VU_MACx_CLEAR(VU);
+-    if (_Y) VU->ACC.i.y = VU_MACy_UPDATE_SOFT(VU, ps2f_madd(VU->ACC.i.y, VU->VF[_Fs_].i.y, VU->VF[_Ft_].i.x, IsOverflowSet(VU, 2))); else VU_MACy_CLEAR(VU);
+-    if (_Z) VU->ACC.i.z = VU_MACz_UPDATE_SOFT(VU, ps2f_madd(VU->ACC.i.z, VU->VF[_Fs_].i.z, VU->VF[_Ft_].i.x, IsOverflowSet(VU, 1))); else VU_MACz_CLEAR(VU);
+-    if (_W) VU->ACC.i.w = VU_MACw_UPDATE_SOFT(VU, ps2f_madd(VU->ACC.i.w, VU->VF[_Fs_].i.w, VU->VF[_Ft_].i.x, IsOverflowSet(VU, 0))); else VU_MACw_CLEAR(VU);
+-    VU_STAT_UPDATE(VU);
+-}
+-
+-static __fi void _vuMADDAy(VURegs*  VU) {
+-	if (_X) VU->ACC.i.x = VU_MACx_UPDATE_SOFT(VU, ps2f_madd(VU->ACC.i.x, VU->VF[_Fs_].i.x, VU->VF[_Ft_].i.y, IsOverflowSet(VU, 3))); else VU_MACx_CLEAR(VU);
+-    if (_Y) VU->ACC.i.y = VU_MACy_UPDATE_SOFT(VU, ps2f_madd(VU->ACC.i.y, VU->VF[_Fs_].i.y, VU->VF[_Ft_].i.y, IsOverflowSet(VU, 2))); else VU_MACy_CLEAR(VU);
+-    if (_Z) VU->ACC.i.z = VU_MACz_UPDATE_SOFT(VU, ps2f_madd(VU->ACC.i.z, VU->VF[_Fs_].i.z, VU->VF[_Ft_].i.y, IsOverflowSet(VU, 1))); else VU_MACz_CLEAR(VU);
+-    if (_W) VU->ACC.i.w = VU_MACw_UPDATE_SOFT(VU, ps2f_madd(VU->ACC.i.w, VU->VF[_Fs_].i.w, VU->VF[_Ft_].i.y, IsOverflowSet(VU, 0))); else VU_MACw_CLEAR(VU);
+-    VU_STAT_UPDATE(VU);
+-}
+-
+-static __fi void _vuMADDAz(VURegs*  VU) {
+-    if (_X) VU->ACC.i.x = VU_MACx_UPDATE_SOFT(VU, ps2f_madd(VU->ACC.i.x, VU->VF[_Fs_].i.x, VU->VF[_Ft_].i.z, IsOverflowSet(VU, 3))); else VU_MACx_CLEAR(VU);
+-    if (_Y) VU->ACC.i.y = VU_MACy_UPDATE_SOFT(VU, ps2f_madd(VU->ACC.i.y, VU->VF[_Fs_].i.y, VU->VF[_Ft_].i.z, IsOverflowSet(VU, 2))); else VU_MACy_CLEAR(VU);
+-    if (_Z) VU->ACC.i.z = VU_MACz_UPDATE_SOFT(VU, ps2f_madd(VU->ACC.i.z, VU->VF[_Fs_].i.z, VU->VF[_Ft_].i.z, IsOverflowSet(VU, 1))); else VU_MACz_CLEAR(VU);
+-    if (_W) VU->ACC.i.w = VU_MACw_UPDATE_SOFT(VU, ps2f_madd(VU->ACC.i.w, VU->VF[_Fs_].i.w, VU->VF[_Ft_].i.z, IsOverflowSet(VU, 0))); else VU_MACw_CLEAR(VU);
+-    VU_STAT_UPDATE(VU);
+-}
+-
+-static __fi void _vuMADDAw(VURegs*  VU) {
+-    if (_X) VU->ACC.i.x = VU_MACx_UPDATE_SOFT(VU, ps2f_madd(VU->ACC.i.x, VU->VF[_Fs_].i.x, VU->VF[_Ft_].i.w, IsOverflowSet(VU, 3))); else VU_MACx_CLEAR(VU);
+-    if (_Y) VU->ACC.i.y = VU_MACy_UPDATE_SOFT(VU, ps2f_madd(VU->ACC.i.y, VU->VF[_Fs_].i.y, VU->VF[_Ft_].i.w, IsOverflowSet(VU, 2))); else VU_MACy_CLEAR(VU);
+-    if (_Z) VU->ACC.i.z = VU_MACz_UPDATE_SOFT(VU, ps2f_madd(VU->ACC.i.z, VU->VF[_Fs_].i.z, VU->VF[_Ft_].i.w, IsOverflowSet(VU, 1))); else VU_MACz_CLEAR(VU);
+-    if (_W) VU->ACC.i.w = VU_MACw_UPDATE_SOFT(VU, ps2f_madd(VU->ACC.i.w, VU->VF[_Fs_].i.w, VU->VF[_Ft_].i.w, IsOverflowSet(VU, 0))); else VU_MACw_CLEAR(VU);
+-    VU_STAT_UPDATE(VU);
+-}
+-
+-static __fi void _vuMSUB(VURegs* VU)
+-{
+-	VECTOR* dst;
+-	if (_Fd_ == 0)
+-		dst = &RDzero;
+-	else
+-		dst = &VU->VF[_Fd_];
+-
+-    if (_X) dst->i.x = VU_MACx_UPDATE_SOFT(VU, ps2f_msub(VU->ACC.i.x, VU->VF[_Fs_].i.x, VU->VF[_Ft_].i.x, 0)); else VU_MACx_CLEAR(VU);
+-    if (_Y) dst->i.y = VU_MACy_UPDATE_SOFT(VU, ps2f_msub(VU->ACC.i.y, VU->VF[_Fs_].i.y, VU->VF[_Ft_].i.y, 0)); else VU_MACy_CLEAR(VU);
+-    if (_Z) dst->i.z = VU_MACz_UPDATE_SOFT(VU, ps2f_msub(VU->ACC.i.z, VU->VF[_Fs_].i.z, VU->VF[_Ft_].i.z, 0)); else VU_MACz_CLEAR(VU);
+-    if (_W) dst->i.w = VU_MACw_UPDATE_SOFT(VU, ps2f_msub(VU->ACC.i.w, VU->VF[_Fs_].i.w, VU->VF[_Ft_].i.w, 0)); else VU_MACw_CLEAR(VU);
+-    VU_STAT_UPDATE(VU);
+-}
+-
+-static __fi void _vuMSUBi(VURegs* VU)
+-{
+-	u32 ti = VU->VI[REG_I].UL;
+-	VECTOR* dst;
+-	if (_Fd_ == 0)
+-		dst = &RDzero;
+-	else
+-		dst = &VU->VF[_Fd_];
+-
+-    if (_X) dst->i.x = VU_MACx_UPDATE_SOFT(VU, ps2f_msub(VU->ACC.i.x, VU->VF[_Fs_].i.x, ti, 0)); else VU_MACx_CLEAR(VU);
+-    if (_Y) dst->i.y = VU_MACy_UPDATE_SOFT(VU, ps2f_msub(VU->ACC.i.y, VU->VF[_Fs_].i.y, ti, 0)); else VU_MACy_CLEAR(VU);
+-    if (_Z) dst->i.z = VU_MACz_UPDATE_SOFT(VU, ps2f_msub(VU->ACC.i.z, VU->VF[_Fs_].i.z, ti, 0)); else VU_MACz_CLEAR(VU);
+-    if (_W) dst->i.w = VU_MACw_UPDATE_SOFT(VU, ps2f_msub(VU->ACC.i.w, VU->VF[_Fs_].i.w, ti, 0)); else VU_MACw_CLEAR(VU);
+-    VU_STAT_UPDATE(VU);
+-}
+-
+-static __fi void _vuMSUBq(VURegs* VU)
+-{
+-	u32 tq = VU->VI[REG_Q].UL;
+-	VECTOR* dst;
+-	if (_Fd_ == 0)
+-		dst = &RDzero;
+-	else
+-		dst = &VU->VF[_Fd_];
+-
+-    if (_X) dst->i.x = VU_MACx_UPDATE_SOFT(VU, ps2f_msub(VU->ACC.i.x, VU->VF[_Fs_].i.x, tq, 0)); else VU_MACx_CLEAR(VU);
+-    if (_Y) dst->i.y = VU_MACy_UPDATE_SOFT(VU, ps2f_msub(VU->ACC.i.y, VU->VF[_Fs_].i.y, tq, 0)); else VU_MACy_CLEAR(VU);
+-    if (_Z) dst->i.z = VU_MACz_UPDATE_SOFT(VU, ps2f_msub(VU->ACC.i.z, VU->VF[_Fs_].i.z, tq, 0)); else VU_MACz_CLEAR(VU);
+-    if (_W) dst->i.w = VU_MACw_UPDATE_SOFT(VU, ps2f_msub(VU->ACC.i.w, VU->VF[_Fs_].i.w, tq, 0)); else VU_MACw_CLEAR(VU);
+-    VU_STAT_UPDATE(VU);
+-}
+-
+-
+-static __fi void _vuMSUBx(VURegs* VU)
+-{
+-	u32 ftx;
+-	VECTOR* dst;
+-	if (_Fd_ == 0)
+-		dst = &RDzero;
+-	else
+-		dst = &VU->VF[_Fd_];
+-
+-	ftx = VU->VF[_Ft_].i.x;
+-    if (_X) dst->i.x = VU_MACx_UPDATE_SOFT(VU, ps2f_msub(VU->ACC.i.x, VU->VF[_Fs_].i.x, ftx, 0)); else VU_MACx_CLEAR(VU);
+-    if (_Y) dst->i.y = VU_MACy_UPDATE_SOFT(VU, ps2f_msub(VU->ACC.i.y, VU->VF[_Fs_].i.y, ftx, 0)); else VU_MACy_CLEAR(VU);
+-    if (_Z) dst->i.z = VU_MACz_UPDATE_SOFT(VU, ps2f_msub(VU->ACC.i.z, VU->VF[_Fs_].i.z, ftx, 0)); else VU_MACz_CLEAR(VU);
+-    if (_W) dst->i.w = VU_MACw_UPDATE_SOFT(VU, ps2f_msub(VU->ACC.i.w, VU->VF[_Fs_].i.w, ftx, 0)); else VU_MACw_CLEAR(VU);
+-    VU_STAT_UPDATE(VU);
+-}
+-
+-
+-static __fi void _vuMSUBy(VURegs* VU)
+-{
+-	u32 fty;
+-	VECTOR* dst;
+-	if (_Fd_ == 0)
+-		dst = &RDzero;
+-	else
+-		dst = &VU->VF[_Fd_];
+-
+-	fty = VU->VF[_Ft_].i.y;
+-    if (_X) dst->i.x = VU_MACx_UPDATE_SOFT(VU, ps2f_msub(VU->ACC.i.x, VU->VF[_Fs_].i.x, fty, 0)); else VU_MACx_CLEAR(VU);
+-    if (_Y) dst->i.y = VU_MACy_UPDATE_SOFT(VU, ps2f_msub(VU->ACC.i.y, VU->VF[_Fs_].i.y, fty, 0)); else VU_MACy_CLEAR(VU);
+-    if (_Z) dst->i.z = VU_MACz_UPDATE_SOFT(VU, ps2f_msub(VU->ACC.i.z, VU->VF[_Fs_].i.z, fty, 0)); else VU_MACz_CLEAR(VU);
+-    if (_W) dst->i.w = VU_MACw_UPDATE_SOFT(VU, ps2f_msub(VU->ACC.i.w, VU->VF[_Fs_].i.w, fty, 0)); else VU_MACw_CLEAR(VU);
+-    VU_STAT_UPDATE(VU);
+-}
+-
+-
+-static __fi void _vuMSUBz(VURegs* VU)
+-{
+-	u32 ftz;
+-	VECTOR* dst;
+-	if (_Fd_ == 0)
+-		dst = &RDzero;
+-	else
+-		dst = &VU->VF[_Fd_];
+-
+-	ftz = VU->VF[_Ft_].i.z;
+-    if (_X) dst->i.x = VU_MACx_UPDATE_SOFT(VU, ps2f_msub(VU->ACC.i.x, VU->VF[_Fs_].i.x, ftz, 0)); else VU_MACx_CLEAR(VU);
+-    if (_Y) dst->i.y = VU_MACy_UPDATE_SOFT(VU, ps2f_msub(VU->ACC.i.y, VU->VF[_Fs_].i.y, ftz, 0)); else VU_MACy_CLEAR(VU);
+-    if (_Z) dst->i.z = VU_MACz_UPDATE_SOFT(VU, ps2f_msub(VU->ACC.i.z, VU->VF[_Fs_].i.z, ftz, 0)); else VU_MACz_CLEAR(VU);
+-    if (_W) dst->i.w = VU_MACw_UPDATE_SOFT(VU, ps2f_msub(VU->ACC.i.w, VU->VF[_Fs_].i.w, ftz, 0)); else VU_MACw_CLEAR(VU);
+-    VU_STAT_UPDATE(VU);
+-}
+-
+-static __fi void _vuMSUBw(VURegs* VU)
+-{
+-	u32 ftw;
+-	VECTOR * dst;
+-    if (_Fd_ == 0) dst = &RDzero;
+-	else dst = &VU->VF[_Fd_];
+-
+-	ftw = VU->VF[_Ft_].i.w;
+-    if (_X) dst->i.x = VU_MACx_UPDATE_SOFT(VU, ps2f_msub(VU->ACC.i.x, VU->VF[_Fs_].i.x, ftw, 0)); else VU_MACx_CLEAR(VU);
+-    if (_Y) dst->i.y = VU_MACy_UPDATE_SOFT(VU, ps2f_msub(VU->ACC.i.y, VU->VF[_Fs_].i.y, ftw, 0)); else VU_MACy_CLEAR(VU);
+-    if (_Z) dst->i.z = VU_MACz_UPDATE_SOFT(VU, ps2f_msub(VU->ACC.i.z, VU->VF[_Fs_].i.z, ftw, 0)); else VU_MACz_CLEAR(VU);
+-    if (_W) dst->i.w = VU_MACw_UPDATE_SOFT(VU, ps2f_msub(VU->ACC.i.w, VU->VF[_Fs_].i.w, ftw, 0)); else VU_MACw_CLEAR(VU);
+-    VU_STAT_UPDATE(VU);
+-}
+-
+-
+-static __fi void _vuMSUBA(VURegs*  VU) {
+-    if (_X) VU->ACC.i.x = VU_MACx_UPDATE_SOFT(VU, ps2f_msub(VU->ACC.i.x, VU->VF[_Fs_].i.x, VU->VF[_Ft_].i.x, IsOverflowSet(VU, 3))); else VU_MACx_CLEAR(VU);
+-    if (_Y) VU->ACC.i.y = VU_MACy_UPDATE_SOFT(VU, ps2f_msub(VU->ACC.i.y, VU->VF[_Fs_].i.y, VU->VF[_Ft_].i.y, IsOverflowSet(VU, 2))); else VU_MACy_CLEAR(VU);
+-    if (_Z) VU->ACC.i.z = VU_MACz_UPDATE_SOFT(VU, ps2f_msub(VU->ACC.i.z, VU->VF[_Fs_].i.z, VU->VF[_Ft_].i.z, IsOverflowSet(VU, 1))); else VU_MACz_CLEAR(VU);
+-    if (_W) VU->ACC.i.w = VU_MACw_UPDATE_SOFT(VU, ps2f_msub(VU->ACC.i.w, VU->VF[_Fs_].i.w, VU->VF[_Ft_].i.w, IsOverflowSet(VU, 0))); else VU_MACw_CLEAR(VU);
+-    VU_STAT_UPDATE(VU);
+-}
+-
+-static __fi void _vuMSUBAi(VURegs*  VU) {
+-    if (_X) VU->ACC.i.x = VU_MACx_UPDATE_SOFT(VU, ps2f_msub(VU->ACC.i.x, VU->VF[_Fs_].i.x, VU->VI[REG_I].UL, IsOverflowSet(VU, 3))); else VU_MACx_CLEAR(VU);
+-    if (_Y) VU->ACC.i.y = VU_MACy_UPDATE_SOFT(VU, ps2f_msub(VU->ACC.i.y, VU->VF[_Fs_].i.y, VU->VI[REG_I].UL, IsOverflowSet(VU, 2))); else VU_MACy_CLEAR(VU);
+-    if (_Z) VU->ACC.i.z = VU_MACz_UPDATE_SOFT(VU, ps2f_msub(VU->ACC.i.z, VU->VF[_Fs_].i.z, VU->VI[REG_I].UL, IsOverflowSet(VU, 1))); else VU_MACz_CLEAR(VU);
+-    if (_W) VU->ACC.i.w = VU_MACw_UPDATE_SOFT(VU, ps2f_msub(VU->ACC.i.w, VU->VF[_Fs_].i.w, VU->VI[REG_I].UL, IsOverflowSet(VU, 0))); else VU_MACw_CLEAR(VU);
+-    VU_STAT_UPDATE(VU);
+-}
+-
+-static __fi void _vuMSUBAq(VURegs*  VU) {
+-    if (_X) VU->ACC.i.x = VU_MACx_UPDATE_SOFT(VU, ps2f_msub(VU->ACC.i.x, VU->VF[_Fs_].i.x, VU->VI[REG_Q].UL, IsOverflowSet(VU, 3))); else VU_MACx_CLEAR(VU);
+-    if (_Y) VU->ACC.i.y = VU_MACy_UPDATE_SOFT(VU, ps2f_msub(VU->ACC.i.y, VU->VF[_Fs_].i.y, VU->VI[REG_Q].UL, IsOverflowSet(VU, 2))); else VU_MACy_CLEAR(VU);
+-    if (_Z) VU->ACC.i.z = VU_MACz_UPDATE_SOFT(VU, ps2f_msub(VU->ACC.i.z, VU->VF[_Fs_].i.z, VU->VI[REG_Q].UL, IsOverflowSet(VU, 1))); else VU_MACz_CLEAR(VU);
+-    if (_W) VU->ACC.i.w = VU_MACw_UPDATE_SOFT(VU, ps2f_msub(VU->ACC.i.w, VU->VF[_Fs_].i.w, VU->VI[REG_Q].UL, IsOverflowSet(VU, 0))); else VU_MACw_CLEAR(VU);
+-    VU_STAT_UPDATE(VU);
+-}
+-
+-static __fi void _vuMSUBAx(VURegs* VU)
+-{
+-	u32 tx = VU->VF[_Ft_].i.x;
+-
+-    if (_X) VU->ACC.i.x = VU_MACx_UPDATE_SOFT(VU, ps2f_msub(VU->ACC.i.x, VU->VF[_Fs_].i.x, tx, IsOverflowSet(VU, 3))); else VU_MACx_CLEAR(VU);
+-    if (_Y) VU->ACC.i.y = VU_MACy_UPDATE_SOFT(VU, ps2f_msub(VU->ACC.i.y, VU->VF[_Fs_].i.y, tx, IsOverflowSet(VU, 2))); else VU_MACy_CLEAR(VU);
+-    if (_Z) VU->ACC.i.z = VU_MACz_UPDATE_SOFT(VU, ps2f_msub(VU->ACC.i.z, VU->VF[_Fs_].i.z, tx, IsOverflowSet(VU, 1))); else VU_MACz_CLEAR(VU);
+-    if (_W) VU->ACC.i.w = VU_MACw_UPDATE_SOFT(VU, ps2f_msub(VU->ACC.i.w, VU->VF[_Fs_].i.w, tx, IsOverflowSet(VU, 0))); else VU_MACw_CLEAR(VU);
+-    VU_STAT_UPDATE(VU);
+-}
+-
+-static __fi void _vuMSUBAy(VURegs* VU)
+-{
+-	u32 ty = VU->VF[_Ft_].i.y;
+-
+-    if (_X) VU->ACC.i.x = VU_MACx_UPDATE_SOFT(VU, ps2f_msub(VU->ACC.i.x, VU->VF[_Fs_].i.x, ty, IsOverflowSet(VU, 3))); else VU_MACx_CLEAR(VU);
+-    if (_Y) VU->ACC.i.y = VU_MACy_UPDATE_SOFT(VU, ps2f_msub(VU->ACC.i.y, VU->VF[_Fs_].i.y, ty, IsOverflowSet(VU, 2))); else VU_MACy_CLEAR(VU);
+-    if (_Z) VU->ACC.i.z = VU_MACz_UPDATE_SOFT(VU, ps2f_msub(VU->ACC.i.z, VU->VF[_Fs_].i.z, ty, IsOverflowSet(VU, 1))); else VU_MACz_CLEAR(VU);
+-    if (_W) VU->ACC.i.w = VU_MACw_UPDATE_SOFT(VU, ps2f_msub(VU->ACC.i.w, VU->VF[_Fs_].i.w, ty, IsOverflowSet(VU, 0))); else VU_MACw_CLEAR(VU);
+-    VU_STAT_UPDATE(VU);
+-}
+-
+-static __fi void _vuMSUBAz(VURegs* VU)
+-{
+-	u32 tz = VU->VF[_Ft_].i.z;
+-
+-    if (_X) VU->ACC.i.x = VU_MACx_UPDATE_SOFT(VU, ps2f_msub(VU->ACC.i.x, VU->VF[_Fs_].i.x, tz, IsOverflowSet(VU, 3))); else VU_MACx_CLEAR(VU);
+-    if (_Y) VU->ACC.i.y = VU_MACy_UPDATE_SOFT(VU, ps2f_msub(VU->ACC.i.y, VU->VF[_Fs_].i.y, tz, IsOverflowSet(VU, 2))); else VU_MACy_CLEAR(VU);
+-    if (_Z) VU->ACC.i.z = VU_MACz_UPDATE_SOFT(VU, ps2f_msub(VU->ACC.i.z, VU->VF[_Fs_].i.z, tz, IsOverflowSet(VU, 1))); else VU_MACz_CLEAR(VU);
+-    if (_W) VU->ACC.i.w = VU_MACw_UPDATE_SOFT(VU, ps2f_msub(VU->ACC.i.w, VU->VF[_Fs_].i.w, tz, IsOverflowSet(VU, 0))); else VU_MACw_CLEAR(VU);
+-    VU_STAT_UPDATE(VU);
+-}
+-
+-static __fi void _vuMSUBAw(VURegs* VU)
+-{
+-	u32 tw = VU->VF[_Ft_].i.w;
+-
+-    if (_X) VU->ACC.i.x = VU_MACx_UPDATE_SOFT(VU, ps2f_msub(VU->ACC.i.x, VU->VF[_Fs_].i.x, tw, IsOverflowSet(VU, 3))); else VU_MACx_CLEAR(VU);
+-    if (_Y) VU->ACC.i.y = VU_MACy_UPDATE_SOFT(VU, ps2f_msub(VU->ACC.i.y, VU->VF[_Fs_].i.y, tw, IsOverflowSet(VU, 2))); else VU_MACy_CLEAR(VU);
+-    if (_Z) VU->ACC.i.z = VU_MACz_UPDATE_SOFT(VU, ps2f_msub(VU->ACC.i.z, VU->VF[_Fs_].i.z, tw, IsOverflowSet(VU, 1))); else VU_MACz_CLEAR(VU);
+-    if (_W) VU->ACC.i.w = VU_MACw_UPDATE_SOFT(VU, ps2f_msub(VU->ACC.i.w, VU->VF[_Fs_].i.w, tw, IsOverflowSet(VU, 0))); else VU_MACw_CLEAR(VU);
+-    VU_STAT_UPDATE(VU);
+-}
+-
+-/* The functions below are floating point semantics min/max on integer representations to get */
+-/* the effect of a floating point min/max without issues with denormal and special numbers. */
+-
+-static __fi u32 fp_max(u32 a, u32 b)
+-{
+-	return ((s32)a < 0 && (s32)b < 0) ? pcsx2_min_i(a, b) : pcsx2_max_i(a, b);
+-}
+-
+-static __fi u32 fp_min(u32 a, u32 b)
+-{
+-	return ((s32)a < 0 && (s32)b < 0) ? pcsx2_max_i(a, b) : pcsx2_min_i(a, b);
+-}
+-
+-static __fi void _vuMAX(VURegs* VU)
+-{
+-	if (_Fd_ == 0)
+-		return;
+-
+-	if (_X) VU->VF[_Fd_].i.x = fp_max(VU->VF[_Fs_].i.x, VU->VF[_Ft_].i.x);
+-	if (_Y) VU->VF[_Fd_].i.y = fp_max(VU->VF[_Fs_].i.y, VU->VF[_Ft_].i.y);
+-	if (_Z) VU->VF[_Fd_].i.z = fp_max(VU->VF[_Fs_].i.z, VU->VF[_Ft_].i.z);
+-	if (_W) VU->VF[_Fd_].i.w = fp_max(VU->VF[_Fs_].i.w, VU->VF[_Ft_].i.w);
+-}
+-
+-static __fi void _vuMAXi(VURegs* VU)
+-{
+-	if (_Fd_ == 0)
+-		return;
+-
+-	if (_X) VU->VF[_Fd_].i.x = fp_max(VU->VF[_Fs_].i.x, VU->VI[REG_I].UL);
+-	if (_Y) VU->VF[_Fd_].i.y = fp_max(VU->VF[_Fs_].i.y, VU->VI[REG_I].UL);
+-	if (_Z) VU->VF[_Fd_].i.z = fp_max(VU->VF[_Fs_].i.z, VU->VI[REG_I].UL);
+-	if (_W) VU->VF[_Fd_].i.w = fp_max(VU->VF[_Fs_].i.w, VU->VI[REG_I].UL);
+-}
+-
+-static __fi void _vuMAXx(VURegs* VU)
+-{
+-	u32 ftx;
+-
+-	if (_Fd_ == 0)
+-		return;
+-
+-	ftx = VU->VF[_Ft_].i.x;
+-	if (_X) VU->VF[_Fd_].i.x = fp_max(VU->VF[_Fs_].i.x, ftx);
+-	if (_Y) VU->VF[_Fd_].i.y = fp_max(VU->VF[_Fs_].i.y, ftx);
+-	if (_Z) VU->VF[_Fd_].i.z = fp_max(VU->VF[_Fs_].i.z, ftx);
+-	if (_W) VU->VF[_Fd_].i.w = fp_max(VU->VF[_Fs_].i.w, ftx);
+-}
+-
+-static __fi void _vuMAXy(VURegs* VU)
+-{
+-	u32 fty;
+-
+-	if (_Fd_ == 0)
+-		return;
+-
+-	fty = VU->VF[_Ft_].i.y;
+-	if (_X) VU->VF[_Fd_].i.x = fp_max(VU->VF[_Fs_].i.x, fty);
+-	if (_Y) VU->VF[_Fd_].i.y = fp_max(VU->VF[_Fs_].i.y, fty);
+-	if (_Z) VU->VF[_Fd_].i.z = fp_max(VU->VF[_Fs_].i.z, fty);
+-	if (_W) VU->VF[_Fd_].i.w = fp_max(VU->VF[_Fs_].i.w, fty);
+-}
+-
+-static __fi void _vuMAXz(VURegs* VU)
+-{
+-	u32 ftz;
+-
+-	if (_Fd_ == 0)
+-		return;
+-
+-	ftz = VU->VF[_Ft_].i.z;
+-	if (_X) VU->VF[_Fd_].i.x = fp_max(VU->VF[_Fs_].i.x, ftz);
+-	if (_Y) VU->VF[_Fd_].i.y = fp_max(VU->VF[_Fs_].i.y, ftz);
+-	if (_Z) VU->VF[_Fd_].i.z = fp_max(VU->VF[_Fs_].i.z, ftz);
+-	if (_W) VU->VF[_Fd_].i.w = fp_max(VU->VF[_Fs_].i.w, ftz);
+-}
+-
+-static __fi void _vuMAXw(VURegs* VU)
+-{
+-	u32 ftw;
+-
+-	if (_Fd_ == 0)
+-		return;
+-
+-	ftw = VU->VF[_Ft_].i.w;
+-	if (_X) VU->VF[_Fd_].i.x = fp_max(VU->VF[_Fs_].i.x, ftw);
+-	if (_Y) VU->VF[_Fd_].i.y = fp_max(VU->VF[_Fs_].i.y, ftw);
+-	if (_Z) VU->VF[_Fd_].i.z = fp_max(VU->VF[_Fs_].i.z, ftw);
+-	if (_W) VU->VF[_Fd_].i.w = fp_max(VU->VF[_Fs_].i.w, ftw);
+-}
+-
+-static __fi void _vuMINI(VURegs* VU)
+-{
+-	if (_Fd_ == 0)
+-		return;
+-
+-	/* ft is bc */
+-	if (_X) VU->VF[_Fd_].i.x = fp_min(VU->VF[_Fs_].i.x, VU->VF[_Ft_].i.x);
+-	if (_Y) VU->VF[_Fd_].i.y = fp_min(VU->VF[_Fs_].i.y, VU->VF[_Ft_].i.y);
+-	if (_Z) VU->VF[_Fd_].i.z = fp_min(VU->VF[_Fs_].i.z, VU->VF[_Ft_].i.z);
+-	if (_W) VU->VF[_Fd_].i.w = fp_min(VU->VF[_Fs_].i.w, VU->VF[_Ft_].i.w);
+-}
+-
+-static __fi void _vuMINIi(VURegs* VU)
+-{
+-	if (_Fd_ == 0)
+-		return;
+-
+-	/* ft is bc */
+-	if (_X) VU->VF[_Fd_].i.x = fp_min(VU->VF[_Fs_].i.x, VU->VI[REG_I].UL);
+-	if (_Y) VU->VF[_Fd_].i.y = fp_min(VU->VF[_Fs_].i.y, VU->VI[REG_I].UL);
+-	if (_Z) VU->VF[_Fd_].i.z = fp_min(VU->VF[_Fs_].i.z, VU->VI[REG_I].UL);
+-	if (_W) VU->VF[_Fd_].i.w = fp_min(VU->VF[_Fs_].i.w, VU->VI[REG_I].UL);
+-}
+-
+-static __fi void _vuMINIx(VURegs* VU)
+-{
+-	u32 ftx;
+-
+-	if (_Fd_ == 0)
+-		return;
+-
+-	ftx = VU->VF[_Ft_].i.x;
+-	if (_X) VU->VF[_Fd_].i.x = fp_min(VU->VF[_Fs_].i.x, ftx);
+-	if (_Y) VU->VF[_Fd_].i.y = fp_min(VU->VF[_Fs_].i.y, ftx);
+-	if (_Z) VU->VF[_Fd_].i.z = fp_min(VU->VF[_Fs_].i.z, ftx);
+-	if (_W) VU->VF[_Fd_].i.w = fp_min(VU->VF[_Fs_].i.w, ftx);
+-}
+-
+-static __fi void _vuMINIy(VURegs* VU)
++/* The end of a program waits for all it left in flight. */
++void _vuFlushAll(VURegs* VU)
+ {
+-	u32 fty;
+-
+-	if (_Fd_ == 0)
+-		return;
+-
+-	fty = VU->VF[_Ft_].i.y;
+-	if (_X) VU->VF[_Fd_].i.x = fp_min(VU->VF[_Fs_].i.x, fty);
+-	if (_Y) VU->VF[_Fd_].i.y = fp_min(VU->VF[_Fs_].i.y, fty);
+-	if (_Z) VU->VF[_Fd_].i.z = fp_min(VU->VF[_Fs_].i.z, fty);
+-	if (_W) VU->VF[_Fd_].i.w = fp_min(VU->VF[_Fs_].i.w, fty);
++	if (VU->fdiv.enable)
++	{
++		vu_wait_until(VU, VU->fdiv.sCycle + VU->fdiv.Cycle);
++		vu_retire_fdiv(VU);
++	}
++	if (VU->efu.enable)
++	{
++		vu_wait_until(VU, VU->efu.sCycle + VU->efu.Cycle);
++		vu_retire_efu(VU);
++	}
++	while (VU->fmaccount > 0)
++	{
++		vu_wait_until(VU, VU->fmac[VU->fmacreadpos].sCycle + VU->fmac[VU->fmacreadpos].Cycle);
++		vu_retire_fmac(VU);
++	}
++	while (VU->ialucount > 0)
++	{
++		vu_wait_until(VU, VU->ialu[VU->ialureadpos].sCycle + VU->ialu[VU->ialureadpos].Cycle);
++		vu_retire_ialu(VU);
++	}
+ }
+ 
+-static __fi void _vuMINIz(VURegs* VU)
++static __fi void _vuBackupVI(VURegs* VU, u32 reg)
+ {
+-	u32 ftz;
+-
+-	if (_Fd_ == 0)
++#ifdef VI_BACKUP
++	if (VU->VIBackupCycles && reg == VU->VIRegNumber)
++	{
++		/* On repeat writes we need to remember the value from before the chain */
++		VU->VIBackupCycles = 2;
+ 		return;
++	}
+ 
+-	ftz = VU->VF[_Ft_].i.z;
+-	if (_X) VU->VF[_Fd_].i.x = fp_min(VU->VF[_Fs_].i.x, ftz);
+-	if (_Y) VU->VF[_Fd_].i.y = fp_min(VU->VF[_Fs_].i.y, ftz);
+-	if (_Z) VU->VF[_Fd_].i.z = fp_min(VU->VF[_Fs_].i.z, ftz);
+-	if (_W) VU->VF[_Fd_].i.w = fp_min(VU->VF[_Fs_].i.w, ftz);
++	VU->VIBackupCycles = 2;
++	VU->VIRegNumber = reg;
++	VU->VIOldValue = VU->VI[reg].US[0];
++#endif
+ }
+ 
+-static __fi void _vuMINIw(VURegs* VU)
+-{
+-	u32 ftw;
+-
+-	if (_Fd_ == 0)
+-		return;
+-
+-	ftw = VU->VF[_Ft_].i.w;
+-	if (_X) VU->VF[_Fd_].i.x = fp_min(VU->VF[_Fs_].i.x, ftw);
+-	if (_Y) VU->VF[_Fd_].i.y = fp_min(VU->VF[_Fs_].i.y, ftw);
+-	if (_Z) VU->VF[_Fd_].i.z = fp_min(VU->VF[_Fs_].i.z, ftw);
+-	if (_W) VU->VF[_Fd_].i.w = fp_min(VU->VF[_Fs_].i.w, ftw);
+-}
++/* interpreter hacks, WIP */
++/* #define INT_VUDOUBLEHACK */
+ 
+-static __fi void _vuOPMULA(VURegs* VU)
++/******************************/
++/*   VU Upper instructions    */
++/******************************/
++static float vuDouble(u32 f)
+ {
+-	VU->ACC.i.x = VU_MACx_UPDATE_SOFT(VU, ps2f_mul(VU->VF[_Fs_].i.y, VU->VF[_Ft_].i.z));
+-	VU->ACC.i.y = VU_MACy_UPDATE_SOFT(VU, ps2f_mul(VU->VF[_Fs_].i.z, VU->VF[_Ft_].i.x));
+-	VU->ACC.i.z = VU_MACz_UPDATE_SOFT(VU, ps2f_mul(VU->VF[_Fs_].i.x, VU->VF[_Ft_].i.y));
+-	VU_STAT_UPDATE(VU);
++#ifndef INT_VUDOUBLEHACK
++	switch (f & 0x7f800000)
++	{
++		case 0x0:
++			f &= 0x80000000;
++			break;
++		case 0x7f800000:
++			if (emu_hot & EMU_HOT_VU0_EXTRA_OVERFLOW)
++			{
++				u32 d = (f & 0x80000000) | 0x7f7fffff;
++				return *(float*)&d;
++			}
++			break;
++	}
++#endif
++	return *(float*)&f;
+ }
+ 
+-static __fi void _vuOPMSUB(VURegs* VU)
+-{
+-	VECTOR* dst;
+-	u32 ftx, fty, ftz;
+-	u32 fsx, fsy, fsz;
+-	if (_Fd_ == 0)
+-		dst = &RDzero;
+-	else
+-		dst = &VU->VF[_Fd_];
+ 
+-	ftx = VU->VF[_Ft_].i.x;
+-	fty = VU->VF[_Ft_].i.y;
+-	ftz = VU->VF[_Ft_].i.z;
+-	fsx = VU->VF[_Fs_].i.x;
+-	fsy = VU->VF[_Fs_].i.y;
+-	fsz = VU->VF[_Fs_].i.z;
+-
+-	dst->i.x = VU_MACx_UPDATE_SOFT(VU, ps2f_msub(VU->ACC.i.x, fsy, ftz, 0));
+-	dst->i.y = VU_MACy_UPDATE_SOFT(VU, ps2f_msub(VU->ACC.i.y, fsz, ftx, 0));
+-	dst->i.z = VU_MACz_UPDATE_SOFT(VU, ps2f_msub(VU->ACC.i.z, fsx, fty, 0));
+-	VU_STAT_UPDATE(VU);
+-}
++#include "VUfmac.h"
+ 
+ static __fi void _vuNOP(VURegs* VU)
+ {
+ }
+ 
+-static __fi s32 float_to_int(float value)
+-{
+-	/* Exponent-255 patterns with a nonzero mantissa are valid huge
+-	 * values on the PS2 but NaN to the host, and NaN falls through
+-	 * both ordered compares below into a cast that the CPU resolves
+-	 * as the integer indefinite - positive huge inputs saturated to
+-	 * INT_MIN instead of INT_MAX. Saturate them by sign explicitly;
+-	 * the recompilers' integer-compare emission already gets this
+-	 * right, proven over fourteen million lanes, and this brings the
+-	 * soft path into agreement (23585 divergent cases measured
+-	 * before the fix). */
+-	u32 bits;
+-	memcpy(&bits, &value, sizeof(bits));
+-	if ((bits & 0x7f800000) == 0x7f800000 && (bits & 0x007fffff))
+-		return (bits & 0x80000000) ? -2147483647LL - 1 : 2147483647LL;
+-	if (value >= 2147483647.0)
+-		return 2147483647LL;
+-	if (value <= -2147483648.0)
+-		return -2147483648LL;
+-	return value;
+-}
+-
+-static __fi void _vuFTOI0(VURegs*  VU) {
+-	if (_Ft_ == 0) return;
+-
+-	if (_X) VU->VF[_Ft_].SL[0] = float_to_int(vuDouble(VU->VF[_Fs_].i.x));
+-	if (_Y) VU->VF[_Ft_].SL[1] = float_to_int(vuDouble(VU->VF[_Fs_].i.y));
+-	if (_Z) VU->VF[_Ft_].SL[2] = float_to_int(vuDouble(VU->VF[_Fs_].i.z));
+-	if (_W) VU->VF[_Ft_].SL[3] = float_to_int(vuDouble(VU->VF[_Fs_].i.w));
+-}
+-
+-static __fi void _vuFTOI4(VURegs*  VU) {
+-	if (_Ft_ == 0) return;
+-
+-	if (_X) VU->VF[_Ft_].SL[0] = float_to_int(float_to_int4(vuDouble(VU->VF[_Fs_].i.x)));
+-	if (_Y) VU->VF[_Ft_].SL[1] = float_to_int(float_to_int4(vuDouble(VU->VF[_Fs_].i.y)));
+-	if (_Z) VU->VF[_Ft_].SL[2] = float_to_int(float_to_int4(vuDouble(VU->VF[_Fs_].i.z)));
+-	if (_W) VU->VF[_Ft_].SL[3] = float_to_int(float_to_int4(vuDouble(VU->VF[_Fs_].i.w)));
+-}
+-
+-static __fi void _vuFTOI12(VURegs* VU)
+-{
+-	if (_Ft_ == 0)
+-		return;
+-
+-	if (_X) VU->VF[_Ft_].SL[0] = float_to_int(float_to_int12(vuDouble(VU->VF[_Fs_].i.x)));
+-	if (_Y) VU->VF[_Ft_].SL[1] = float_to_int(float_to_int12(vuDouble(VU->VF[_Fs_].i.y)));
+-	if (_Z) VU->VF[_Ft_].SL[2] = float_to_int(float_to_int12(vuDouble(VU->VF[_Fs_].i.z)));
+-	if (_W) VU->VF[_Ft_].SL[3] = float_to_int(float_to_int12(vuDouble(VU->VF[_Fs_].i.w)));
+-}
+-
+-static __fi void _vuFTOI15(VURegs* VU)
+-{
+-	if (_Ft_ == 0)
+-		return;
+-
+-	if (_X) VU->VF[_Ft_].SL[0] = float_to_int(float_to_int15(vuDouble(VU->VF[_Fs_].i.x)));
+-	if (_Y) VU->VF[_Ft_].SL[1] = float_to_int(float_to_int15(vuDouble(VU->VF[_Fs_].i.y)));
+-	if (_Z) VU->VF[_Ft_].SL[2] = float_to_int(float_to_int15(vuDouble(VU->VF[_Fs_].i.z)));
+-	if (_W) VU->VF[_Ft_].SL[3] = float_to_int(float_to_int15(vuDouble(VU->VF[_Fs_].i.w)));
+-}
+-
+-static __fi void _vuITOF0(VURegs* VU)
+-{
+-	if (_Ft_ == 0)
+-		return;
++/******************************/
++/*   VU Lower instructions    */
++/******************************/
+ 
+-	if (_X) VU->VF[_Ft_].f.x = vu_itof_chop(VU->VF[_Fs_].SL[0]);
+-	if (_Y) VU->VF[_Ft_].f.y = vu_itof_chop(VU->VF[_Fs_].SL[1]);
+-	if (_Z) VU->VF[_Ft_].f.z = vu_itof_chop(VU->VF[_Fs_].SL[2]);
+-	if (_W) VU->VF[_Ft_].f.w = vu_itof_chop(VU->VF[_Fs_].SL[3]);
+-}
++/* The dividers and the EFU instructions that compute in host float run under the VU's control register on the
++ * desktop. On wasm, which has none, each operation goes through HostFloatRounding.h with the register this
++ * thread set; everywhere else these are the plain operators. */
++#if defined(__wasm__)
++#include "HostFloatRounding.h"
+ 
+-static __fi void _vuITOF4(VURegs* VU)
+-{
+-	if (_Ft_ == 0)
+-		return;
++static __fi enum FPRoundMode vuRoundMode(void) { return fpcr_round_mode(fpcr_get_current()); }
++static __fi bool vuFlushes(void) { return fpcr_flushes_to_zero(fpcr_get_current()); }
++static __fi float vuMulF(float a, float b) { return hfr_mulf(a, b, vuRoundMode(), vuFlushes()); }
++static __fi float vuAddF(float a, float b) { return hfr_addf(a, b, vuRoundMode(), vuFlushes()); }
++static __fi float vuSubF(float a, float b) { return hfr_addf(a, -b, vuRoundMode(), vuFlushes()); }
++static __fi float vuDivF(float a, float b) { return hfr_divf(a, b, vuRoundMode(), vuFlushes()); }
++static __fi float vuSqrtF(float a) { return hfr_sqrtf(a, vuRoundMode(), vuFlushes()); }
++static __fi double vuMulD(double a, double b) { return hfr_mul(a, b, vuRoundMode()); }
++static __fi double vuAddD(double a, double b) { return hfr_add(a, b, vuRoundMode()); }
++static __fi double vuPowN(double x, int n) { return hfr_pown(x, n, vuRoundMode()); }
++static __fi float vuToF(double d) { return hfr_to_float(d, 0, vuRoundMode(), vuFlushes()); }
++#else
++static __fi float vuMulF(float a, float b) { return a * b; }
++static __fi float vuAddF(float a, float b) { return a + b; }
++static __fi float vuSubF(float a, float b) { return a - b; }
++static __fi float vuDivF(float a, float b) { return a / b; }
++/* The root in double, then narrowed: what `p = sqrt(p)` on a float did. */
++static __fi float vuSqrtF(float a) { return (float)sqrt(a); }
++static __fi double vuMulD(double a, double b) { return a * b; }
++static __fi double vuAddD(double a, double b) { return a + b; }
++static __fi double vuPowN(double x, int n) { return pow(x, n); }
++static __fi float vuToF(double d) { return (float)d; }
++#endif
+ 
+-	if (_X) VU->VF[_Ft_].f.x = int4_to_float(VU->VF[_Fs_].SL[0]);
+-	if (_Y) VU->VF[_Ft_].f.y = int4_to_float(VU->VF[_Fs_].SL[1]);
+-	if (_Z) VU->VF[_Ft_].f.z = int4_to_float(VU->VF[_Fs_].SL[2]);
+-	if (_W) VU->VF[_Ft_].f.w = int4_to_float(VU->VF[_Fs_].SL[3]);
+-}
++static __fi u32 vu_float_bits(float f) { u32 u; memcpy(&u, &f, sizeof(u)); return u; }
+ 
+-static __fi void _vuITOF12(VURegs* VU)
++/* A word as the dividers take it: exponent 255 as the largest finite float of its sign (vv_clamp). */
++static __fi float vu_finite(u32 u)
+ {
+-	if (_Ft_ == 0)
+-		return;
+-
+-	if (_X) VU->VF[_Ft_].f.x = int12_to_float(VU->VF[_Fs_].SL[0]);
+-	if (_Y) VU->VF[_Ft_].f.y = int12_to_float(VU->VF[_Fs_].SL[1]);
+-	if (_Z) VU->VF[_Ft_].f.z = int12_to_float(VU->VF[_Fs_].SL[2]);
+-	if (_W) VU->VF[_Ft_].f.w = int12_to_float(VU->VF[_Fs_].SL[3]);
++	float f;
++	if ((u & VV_EXPONENT) == VV_EXPONENT)
++		u = (u & VV_SIGN) | VV_MAX_FLOAT;
++	memcpy(&f, &u, sizeof(f));
++	return f;
+ }
+ 
+-static __fi void _vuITOF15(VURegs* VU)
++/* fs / ft as the recompilers' SSE has it; by zero, which a denormal is, the largest float. */
++static __fi u32 vu_divide(u32 fs, u32 ft)
+ {
+-	if (_Ft_ == 0)
+-		return;
+-
+-	if (_X) VU->VF[_Ft_].f.x = int15_to_float(VU->VF[_Fs_].SL[0]);
+-	if (_Y) VU->VF[_Ft_].f.y = int15_to_float(VU->VF[_Fs_].SL[1]);
+-	if (_Z) VU->VF[_Ft_].f.z = int15_to_float(VU->VF[_Fs_].SL[2]);
+-	if (_W) VU->VF[_Ft_].f.w = int15_to_float(VU->VF[_Fs_].SL[3]);
++	if ((ft & VV_EXPONENT) == 0)
++		return ((fs ^ ft) & VV_SIGN) | VV_MAX_FLOAT;
++	return vu_float_bits(vu_finite(vu_float_bits(vuDivF(vu_finite(fs), vu_finite(ft)))));
+ }
+ 
+-static __fi void _vuCLIP(VURegs* VU)
++/* The root of a float's magnitude. */
++static __fi u32 vu_root(u32 ft)
+ {
+-	const u32 pos = 0x00000000;
+-	const u32 neg = 0x80000000;
+-	s32 value = VU->VF[_Ft_].i.w;
+-	/* If denormal, set to the highest possible denormal value so only non-denormals compare higher */
+-	value = (value & 0x7f800000) ? value & 0x7fffffff : 0x007fffff;
+-
+-	VU->clipflag <<= 6;
+-	if ((s32)(VU->VF[_Fs_].i.x ^ pos) > value) VU->clipflag |= 0x01;
+-	if ((s32)(VU->VF[_Fs_].i.x ^ neg) > value) VU->clipflag |= 0x02;
+-	if ((s32)(VU->VF[_Fs_].i.y ^ pos) > value) VU->clipflag |= 0x04;
+-	if ((s32)(VU->VF[_Fs_].i.y ^ neg) > value) VU->clipflag |= 0x08;
+-	if ((s32)(VU->VF[_Fs_].i.z ^ pos) > value) VU->clipflag |= 0x10;
+-	if ((s32)(VU->VF[_Fs_].i.z ^ neg) > value) VU->clipflag |= 0x20;
+-	VU->clipflag = VU->clipflag & 0xFFFFFF;
++	ft &= ~VV_SIGN;
++	return (ft & VV_EXPONENT) == 0 ? 0 : vu_float_bits(vuSqrtF(vu_finite(ft)));
+ }
+ 
+-/******************************/
+-/*   VU Lower instructions    */
+-/******************************/
+-
+ static __fi void _vuDIV(VURegs* VU)
+ {
+ 	u32 ft = VU->VF[_Ft_].UL[_Ftf_];
+@@ -1774,24 +177,10 @@ static __fi void _vuDIV(VURegs* VU)
+ 
+ 	VU->statusflag &= ~0x30;
+ 
+-	/* D and I come only from the zero-divisor cases; the divider's own
+-	 * overflow already clamps inside the raw result. */
+-	if ((ft & PS2F_MAX_FLOATING_POINT_VALUE) == 0)
+-	{
+-		if ((fs & PS2F_MAX_FLOATING_POINT_VALUE) == 0)
+-			VU->statusflag |= 0x10;
+-		else
+-			VU->statusflag |= 0x20;
+-
+-		if ((ft ^ fs) & 0x80000000)
+-			VU->q.UL = PS2F_MIN_FLOATING_POINT_VALUE;
+-		else
+-			VU->q.UL = PS2F_MAX_FLOATING_POINT_VALUE;
+-	}
+-	else
+-	{
+-		VU->q.UL = ps2f_raw(ps2f_div(fs, ft));
+-	}
++	/* D and I come only from the zero divisors; an overflow saturates. */
++	if ((ft & ~VV_SIGN) == 0)
++		VU->statusflag |= (fs & ~VV_SIGN) == 0 ? 0x10 : 0x20;
++	VU->q.UL = vu_divide(fs, ft);
+ }
+ 
+ static __fi void _vuSQRT(VURegs* VU)
+@@ -1803,7 +192,7 @@ static __fi void _vuSQRT(VURegs* VU)
+ 	/* Sign bit set means negative to the reference's negative test. */
+ 	if (ft & 0x80000000)
+ 		VU->statusflag |= 0x10;
+-	VU->q.UL = ps2f_raw(ps2f_sqrt(ft));
++	VU->q.UL = vu_root(ft);
+ }
+ 
+ static __fi void _vuRSQRT(VURegs* VU)
+@@ -1813,10 +202,10 @@ static __fi void _vuRSQRT(VURegs* VU)
+ 
+ 	VU->statusflag &= ~0x30;
+ 
+-	if ((ft & PS2F_MAX_FLOATING_POINT_VALUE) == 0)
++	if ((ft & ~VV_SIGN) == 0)
+ 	{
+ 		/* RSQRT's denominator passes through the sqrt stage, which
+-		 * strips its sign (ps2f_rsqrt packs sign 0 before the sqrt),
++		 * strips its sign,
+ 		 * so a zero denominator saturates by the NUMERATOR's sign
+ 		 * alone -- unlike DIV, whose zero rule XORs both signs. The
+ 		 * hand-coded XOR here disagreed with the hardware-verified
+@@ -1826,12 +215,12 @@ static __fi void _vuRSQRT(VURegs* VU)
+ 		 * case ft = -0). */
+ 		VU->statusflag |= 0x20;
+ 
+-		if ((fs & PS2F_MAX_FLOATING_POINT_VALUE) != 0)
++		if ((fs & ~VV_SIGN) != 0)
+ 		{
+ 			if (fs & 0x80000000)
+-				VU->q.UL = PS2F_MIN_FLOATING_POINT_VALUE;
++				VU->q.UL = VV_SIGN | VV_MAX_FLOAT;
+ 			else
+-				VU->q.UL = PS2F_MAX_FLOATING_POINT_VALUE;
++				VU->q.UL = VV_MAX_FLOAT;
+ 		}
+ 		else
+ 		{
+@@ -1848,7 +237,7 @@ static __fi void _vuRSQRT(VURegs* VU)
+ 		if (ft & 0x80000000)
+ 			VU->statusflag |= 0x10;
+ 
+-		VU->q.UL = ps2f_raw(ps2f_rsqrt(fs, ft));
++		VU->q.UL = vu_divide(fs, vu_root(ft));
+ 	}
+ }
+ 
+@@ -1924,17 +313,6 @@ static __fi void _vuISUBIU(VURegs* VU)
+ 	VU->VI[_It_].SS[0] = VU->VI[_Is_].SS[0] - (((VU->code >> 10) & 0x7800) | (VU->code & 0x7ff));
+ }
+ 
+-static __fi void _vuMOVE(VURegs* VU)
+-{
+-	if (_Ft_ == 0)
+-		return;
+-
+-	if (_X) VU->VF[_Ft_].UL[0] = VU->VF[_Fs_].UL[0];
+-	if (_Y) VU->VF[_Ft_].UL[1] = VU->VF[_Fs_].UL[1];
+-	if (_Z) VU->VF[_Ft_].UL[2] = VU->VF[_Fs_].UL[2];
+-	if (_W) VU->VF[_Ft_].UL[3] = VU->VF[_Fs_].UL[3];
+-}
+-
+ static __fi void _vuMFIR(VURegs* VU)
+ {
+ 	if (_Ft_ == 0)
+@@ -1956,19 +334,6 @@ static __fi void _vuMTIR(VURegs* VU)
+ 	VU->VI[_It_].US[0] = *(u16*)&VU->VF[_Fs_].F[_Fsf_];
+ }
+ 
+-static __fi void _vuMR32(VURegs* VU)
+-{
+-	u32 tx;
+-	if (_Ft_ == 0)
+-		return;
+-
+-	tx = VU->VF[_Fs_].i.x;
+-	if (_X) VU->VF[_Ft_].i.x = VU->VF[_Fs_].i.y;
+-	if (_Y) VU->VF[_Ft_].i.y = VU->VF[_Fs_].i.z;
+-	if (_Z) VU->VF[_Ft_].i.z = VU->VF[_Fs_].i.w;
+-	if (_W) VU->VF[_Ft_].i.w = tx;
+-}
+-
+ /* -------------------------------------------------------------------------------------- */
+ /* Load / Store Instructions (VU Interpreter) */
+ /* -------------------------------------------------------------------------------------- */
+@@ -1993,10 +358,7 @@ static __ri void _vuLQ(VURegs* VU)
+ 	imm  = (VU->code & 0x400) ? (VU->code & 0x3ff) | 0xfc00 : (VU->code & 0x3ff);
+ 	addr = ((imm + VU->VI[_Is_].SS[0]) * 16);
+ 	ptr  = (u32*)GET_VU_MEM(VU, addr);
+-	if (_X) VU->VF[_Ft_].UL[0] = ptr[0];
+-	if (_Y) VU->VF[_Ft_].UL[1] = ptr[1];
+-	if (_Z) VU->VF[_Ft_].UL[2] = ptr[2];
+-	if (_W) VU->VF[_Ft_].UL[3] = ptr[3];
++	vu_write(VU, _Ft_, vv_load(ptr));
+ }
+ 
+ static __ri void _vuLQD(VURegs* VU)
+@@ -2009,10 +371,7 @@ static __ri void _vuLQD(VURegs* VU)
+ 		return;
+ 
+ 	ptr = (u32*)GET_VU_MEM(VU, (u32)(VU->VI[_Is_].US[0] * 16));
+-	if (_X) VU->VF[_Ft_].UL[0] = ptr[0];
+-	if (_Y) VU->VF[_Ft_].UL[1] = ptr[1];
+-	if (_Z) VU->VF[_Ft_].UL[2] = ptr[2];
+-	if (_W) VU->VF[_Ft_].UL[3] = ptr[3];
++	vu_write(VU, _Ft_, vv_load(ptr));
+ }
+ 
+ static __ri void _vuLQI(VURegs* VU)
+@@ -2022,10 +381,7 @@ static __ri void _vuLQI(VURegs* VU)
+ 	{
+ 		u32 addr = (VU->VI[_Is_].US[0] * 16);
+ 		u32* ptr = (u32*)GET_VU_MEM(VU, addr);
+-		if (_X) VU->VF[_Ft_].UL[0] = ptr[0];
+-		if (_Y) VU->VF[_Ft_].UL[1] = ptr[1];
+-		if (_Z) VU->VF[_Ft_].UL[2] = ptr[2];
+-		if (_W) VU->VF[_Ft_].UL[3] = ptr[3];
++		vu_write(VU, _Ft_, vv_load(ptr));
+ 	}
+ 	if (_Fs_ != 0)
+ 		VU->VI[_Is_].US[0]++;
+@@ -2036,10 +392,7 @@ static __ri void _vuSQ(VURegs* VU)
+ 	s16 imm  = (VU->code & 0x400) ? (VU->code & 0x3ff) | 0xfc00 : (VU->code & 0x3ff);
+ 	u16 addr = ((imm + VU->VI[_It_].SS[0]) * 16);
+ 	u32* ptr = (u32*)GET_VU_MEM(VU, addr);
+-	if (_X) ptr[0] = VU->VF[_Fs_].UL[0];
+-	if (_Y) ptr[1] = VU->VF[_Fs_].UL[1];
+-	if (_Z) ptr[2] = VU->VF[_Fs_].UL[2];
+-	if (_W) ptr[3] = VU->VF[_Fs_].UL[3];
++	vv_store(ptr, vv_pick(VU_MASK, VU_FS, vv_load(ptr)));
+ }
+ 
+ static __ri void _vuSQD(VURegs* VU)
+@@ -2049,10 +402,7 @@ static __ri void _vuSQD(VURegs* VU)
+ 	if (_Ft_ != 0)
+ 		VU->VI[_It_].US[0]--;
+ 	ptr = (u32*)GET_VU_MEM(VU, (u32)(VU->VI[_It_].US[0] * 16));
+-	if (_X) ptr[0] = VU->VF[_Fs_].UL[0];
+-	if (_Y) ptr[1] = VU->VF[_Fs_].UL[1];
+-	if (_Z) ptr[2] = VU->VF[_Fs_].UL[2];
+-	if (_W) ptr[3] = VU->VF[_Fs_].UL[3];
++	vv_store(ptr, vv_pick(VU_MASK, VU_FS, vv_load(ptr)));
+ }
+ 
+ static __ri void _vuSQI(VURegs* VU)
+@@ -2060,10 +410,7 @@ static __ri void _vuSQI(VURegs* VU)
+ 	u32* ptr;
+ 	_vuBackupVI(VU, _It_);
+ 	ptr = (u32*)GET_VU_MEM(VU, (u32)(VU->VI[_It_].US[0] * 16));
+-	if (_X) ptr[0] = VU->VF[_Fs_].UL[0];
+-	if (_Y) ptr[1] = VU->VF[_Fs_].UL[1];
+-	if (_Z) ptr[2] = VU->VF[_Fs_].UL[2];
+-	if (_W) ptr[3] = VU->VF[_Fs_].UL[3];
++	vv_store(ptr, vv_pick(VU_MASK, VU_FS, vv_load(ptr)));
+ 	if(_Ft_ != 0) VU->VI[_It_].US[0]++;
+ }
+ 
+@@ -2450,36 +797,6 @@ static __ri void _vuMFP(VURegs* VU)
+ 	if (_W) VU->VF[_Ft_].i.w = VU->VI[REG_P].UL;
+ }
+ 
+-/* The EFU instructions below that compute in host float run under the VU's control register on the
+- * desktop. On wasm, which has none, each operation goes through HostFloatRounding.h with the register this
+- * thread set; everywhere else these are the plain operators. */
+-#if defined(__wasm__)
+-#include "HostFloatRounding.h"
+-
+-static __fi enum FPRoundMode vuRoundMode(void) { return fpcr_round_mode(fpcr_get_current()); }
+-static __fi bool vuFlushes(void) { return fpcr_flushes_to_zero(fpcr_get_current()); }
+-static __fi float vuMulF(float a, float b) { return hfr_mulf(a, b, vuRoundMode(), vuFlushes()); }
+-static __fi float vuAddF(float a, float b) { return hfr_addf(a, b, vuRoundMode(), vuFlushes()); }
+-static __fi float vuSubF(float a, float b) { return hfr_addf(a, -b, vuRoundMode(), vuFlushes()); }
+-static __fi float vuDivF(float a, float b) { return hfr_divf(a, b, vuRoundMode(), vuFlushes()); }
+-static __fi float vuSqrtF(float a) { return hfr_sqrtf(a, vuRoundMode(), vuFlushes()); }
+-static __fi double vuMulD(double a, double b) { return hfr_mul(a, b, vuRoundMode()); }
+-static __fi double vuAddD(double a, double b) { return hfr_add(a, b, vuRoundMode()); }
+-static __fi double vuPowN(double x, int n) { return hfr_pown(x, n, vuRoundMode()); }
+-static __fi float vuToF(double d) { return hfr_to_float(d, 0, vuRoundMode(), vuFlushes()); }
+-#else
+-static __fi float vuMulF(float a, float b) { return a * b; }
+-static __fi float vuAddF(float a, float b) { return a + b; }
+-static __fi float vuSubF(float a, float b) { return a - b; }
+-static __fi float vuDivF(float a, float b) { return a / b; }
+-/* The root in double, then narrowed: what `p = sqrt(p)` on a float did. */
+-static __fi float vuSqrtF(float a) { return (float)sqrt(a); }
+-static __fi double vuMulD(double a, double b) { return a * b; }
+-static __fi double vuAddD(double a, double b) { return a + b; }
+-static __fi double vuPowN(double x, int n) { return pow(x, n); }
+-static __fi float vuToF(double d) { return (float)d; }
+-#endif
+-
+ static __fi float vuSumSquares(VURegs* VU)
+ {
+ 	const float x = vuDouble(VU->VF[_Fs_].i.x);
+@@ -2518,10 +835,7 @@ static __fi float vuSumSquares(VURegs* VU)
+  *                     truncated to float disagree on 28.8% of two million
+  *                     random normal operand pairs, by an ULP.
+  *
+- * Outside this file: the ps2f_add and ps2f_mul the VU interpreter runs for
+- * every FMAC lane cannot take embedded rounding, since {rz-sae} suppresses
+- * the very exceptions whose flags VU_MAC_UPDATE_SOFT reads back out of
+- * PS2F_UF and PS2F_OF. FPU_ADD_SUB in iFPU.c is far hotter, being emitted
++ * Outside this file: FPU_ADD_SUB in iFPU.c is far hotter, being emitted
+  * per EE FPU op, but it emulates the EE FPU having no guard bits by
+  * truncating the smaller operand before the add -- operand preparation, not
+  * result rounding. AVX2 has no per-instruction rounding control at all.
+@@ -2854,7 +1168,7 @@ void _vuXGKICKTransfer(s32 cycles, bool flush)
+ 	}
+ 	if (flush)
+ 	{
+-		_vuTestPipes_inl(&vuRegs[1]);
++		vu_retire(&vuRegs[1]);
+ 	}
+ }
+ 
+@@ -4794,6 +3108,41 @@ _vuTablesPost(vuRegs[1], VU1)
+ _vuRegsTables(vuRegs[0], VU0regs, FnPtr_VuRegsN)
+ _vuRegsTables(vuRegs[1], VU1regs, FnPtr_VuRegsN)
+ 
++/* The instruction a word names, its sub-tables followed. */
++#define VU_FUNCTIONS(PREFIX) \
++static FnPtr_VuVoid PREFIX##_upper_function(u32 code) \
++{ \
++	const u32 sub = (code >> 6) & 0x1f; \
++	switch (code & 0x3f) \
++	{ \
++		case 0x3c: return PREFIX##_UPPER_FD_00_TABLE[sub]; \
++		case 0x3d: return PREFIX##_UPPER_FD_01_TABLE[sub]; \
++		case 0x3e: return PREFIX##_UPPER_FD_10_TABLE[sub]; \
++		case 0x3f: return PREFIX##_UPPER_FD_11_TABLE[sub]; \
++		default:   return PREFIX##_UPPER_OPCODE[code & 0x3f]; \
++	} \
++} \
++static FnPtr_VuVoid PREFIX##_lower_function(u32 code) \
++{ \
++	const u32 sub = (code >> 6) & 0x1f; \
++	if ((code >> 25) != 0x40) \
++		return PREFIX##_LOWER_OPCODE[code >> 25]; \
++	switch (code & 0x3f) \
++	{ \
++		case 0x3c: return PREFIX##LowerOP_T3_00_OPCODE[sub]; \
++		case 0x3d: return PREFIX##LowerOP_T3_01_OPCODE[sub]; \
++		case 0x3e: return PREFIX##LowerOP_T3_10_OPCODE[sub]; \
++		case 0x3f: return PREFIX##LowerOP_T3_11_OPCODE[sub]; \
++		default:   return PREFIX##LowerOP_OPCODE[code & 0x3f]; \
++	} \
++}
++
++VU_FUNCTIONS(VU0)
++VU_FUNCTIONS(VU1)
++
++FnPtr_VuVoid vu_upper_function(int unit, u32 code) { return unit ? VU1_upper_function(code) : VU0_upper_function(code); }
++FnPtr_VuVoid vu_lower_function(int unit, u32 code) { return unit ? VU1_lower_function(code) : VU0_lower_function(code); }
++
+ /* -------------------------------------------------------------------------------------- */
+ /* VU0macro (COP2) */
+ /* -------------------------------------------------------------------------------------- */
+diff --git a/pcsx2/VUops.h b/pcsx2/VUops.h
+index 81e44c2d9..0ad3ca17d 100644
+--- a/pcsx2/VUops.h
++++ b/pcsx2/VUops.h
+@@ -17,46 +17,6 @@
+ #include "VU.h"
+ #include "common/MathUtils.h"
+ 
+-#define float_to_int4(x)	((float)x * (1.0f / 0.0625f))
+-#define float_to_int12(x)	((float)x * (1.0f / 0.000244140625f))
+-#define float_to_int15(x)	((float)x * (1.0f / 0.000030517578125))
+-
+-/* Deterministic truncating integer-to-float conversion. The VU
+- * truncates ITOF like everything else, and the recompilers convert
+- * under the VU's chop rounding mode - but a plain C cast here rounds
+- * by whatever mode the interpreting thread happens to carry, and on
+- * random 32-bit inputs nearest disagrees with chop on 47.9 percent of
+- * cases (any magnitude above two to the twenty-fourth with dropped
+- * bits). This helper is proven bit-identical to cvtdq2ps under chop
+- * over twenty million executed cases; the fixed-point scales below
+- * are exact powers of two, so scaling after conversion rounds
+- * nothing in any mode. */
+-static __fi float vu_itof_chop(s32 v)
+-{
+-	union { u32 u; float f; } r;
+-	u32 s = (u32)v & 0x80000000u;
+-	u32 m = s ? (0u - (u32)v) : (u32)v;
+-	u32 mant, e;
+-	int nl;
+-	if (m == 0)
+-	{
+-		r.u = 0;
+-		return r.f;
+-	}
+-	nl = 31 - (int)count_leading_zero((s32)m); /* m != 0 guaranteed above */
+-	if (nl <= 23)
+-		mant = m << (23 - nl);
+-	else
+-		mant = m >> (nl - 23); /* truncation is chop for either sign */
+-	e = 127u + (u32)nl;
+-	r.u = s | (e << 23) | (mant & 0x7fffffu);
+-	return r.f;
+-}
+-
+-#define int4_to_float(x)	(vu_itof_chop(x) * 0.0625f)
+-#define int12_to_float(x)	(vu_itof_chop(x) * 0.000244140625f)
+-#define int15_to_float(x)	(vu_itof_chop(x) * 0.000030517578125f)
+-
+ typedef struct _VURegsNum
+ {
+ 	u8 pipe; /* if 0xff, COP2 */
+@@ -78,21 +38,15 @@ extern "C" {
+ typedef void (*FnPtr_VuVoid)(void);
+ typedef void (*FnPtr_VuRegsN)(_VURegsNum *VUregsn);
+ 
+-PCSX2_ALIGN(16) extern const FnPtr_VuVoid VU0_LOWER_OPCODE[128];
+-PCSX2_ALIGN(16) extern const FnPtr_VuVoid VU0_UPPER_OPCODE[64];
+ PCSX2_ALIGN(16) extern const FnPtr_VuRegsN VU0regs_LOWER_OPCODE[128];
+ PCSX2_ALIGN(16) extern const FnPtr_VuRegsN VU0regs_UPPER_OPCODE[64];
+ 
+-PCSX2_ALIGN(16) extern const FnPtr_VuVoid VU1_LOWER_OPCODE[128];
+-PCSX2_ALIGN(16) extern const FnPtr_VuVoid VU1_UPPER_OPCODE[64];
+ PCSX2_ALIGN(16) extern const FnPtr_VuRegsN VU1regs_LOWER_OPCODE[128];
+ PCSX2_ALIGN(16) extern const FnPtr_VuRegsN VU1regs_UPPER_OPCODE[64];
+-extern void _vuClearFMAC(VURegs * VU);
+-extern void _vuTestPipes(VURegs * VU);
+-extern void _vuTestUpperStalls(VURegs * VU, _VURegsNum *VUregsn);
+-extern void _vuTestLowerStalls(VURegs * VU, _VURegsNum *VUregsn);
+-extern void _vuAddUpperStalls(VURegs * VU, _VURegsNum *VUregsn);
+-extern void _vuAddLowerStalls(VURegs * VU, _VURegsNum *VUregsn);
++
++/* What runs a unit's (0 or 1) upper or lower instruction word; it reads its fields from the unit's `code`. */
++extern FnPtr_VuVoid vu_upper_function(int unit, u32 code);
++extern FnPtr_VuVoid vu_lower_function(int unit, u32 code);
+ extern void _vuXGKICKTransfer(s32 cycles, bool flush);
+ extern void _vuFlushAll(VURegs* VU);
+ 
+diff --git a/pcsx2/VUpipes.h b/pcsx2/VUpipes.h
+new file mode 100755
+index 000000000..88e345ebc
+--- /dev/null
++++ b/pcsx2/VUpipes.h
+@@ -0,0 +1,151 @@
++/* The interpreters' VU pipelines: what is in flight in the FMAC, IALU, FDIV and EFU units, when it lands,
++ * and what a lower instruction waits for. Included by VUops.c and, through VUstep.h, by both interpreters. */
++
++#ifndef PCSX2_VUPIPES_H
++#define PCSX2_VUPIPES_H
++
++#include "VUops.h"
++
++/* The queues hold four entries, their positions wrap here. */
++#define VU_QUEUE_MASK 3
++
++static __fi bool vu_landed(const VURegs* VU, u64 issued, u32 cycles)
++{
++	return (VU->cycle - issued) >= cycles;
++}
++
++static __fi void vu_wait_until(VURegs* VU, u64 cycle)
++{
++	if (cycle > VU->cycle)
++		VU->cycle = cycle;
++}
++
++/* The FMAC queue's oldest entry leaves it, its flags reaching the registers programs read. */
++static __fi void vu_retire_fmac(VURegs* VU)
++{
++	const fmacPipe* const f = &VU->fmac[VU->fmacreadpos];
++	const u32 status = VU->VI[REG_STATUS_FLAG].UL;
++
++	/* CLIP */
++	if (f->flagreg & (1 << REG_CLIP_FLAG))
++		VU->VI[REG_CLIP_FLAG].UL = f->clipflag;
++
++	/* FSSET writes the sticky bits; every other FMAC raises them from its own Z, S, U and O. D and I are FDIV's. */
++	if (f->flagreg & (1 << REG_STATUS_FLAG))
++		VU->VI[REG_STATUS_FLAG].UL = (status & 0x30) | (f->statusflag & 0xFC0) | (f->statusflag & 0xF);
++	else
++		VU->VI[REG_STATUS_FLAG].UL = (status & 0xFF0) | (f->statusflag & 0xF) | ((f->statusflag & 0xF) << 6);
++	VU->VI[REG_MAC_FLAG].UL = f->macflag;
++
++	VU->fmacreadpos = (VU->fmacreadpos + 1) & VU_QUEUE_MASK;
++	VU->fmaccount--;
++}
++
++static __fi void vu_retire_fdiv(VURegs* VU)
++{
++	VU->fdiv.enable = 0;
++	VU->VI[REG_Q].UL = VU->fdiv.reg.UL;
++	/* Only D and I */
++	VU->VI[REG_STATUS_FLAG].UL = (VU->VI[REG_STATUS_FLAG].UL & 0xFCF) | (VU->fdiv.statusflag & 0xC30);
++}
++
++static __fi void vu_retire_efu(VURegs* VU)
++{
++	VU->efu.enable = 0;
++	VU->VI[REG_P].UL = VU->efu.reg.UL;
++}
++
++static __fi void vu_retire_ialu(VURegs* VU)
++{
++	VU->ialureadpos = (VU->ialureadpos + 1) & VU_QUEUE_MASK;
++	VU->ialucount--;
++}
++
++/* Everything that has landed by now leaves its pipeline, and an XGKICK under way moves on. */
++static __fi void vu_retire(VURegs* VU)
++{
++	while (VU->fmaccount > 0 && vu_landed(VU, VU->fmac[VU->fmacreadpos].sCycle, VU->fmac[VU->fmacreadpos].Cycle))
++		vu_retire_fmac(VU);
++	if (VU->fdiv.enable && vu_landed(VU, VU->fdiv.sCycle, VU->fdiv.Cycle))
++		vu_retire_fdiv(VU);
++	if (VU->efu.enable && vu_landed(VU, VU->efu.sCycle, VU->efu.Cycle))
++		vu_retire_efu(VU);
++	while (VU->ialucount > 0 && vu_landed(VU, VU->ialu[VU->ialureadpos].sCycle, VU->ialu[VU->ialureadpos].Cycle))
++		vu_retire_ialu(VU);
++
++	if (VU == &vuRegs[1] && vuRegs[1].xgkickenable)
++		_vuXGKICKTransfer((vuRegs[1].cycle - vuRegs[1].xgkicklastcycle) - 1, false);
++}
++
++/* What a lower instruction waits for besides the vector registers it reads. */
++static __fi void vu_wait_for_unit(VURegs* VU, const _VURegsNum* regs)
++{
++	switch (regs->pipe)
++	{
++		case VUPIPE_FDIV:
++			if (VU->fdiv.enable)
++				vu_wait_until(VU, VU->fdiv.sCycle + VU->fdiv.Cycle);
++			break;
++		case VUPIPE_EFU:
++			/* The EFU's throughput and latency don't match: a stall is released one cycle before P is
++			 * updated. Nothing else can read P on that cycle, and an EFU instruction other than WAITP is
++			 * about to overwrite the value in the pipeline, so P lands a cycle early here. */
++			if (VU->efu.enable)
++			{
++				VU->efu.Cycle -= 1;
++				vu_wait_until(VU, VU->efu.sCycle + VU->efu.Cycle);
++			}
++			break;
++		case VUPIPE_BRANCH:
++		{
++			u32 i, at;
++			for (i = 0, at = VU->ialureadpos; i < VU->ialucount; i++, at = (at + 1) & VU_QUEUE_MASK)
++				if (VU->ialu[at].reg & regs->VIread)
++					vu_wait_until(VU, VU->ialu[at].sCycle + VU->ialu[at].Cycle);
++			break;
++		}
++		default:
++			break;
++	}
++}
++
++/* A lower instruction enters its unit; the FMAC's take their place beside the upper half's (VUstep.h). */
++static __fi void vu_enter_unit(VURegs* VU, const _VURegsNum* regs)
++{
++	switch (regs->pipe)
++	{
++		case VUPIPE_FDIV:
++			if (!(regs->VIwrite & (1 << REG_Q)))
++				break;
++			VU->fdiv.enable     = 1;
++			VU->fdiv.sCycle     = VU->cycle;
++			VU->fdiv.Cycle      = regs->cycles;
++			VU->fdiv.reg        = VU->q;
++			VU->fdiv.statusflag = VU->statusflag;
++			break;
++		case VUPIPE_EFU:
++			if (!(regs->VIwrite & (1 << REG_P)))
++				break;
++			VU->efu.enable = 1;
++			VU->efu.sCycle = VU->cycle;
++			VU->efu.Cycle  = regs->cycles;
++			VU->efu.reg    = VU->p;
++			break;
++		case VUPIPE_IALU:
++		{
++			ialuPipe* const i = &VU->ialu[VU->ialuwritepos];
++			if (regs->cycles == 0)
++				break;
++			i->sCycle = VU->cycle;
++			i->Cycle  = regs->cycles;
++			i->reg    = regs->VIwrite;
++			VU->ialuwritepos = (VU->ialuwritepos + 1) & VU_QUEUE_MASK;
++			VU->ialucount++;
++			break;
++		}
++		default:
++			break;
++	}
++}
++
++#endif
+diff --git a/pcsx2/VUstep.h b/pcsx2/VUstep.h
+new file mode 100755
+index 000000000..adc00063b
+--- /dev/null
++++ b/pcsx2/VUstep.h
+@@ -0,0 +1,310 @@
++/* One instruction pair of a VU's interpreter.
++ *
++ * Included by VU0microInterp.c and VU1microInterp.c, which run the same step but for what `unit` settles
++ * at compile time. A pair is decoded once and kept (VuPair) until the words at its address change, which
++ * each step checks against micro memory itself, so nothing has to tell it of an upload. Neither the
++ * decoded pairs nor the ready table below are the machine's state: they are rebuilt from it. */
++
++#ifndef PCSX2_VUSTEP_H
++#define PCSX2_VUSTEP_H
++
++#include <string.h>
++
++#include "VUops.h"
++#include "VUpipes.h"
++#include "VUvec.h"
++
++/* The upper word's control bits. */
++#define VU_PAIR_I 0x80000000u /* the lower word is a float for the I register */
++#define VU_PAIR_E 0x40000000u /* the program ends after the next pair */
++#define VU_PAIR_M 0x20000000u /* VU0: hand over to the EE */
++#define VU_PAIR_D 0x10000000u
++#define VU_PAIR_T 0x08000000u
++
++/* What an FMAC takes from its issue to its result being readable. */
++#define VU_FMAC_CYCLES 4
++
++/* The register reads a pair can stall on: two of its upper instruction, two of its lower one. */
++#define VU_PAIR_READS 4
++
++/* A register no pair writes, for the reads and writes a pair doesn't make. */
++#define VU_NO_REGISTER 32
++
++typedef struct PCSX2_ALIGN(16) VuPair
++{
++	u64 words;                   /* what it was decoded from: the lower word, the upper above it */
++	FnPtr_VuVoid upper, lower;   /* lower is NULL when the pair has none to run */
++	_VURegsNum lower_regs;
++	u8 decoded;
++	u8 reads;                    /* how many of the arrays below count */
++	u8 read_reg[VU_PAIR_READS];
++	u8 read_lanes[VU_PAIR_READS]; /* xyzw */
++	u8 is_fmac;                  /* either half goes through the FMAC pipeline */
++	u8 upper_is_fmac;
++	u8 lower_is_fmac;
++	u8 reads_before;             /* the VF the lower half reads as it was before the upper wrote it, or 0 */
++	u8 clip_before;              /* the same for the clip flag */
++	_VURegsNum upper_regs;
++} VuPair;
++
++/* The cycle each lane of each VF can be read without a stall, its low word, over one run of the
++ * interpreter: what the FMAC queue says, by register instead of by age. */
++typedef struct VuReady
++{
++	PCSX2_ALIGN(16) u32 at[VU_NO_REGISTER + 1][4];
++} VuReady;
++
++PCSX2_ALIGN(16) static const u32 vu_step_lanes[16][4] = {
++#define VU_LANES(f) { (f) & 8 ? ~0u : 0, (f) & 4 ? ~0u : 0, (f) & 2 ? ~0u : 0, (f) & 1 ? ~0u : 0 }
++	VU_LANES(0), VU_LANES(1), VU_LANES(2),  VU_LANES(3),  VU_LANES(4),  VU_LANES(5),  VU_LANES(6),  VU_LANES(7),
++	VU_LANES(8), VU_LANES(9), VU_LANES(10), VU_LANES(11), VU_LANES(12), VU_LANES(13), VU_LANES(14), VU_LANES(15)
++#undef VU_LANES
++};
++
++static void vu_pair_read(VuPair* p, u32 reg, u32 lanes)
++{
++	if (reg == 0)
++		return;
++	p->read_reg[p->reads] = (u8)reg;
++	p->read_lanes[p->reads] = (u8)(lanes & 15);
++	p->reads++;
++}
++
++/* Only the pipelines that wait for the FMACs read through them (IALU and XGKICK don't). */
++static bool vu_pipe_reads_vf(u8 pipe)
++{
++	return pipe == VUPIPE_FMAC || pipe == VUPIPE_FDIV || pipe == VUPIPE_EFU;
++}
++
++static void vu_pair_decode(VURegs* VU, VuPair* p, u64 words, const int unit)
++{
++	const u32 lower = (u32)words;
++	const u32 upper = (u32)(words >> 32);
++	_VURegsNum* const u = &p->upper_regs;
++	_VURegsNum* const l = &p->lower_regs;
++	bool dropped = false;
++
++	memset(p, 0, sizeof(*p));
++	p->words = words;
++	p->decoded = 1;
++
++	VU->code = upper;
++	(unit ? VU1regs_UPPER_OPCODE : VU0regs_UPPER_OPCODE)[upper & 0x3f](u);
++	p->upper = vu_upper_function(unit, upper);
++	if (u->pipe == VUPIPE_FMAC)
++	{
++		vu_pair_read(p, u->VFread0, u->VFr0xyzw);
++		vu_pair_read(p, u->VFread1, u->VFr1xyzw);
++	}
++
++	if (!(upper & VU_PAIR_I))
++	{
++		/* VU1 keeps the flag for a lower half that reads what the upper CLIP writes; VU0 looks at what
++		 * the upper half reads, which no instruction does. */
++		const u32 upper_clip = (unit ? u->VIwrite : u->VIread) & (1 << REG_CLIP_FLAG);
++
++		VU->code = lower;
++		(unit ? VU1regs_LOWER_OPCODE : VU0regs_LOWER_OPCODE)[lower >> 25](l);
++		if (vu_pipe_reads_vf(l->pipe))
++		{
++			vu_pair_read(p, l->VFread0, l->VFr0xyzw);
++			vu_pair_read(p, l->VFread1, l->VFr1xyzw);
++		}
++		if (u->VFwrite)
++		{
++			dropped = l->VFwrite == u->VFwrite;
++			if (l->VFread0 == u->VFwrite || l->VFread1 == u->VFwrite)
++				p->reads_before = u->VFwrite;
++		}
++		if (upper_clip)
++		{
++			dropped |= (l->VIwrite & (1 << REG_CLIP_FLAG)) != 0;
++			p->clip_before = (l->VIread & (1 << REG_CLIP_FLAG)) != 0;
++		}
++		/* Both halves write one register: the upper's stays, and the lower half isn't run. */
++		p->lower = dropped ? NULL : vu_lower_function(unit, lower);
++	}
++
++	p->upper_is_fmac = u->pipe == VUPIPE_FMAC;
++	p->lower_is_fmac = l->pipe == VUPIPE_FMAC;
++	p->is_fmac = p->upper_is_fmac || p->lower_is_fmac;
++}
++
++static __fi void vu_ready_mark(VuReady* ready, u32 reg, u32 lanes, u32 at)
++{
++	u32* const to = ready->at[reg ? reg : VU_NO_REGISTER];
++	vv_store(to, vv_pick(vv_load(vu_step_lanes[lanes & 15]), vv_splat(at), vv_load(to)));
++}
++
++/* The ready table the FMAC queue stands for. */
++static __fi void vu_ready_start(VURegs* VU, VuReady* ready)
++{
++	const VuVec now = vv_splat((u32)VU->cycle);
++	u32 i, at;
++	for (i = 0; i <= VU_NO_REGISTER; i++)
++		vv_store(ready->at[i], now);
++	for (i = 0, at = VU->fmacreadpos; i < VU->fmaccount; i++, at = (at + 1) & VU_QUEUE_MASK)
++	{
++		const fmacPipe* f = &VU->fmac[at];
++		if (vu_landed(VU, f->sCycle, f->Cycle))
++			continue;
++		vu_ready_mark(ready, f->regupper, f->xyzwupper, (u32)f->sCycle + f->Cycle);
++		vu_ready_mark(ready, f->reglower, f->xyzwlower, (u32)f->sCycle + f->Cycle);
++	}
++}
++
++/* Waits for the FMAC results the pair reads. */
++static __fi void vu_wait_for_reads(VURegs* VU, const VuPair* p, const VuReady* ready)
++{
++	const VuVec now = vv_splat((u32)VU->cycle);
++	VuVec wait = vv_splat(0);
++	u32 i;
++	for (i = 0; i < p->reads; i++)
++		wait = vv_max(wait, vv_and(vv_sub(vv_load(ready->at[p->read_reg[i]]), now), vv_load(vu_step_lanes[p->read_lanes[i]])));
++	if (vv_bits(vv_gt(wait, vv_splat(0))) != 0)
++	{
++		wait = vv_max(wait, vv_lanes(wait, 2, 3, 0, 1));
++		wait = vv_max(wait, vv_lanes(wait, 1, 0, 3, 2));
++		{
++			PCSX2_ALIGN(16) u32 cycles[4];
++			vv_store(cycles, wait);
++			VU->cycle += cycles[0];
++		}
++	}
++}
++
++static __fi void vu_fmac_issue(VURegs* VU, const VuPair* p, VuReady* ready)
++{
++	const _VURegsNum* const u = &p->upper_regs;
++	const _VURegsNum* const l = &p->lower_regs;
++	fmacPipe* const f = &VU->fmac[VU->fmacwritepos];
++	const u32 at = (u32)VU->cycle + VU_FMAC_CYCLES;
++
++	f->regupper   = p->upper_is_fmac ? u->VFwrite : 0;
++	f->xyzwupper  = p->upper_is_fmac ? u->VFwxyzw : 0;
++	f->reglower   = p->lower_is_fmac ? l->VFwrite : 0;
++	f->xyzwlower  = p->lower_is_fmac ? l->VFwxyzw : 0;
++	f->flagreg    = (p->upper_is_fmac ? u->VIwrite : 0) | (p->lower_is_fmac ? l->VIwrite : 0);
++	f->sCycle     = VU->cycle;
++	f->Cycle      = VU_FMAC_CYCLES;
++	f->macflag    = VU->macflag;
++	f->statusflag = VU->statusflag;
++	f->clipflag   = VU->clipflag;
++	VU->fmaccount++;
++
++	vu_ready_mark(ready, f->regupper, f->xyzwupper, at);
++	vu_ready_mark(ready, f->reglower, f->xyzwlower, at);
++}
++
++/* The lower half, run on the registers as they were before the upper one where it reads what that wrote. */
++static __fi void vu_run_halves(VURegs* VU, const VuPair* p, u32 upper, u32 lower)
++{
++	VuVec vf_before = vv_splat(0);
++	REG_VI clip_before;
++
++	if (p->reads_before)
++		vf_before = vv_load(&VU->VF[p->reads_before]);
++	if (p->clip_before)
++		clip_before = VU->VI[REG_CLIP_FLAG];
++
++	VU->code = upper;
++	p->upper();
++	if (!p->lower)
++		return;
++
++	VU->code = lower;
++	if (!p->reads_before && !p->clip_before)
++		p->lower();
++	else
++	{
++		const VuVec vf_after = vv_load(&VU->VF[p->reads_before]);
++		const REG_VI clip_after = VU->VI[REG_CLIP_FLAG];
++		if (p->reads_before)
++			vv_store(&VU->VF[p->reads_before], vf_before);
++		if (p->clip_before)
++			VU->VI[REG_CLIP_FLAG] = clip_before;
++		p->lower();
++		if (p->reads_before)
++			vv_store(&VU->VF[p->reads_before], vf_after);
++		if (p->clip_before)
++			VU->VI[REG_CLIP_FLAG] = clip_after;
++	}
++}
++
++/* The bits that raise an interrupt on the EE when it asked for them: `enable` in FBRST, `stat` in VPU_STAT. */
++static __fi void vu_stop_bit(VURegs* VU, u32 enable, u32 stat, int irq)
++{
++	if (!(vuRegs[0].VI[REG_FBRST].UL & enable))
++		return;
++	vuRegs[0].VI[REG_VPU_STAT].UL |= stat;
++	hwIntcIrq(irq);
++	VU->ebit = 1;
++}
++
++/* The pair at TPC. `pairs` holds one per address, `program_mask` wraps the program counter. */
++static __fi void vu_step(VURegs* const VU, VuPair* const pairs, VuReady* const ready, const u32 program_mask, const int unit)
++{
++	const u32 pc = VU->VI[REG_TPC].UL & program_mask;
++	VuPair* const p = &pairs[pc >> 3];
++	u64 words, cycle_before;
++	u32 upper, lower;
++
++	memcpy(&words, &VU->Micro[pc], sizeof(words));
++	if (unlikely(p->words != words || !p->decoded))
++		vu_pair_decode(VU, p, words, unit);
++	upper = (u32)(words >> 32);
++	lower = (u32)words;
++
++	VU->VI[REG_TPC].UL = pc + 8;
++	cycle_before = VU->cycle++;
++
++	if (unlikely(upper & (VU_PAIR_E | VU_PAIR_M | VU_PAIR_D | VU_PAIR_T)))
++	{
++		if (upper & VU_PAIR_E)
++			VU->ebit = 2;
++		if (unit == 0 && (upper & VU_PAIR_M))
++			VU->flags |= VUFLAG_MFLAGSET;
++		if (upper & VU_PAIR_D)
++			vu_stop_bit(VU, unit ? 0x400 : 0x4, unit ? 0x200 : 0x2, unit ? INTC_VU1 : INTC_VU0);
++		if (upper & VU_PAIR_T)
++			vu_stop_bit(VU, unit ? 0x800 : 0x8, unit ? 0x400 : 0x4, unit ? INTC_VU1 : INTC_VU0);
++	}
++
++	vu_wait_for_reads(VU, p, ready);
++	vu_wait_for_unit(VU, &p->lower_regs);
++	vu_retire(VU);
++	if (VU->VIBackupCycles > 0)
++		VU->VIBackupCycles -= pcsx2_min_i((u8)(VU->cycle - cycle_before), VU->VIBackupCycles);
++
++	vu_run_halves(VU, p, upper, lower);
++	if (upper & VU_PAIR_I)
++		VU->VI[REG_I].UL = lower;
++
++	if (p->is_fmac)
++		vu_fmac_issue(VU, p, ready);
++	vu_enter_unit(VU, &p->lower_regs);
++
++	if (VU->branch > 0 && VU->branch-- == 1)
++	{
++		VU->VI[REG_TPC].UL = VU->branchpc;
++		if (VU->takedelaybranch)
++		{
++			VU->branch = 1;
++			VU->branchpc = VU->delaybranchpc;
++			VU->takedelaybranch = false;
++		}
++	}
++
++	if (VU->ebit > 0 && VU->ebit-- == 1)
++	{
++		VU->VIBackupCycles = 0;
++		_vuFlushAll(VU);
++		vu_program_ended(VU);
++	}
++
++	/* The end's flush above empties the queue from its read position, so the write one moves last. */
++	if (p->is_fmac)
++		VU->fmacwritepos = (VU->fmacwritepos + 1) & VU_QUEUE_MASK;
++}
++
++#endif
+diff --git a/pcsx2/VUvec.h b/pcsx2/VUvec.h
+new file mode 100755
+index 000000000..c725f4edb
+--- /dev/null
++++ b/pcsx2/VUvec.h
+@@ -0,0 +1,220 @@
++/* The VU's four lanes at a time, in the host's 128-bit registers.
++ *
++ * The VU adds and multiplies like the recompilers' SSE does, on every host: IEEE single precision under
++ * the unit's control register (emu_fpcr_set_vu: toward zero, denormals read and written as zero), never
++ * fused, with the PS2's exponent-255 words read as the largest finite float of their sign, so no
++ * infinity or NaN enters an operation and none comes out. x86 and AArch64 do that in one instruction
++ * with the register live; wasm has neither directed rounding nor a flush, so there each operation is
++ * computed to nearest and stepped by the sign of its error. The three give the same bits. */
++
++#ifndef PCSX2_VUVEC_H
++#define PCSX2_VUVEC_H
++
++#include "common/Pcsx2Defs.h"
++#include "common/FPControl.h"
++
++#if defined(__wasm__)
++
++#include <wasm_simd128.h>
++
++typedef v128_t VuVec;
++
++static __fi VuVec vv_load(const void* p)               { return wasm_v128_load(p); }
++static __fi void  vv_store(void* p, VuVec v)           { wasm_v128_store(p, v); }
++static __fi VuVec vv_splat(u32 v)                      { return wasm_i32x4_splat((s32)v); }
++static __fi VuVec vv_and(VuVec a, VuVec b)             { return wasm_v128_and(a, b); }
++static __fi VuVec vv_or(VuVec a, VuVec b)              { return wasm_v128_or(a, b); }
++static __fi VuVec vv_xor(VuVec a, VuVec b)             { return wasm_v128_xor(a, b); }
++static __fi VuVec vv_add(VuVec a, VuVec b)             { return wasm_i32x4_add(a, b); }
++static __fi VuVec vv_sub(VuVec a, VuVec b)             { return wasm_i32x4_sub(a, b); }
++static __fi VuVec vv_gt(VuVec a, VuVec b)              { return wasm_i32x4_gt(a, b); }
++static __fi VuVec vv_eq(VuVec a, VuVec b)              { return wasm_i32x4_eq(a, b); }
++static __fi VuVec vv_min(VuVec a, VuVec b)             { return wasm_i32x4_min(a, b); }
++static __fi VuVec vv_max(VuVec a, VuVec b)             { return wasm_i32x4_max(a, b); }
++static __fi VuVec vv_minu(VuVec a, VuVec b)            { return wasm_u32x4_min(a, b); }
++static __fi VuVec vv_signs(VuVec a)                    { return wasm_i32x4_shr(a, 31); }
++/* a's bits where mask's are set, b's elsewhere. */
++static __fi VuVec vv_pick(VuVec mask, VuVec a, VuVec b) { return wasm_v128_bitselect(a, b, mask); }
++/* The lanes' sign bits, x in bit 0. */
++static __fi u32   vv_bits(VuVec a)                     { return wasm_i32x4_bitmask(a); }
++#define vv_lanes(v, x, y, z, w)                        wasm_i32x4_shuffle(v, v, x, y, z, w)
++
++#elif defined(_M_ARM64) || defined(__aarch64__)
++
++#include <arm_neon.h>
++
++typedef uint32x4_t VuVec;
++
++static __fi VuVec vv_load(const void* p)               { return vld1q_u32((const u32*)p); }
++static __fi void  vv_store(void* p, VuVec v)           { vst1q_u32((u32*)p, v); }
++static __fi VuVec vv_splat(u32 v)                      { return vdupq_n_u32(v); }
++static __fi VuVec vv_and(VuVec a, VuVec b)             { return vandq_u32(a, b); }
++static __fi VuVec vv_or(VuVec a, VuVec b)              { return vorrq_u32(a, b); }
++static __fi VuVec vv_xor(VuVec a, VuVec b)             { return veorq_u32(a, b); }
++static __fi VuVec vv_add(VuVec a, VuVec b)             { return vaddq_u32(a, b); }
++static __fi VuVec vv_sub(VuVec a, VuVec b)             { return vsubq_u32(a, b); }
++static __fi VuVec vv_gt(VuVec a, VuVec b)              { return vcgtq_s32(vreinterpretq_s32_u32(a), vreinterpretq_s32_u32(b)); }
++static __fi VuVec vv_eq(VuVec a, VuVec b)              { return vceqq_u32(a, b); }
++static __fi VuVec vv_min(VuVec a, VuVec b)             { return vreinterpretq_u32_s32(vminq_s32(vreinterpretq_s32_u32(a), vreinterpretq_s32_u32(b))); }
++static __fi VuVec vv_max(VuVec a, VuVec b)             { return vreinterpretq_u32_s32(vmaxq_s32(vreinterpretq_s32_u32(a), vreinterpretq_s32_u32(b))); }
++static __fi VuVec vv_minu(VuVec a, VuVec b)            { return vminq_u32(a, b); }
++static __fi VuVec vv_signs(VuVec a)                    { return vreinterpretq_u32_s32(vshrq_n_s32(vreinterpretq_s32_u32(a), 31)); }
++static __fi VuVec vv_pick(VuVec mask, VuVec a, VuVec b) { return vbslq_u32(mask, a, b); }
++static __fi u32   vv_bits(VuVec a)
++{
++	static const s32 lane_shifts[4] = { 0, 1, 2, 3 };
++	return vaddvq_u32(vshlq_u32(vshrq_n_u32(a, 31), vld1q_s32(lane_shifts)));
++}
++#define vv_lanes(v, x, y, z, w)                        __builtin_shufflevector(v, v, x, y, z, w)
++
++#else
++
++#include <smmintrin.h>
++
++typedef __m128i VuVec;
++
++static __fi VuVec vv_load(const void* p)               { return _mm_load_si128((const __m128i*)p); }
++static __fi void  vv_store(void* p, VuVec v)           { _mm_store_si128((__m128i*)p, v); }
++static __fi VuVec vv_splat(u32 v)                      { return _mm_set1_epi32((s32)v); }
++static __fi VuVec vv_and(VuVec a, VuVec b)             { return _mm_and_si128(a, b); }
++static __fi VuVec vv_or(VuVec a, VuVec b)              { return _mm_or_si128(a, b); }
++static __fi VuVec vv_xor(VuVec a, VuVec b)             { return _mm_xor_si128(a, b); }
++static __fi VuVec vv_add(VuVec a, VuVec b)             { return _mm_add_epi32(a, b); }
++static __fi VuVec vv_sub(VuVec a, VuVec b)             { return _mm_sub_epi32(a, b); }
++static __fi VuVec vv_gt(VuVec a, VuVec b)              { return _mm_cmpgt_epi32(a, b); }
++static __fi VuVec vv_eq(VuVec a, VuVec b)              { return _mm_cmpeq_epi32(a, b); }
++static __fi VuVec vv_min(VuVec a, VuVec b)             { return _mm_min_epi32(a, b); }
++static __fi VuVec vv_max(VuVec a, VuVec b)             { return _mm_max_epi32(a, b); }
++static __fi VuVec vv_minu(VuVec a, VuVec b)            { return _mm_min_epu32(a, b); }
++static __fi VuVec vv_signs(VuVec a)                    { return _mm_srai_epi32(a, 31); }
++static __fi VuVec vv_pick(VuVec mask, VuVec a, VuVec b) { return _mm_blendv_epi8(b, a, mask); }
++static __fi u32   vv_bits(VuVec a)                     { return (u32)_mm_movemask_ps(_mm_castsi128_ps(a)); }
++#define vv_lanes(v, x, y, z, w)                        _mm_shuffle_epi32(v, _MM_SHUFFLE(w, z, y, x))
++
++#endif
++
++#define VV_SIGN      0x80000000u
++#define VV_EXPONENT  0x7f800000u
++#define VV_MAX_FLOAT 0x7f7fffffu /* the largest finite float; with the sign, the most negative */
++
++/* Exponent-255 words as the largest finite float of their sign. As integers: positive words above it are
++ * larger signed, negative words beyond it larger unsigned. */
++static __fi VuVec vv_clamp(VuVec v)
++{
++	return vv_minu(vv_min(v, vv_splat(VV_MAX_FLOAT)), vv_splat(VV_SIGN | VV_MAX_FLOAT));
++}
++
++#if defined(__wasm__)
++
++/* Denormals as zero, their sign kept. */
++static __fi VuVec vv_flush(VuVec v)
++{
++	const VuVec denormal = wasm_i32x4_eq(wasm_v128_and(v, wasm_i32x4_splat(VV_EXPONENT)), wasm_i32x4_splat(0));
++	return wasm_v128_andnot(v, wasm_v128_andnot(denormal, wasm_i32x4_splat((s32)VV_SIGN)));
++}
++
++/* An operand as the arithmetic below takes it: finite, and no denormal. */
++static __fi VuVec vv_operand(VuVec v) { return vv_flush(vv_clamp(v)); }
++
++/* What a + b (s, to nearest) left out, exact in the lanes' own precision (TwoSum). */
++static __fi v128_t vv_sum_error(v128_t a, v128_t b, v128_t s)
++{
++	const v128_t b_in_s = wasm_f32x4_sub(s, a);
++	return wasm_f32x4_add(wasm_f32x4_sub(a, wasm_f32x4_sub(s, b_in_s)), wasm_f32x4_sub(b, b_in_s));
++}
++
++/* Where the error points back to zero, the nearest float is one beyond the truncated one. */
++static __fi VuVec vv_fadd(VuVec a, VuVec b)
++{
++	VuVec s = wasm_f32x4_add(a, b);
++	if (fpcr_round_mode(fpcr_get_current()) == FPROUND_CHOP)
++	{
++		const VuVec zero = wasm_f32x4_splat(0);
++		VuVec err = vv_sum_error(a, b, s);
++		const VuVec overflowed = wasm_f32x4_ne(err, err);
++		VuVec beyond;
++		if (unlikely(wasm_v128_any_true(overflowed)))
++		{
++			/* The largest floats overflow on the way to the error: half of each has half of it. */
++			const v128_t half = wasm_f32x4_splat(0.5f);
++			const v128_t half_a = wasm_f32x4_mul(a, half);
++			const v128_t half_b = wasm_f32x4_mul(b, half);
++			err = wasm_v128_bitselect(vv_sum_error(half_a, half_b, wasm_f32x4_add(half_a, half_b)), err, overflowed);
++		}
++		beyond = wasm_v128_or(
++			wasm_v128_and(wasm_f32x4_lt(err, zero), wasm_f32x4_gt(s, zero)),
++			wasm_v128_and(wasm_f32x4_gt(err, zero), wasm_f32x4_lt(s, zero)));
++		s = vv_clamp(wasm_i32x4_add(s, beyond)); /* a set lane is -1 */
++	}
++	return vv_flush(s);
++}
++
++static __fi VuVec vv_fsub(VuVec a, VuVec b) { return vv_fadd(a, wasm_v128_xor(b, wasm_i32x4_splat((s32)VV_SIGN))); }
++
++/* Two of the products, exact in double, their mantissas cut to a float's when the mode truncates, and
++ * those under the smallest normal float made zero before the narrowing could round them up to it. */
++static __fi v128_t vv_fmul_half(v128_t a, v128_t b, v128_t cut)
++{
++	const v128_t p = wasm_v128_and(wasm_f64x2_mul(a, b), cut);
++	const v128_t tiny = wasm_f64x2_lt(wasm_f64x2_abs(p), wasm_f64x2_splat(0x1p-126));
++	return wasm_f32x4_demote_f64x2_zero(wasm_v128_andnot(p, wasm_v128_andnot(tiny, wasm_f64x2_splat(-0.0))));
++}
++
++static __fi VuVec vv_fmul(VuVec a, VuVec b)
++{
++	const bool chop = fpcr_round_mode(fpcr_get_current()) == FPROUND_CHOP;
++	const v128_t cut = wasm_i64x2_splat(chop ? ~((1ll << 29) - 1) : -1ll);
++	const v128_t lo = vv_fmul_half(wasm_f64x2_promote_low_f32x4(a), wasm_f64x2_promote_low_f32x4(b), cut);
++	const v128_t hi = vv_fmul_half(
++		wasm_f64x2_promote_low_f32x4(wasm_i64x2_shuffle(a, a, 1, 1)),
++		wasm_f64x2_promote_low_f32x4(wasm_i64x2_shuffle(b, b, 1, 1)), cut);
++	const VuVec p = wasm_i64x2_shuffle(lo, hi, 0, 2);
++	return chop ? vv_clamp(p) : p;
++}
++
++/* A signed word as a float, rounded as the mode says: its magnitude to nearest, a step back where that
++ * went past it. */
++static __fi VuVec vv_itof(VuVec v)
++{
++	const v128_t magnitude = wasm_i32x4_abs(v); /* INT_MIN's is itself, read unsigned */
++	v128_t f = wasm_f32x4_convert_u32x4(magnitude);
++	if (fpcr_round_mode(fpcr_get_current()) == FPROUND_CHOP)
++		f = wasm_i32x4_add(f, wasm_u32x4_gt(wasm_u32x4_trunc_sat_f32x4(f), magnitude));
++	return wasm_v128_or(f, wasm_v128_and(v, wasm_i32x4_splat((s32)VV_SIGN)));
++}
++
++/* A float (vv_operand's) toward zero as a signed word, the ones out of its range at its ends. */
++static __fi VuVec vv_ftoi(VuVec v) { return wasm_i32x4_trunc_sat_f32x4(v); }
++/* By a power of two; a product past the floats' range only ever goes to vv_ftoi, which saturates it. */
++static __fi VuVec vv_scale(VuVec v, float by) { return wasm_f32x4_mul(v, wasm_f32x4_splat(by)); }
++
++#else
++
++static __fi VuVec vv_operand(VuVec v) { return vv_clamp(v); }
++
++#if defined(_M_ARM64) || defined(__aarch64__)
++#define VV_FLOATS(op, a, b) vreinterpretq_u32_f32(op##q_f32(vreinterpretq_f32_u32(a), vreinterpretq_f32_u32(b)))
++static __fi VuVec vv_fadd(VuVec a, VuVec b) { return VV_FLOATS(vadd, a, b); }
++static __fi VuVec vv_fsub(VuVec a, VuVec b) { return VV_FLOATS(vsub, a, b); }
++static __fi VuVec vv_fmul(VuVec a, VuVec b) { return VV_FLOATS(vmul, a, b); }
++static __fi VuVec vv_itof(VuVec v) { return vreinterpretq_u32_f32(vcvtq_f32_s32(vreinterpretq_s32_u32(v))); }
++static __fi VuVec vv_ftoi(VuVec v) { return vreinterpretq_u32_s32(vcvtq_s32_f32(vreinterpretq_f32_u32(v))); }
++static __fi VuVec vv_scale(VuVec v, float by) { return VV_FLOATS(vmul, v, vreinterpretq_u32_f32(vdupq_n_f32(by))); }
++#else
++#define VV_FLOATS(op, a, b) _mm_castps_si128(_mm_##op##_ps(_mm_castsi128_ps(a), _mm_castsi128_ps(b)))
++static __fi VuVec vv_fadd(VuVec a, VuVec b) { return VV_FLOATS(add, a, b); }
++static __fi VuVec vv_fsub(VuVec a, VuVec b) { return VV_FLOATS(sub, a, b); }
++static __fi VuVec vv_fmul(VuVec a, VuVec b) { return VV_FLOATS(mul, a, b); }
++static __fi VuVec vv_itof(VuVec v) { return _mm_castps_si128(_mm_cvtepi32_ps(v)); }
++/* The conversion gives INT_MIN for every float out of range; the positive ones take INT_MAX. */
++static __fi VuVec vv_ftoi(VuVec v)
++{
++	const __m128 f = _mm_castsi128_ps(v);
++	return _mm_xor_si128(_mm_cvttps_epi32(f), _mm_castps_si128(_mm_cmpge_ps(f, _mm_set1_ps(2147483648.0f))));
++}
++static __fi VuVec vv_scale(VuVec v, float by) { return VV_FLOATS(mul, v, _mm_castps_si128(_mm_set1_ps(by))); }
++#endif
++
++#endif
++
++#endif

@@ -1,0 +1,43 @@
+VU1's thread is told of STCOL and STROW only while VU1 runs on it, and once when it begins to. In a match it never does,
+and each of them woke it for nothing: 3 % of the emulation thread in a browser.
+
+diff --git a/pcsx2/VMManager.c b/pcsx2/VMManager.c
+index ede85a679..1b7c4ca9b 100644
+--- a/pcsx2/VMManager.c
++++ b/pcsx2/VMManager.c
+@@ -1206,6 +1206,13 @@ static void CheckForCPUConfigChanges(const Pcsx2Config* old_config)
+ 	if (emu_cpu_recompilers_changed(&EmuConfig.Cpu, &old_config->Cpu))
+ 		s_cpu_implementation_changed = true;
+ 
++	/* VU1's thread was told of no STCOL or STROW while it was off. */
++	if (THREAD_VU1 && !old_config->Speedhacks.vuThread)
++	{
++		mtvu_write_col();
++		mtvu_write_row();
++	}
++
+ 	if (EmuConfig.Cpu.AffinityControlMode != old_config->Cpu.AffinityControlMode ||
+ 		EmuConfig.Speedhacks.vuThread != old_config->Speedhacks.vuThread)
+ 		SetEmuThreadAffinities();
+diff --git a/pcsx2/Vif_Codes.c b/pcsx2/Vif_Codes.c
+index e7c1673b3..2d862ef08 100644
+--- a/pcsx2/Vif_Codes.c
++++ b/pcsx2/Vif_Codes.c
+@@ -573,7 +573,7 @@ static __fi int vifCode_STCol(int idx, int pass, const u32* data)
+ 	if (pass == 1)
+ 	{
+ 		const int ret = vifCode_STColRowData(idx, data, &vifX->MaskCol._u32[vifX->tag.addr]);
+-		if (idx && vifX->tag.size == 0)
++		if (idx && vifX->tag.size == 0 && EMU_THREAD_VU1)
+ 			mtvu_write_col();
+ 		return ret;
+ 	}
+@@ -593,7 +593,7 @@ static __fi int vifCode_STRow(int idx, int pass, const u32* data)
+ 	if (pass == 1)
+ 	{
+ 		const int ret = vifCode_STColRowData(idx, data, &vifX->MaskRow._u32[vifX->tag.addr]);
+-		if (idx && vifX->tag.size == 0)
++		if (idx && vifX->tag.size == 0 && EMU_THREAD_VU1)
+ 			mtvu_write_row();
+ 		return ret;
+ 	}
