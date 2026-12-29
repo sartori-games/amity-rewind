@@ -123,6 +123,9 @@ const fn setting(id: &'static str, scope: Scope, live: bool, choices: &'static [
     Setting { id, scope, live, choices }
 }
 
+/// A console starts as it did in its day, with its BIOS's animation, or goes straight to the disc.
+const BOOT_INTRO: &str = "bootIntro";
+
 pub const PS1_SETTINGS: &[Setting] = &[
     setting("resolution", Scope::Screen, true, &[
         Choice { id: "2x", options: &[("pcsx_rearmed_neon_enhancement_enable", "enabled")] },
@@ -145,6 +148,23 @@ pub const PS1_SETTINGS: &[Setting] = &[
     setting("fastLoading", Scope::Machine, true, &[
         Choice { id: "off", options: &[("pcsx_rearmed_cd_turbo", "disabled")] },
         Choice { id: "on", options: &[("pcsx_rearmed_cd_turbo", "enabled")] },
+    ]),
+    // The game reads back where the console projected its points (patches/pcsx_rearmed/0007).
+    setting("widescreen", Scope::Machine, false, &[
+        Choice { id: "off", options: &[("pcsx_rearmed_widescreen", "disabled")] },
+        Choice { id: "16:9", options: &[("pcsx_rearmed_widescreen", "16:9")] },
+        Choice { id: "16:10", options: &[("pcsx_rearmed_widescreen", "16:10")] },
+        Choice { id: "21:9", options: &[("pcsx_rearmed_widescreen", "21:9")] },
+    ]),
+    // The core counts 57 for the console's own speed.
+    setting("cpuSpeed", Scope::Solo, true, &[
+        Choice { id: "100", options: &[("pcsx_rearmed_psxclock", "auto")] },
+        Choice { id: "130", options: &[("pcsx_rearmed_psxclock", "75")] },
+        Choice { id: "175", options: &[("pcsx_rearmed_psxclock", "100")] },
+    ]),
+    setting(BOOT_INTRO, Scope::Machine, false, &[
+        Choice { id: "off", options: &[("pcsx_rearmed_show_bios_bootlogo", "disabled")] },
+        Choice { id: "on", options: &[("pcsx_rearmed_show_bios_bootlogo", "enabled_no_pcsx")] },
     ]),
 ];
 
@@ -179,6 +199,11 @@ pub const PS2_SETTINGS: &[Setting] = &[
         Choice { id: "high", options: &[("pcsx2_blending_accuracy", "High")] },
         Choice { id: "full", options: &[("pcsx2_blending_accuracy", "Full")] },
     ]),
+    setting("dithering", Scope::Solo, true, &[
+        Choice { id: "console", options: &[("pcsx2_dithering", "Unscaled")] },
+        Choice { id: "fine", options: &[("pcsx2_dithering", "Scaled")] },
+        Choice { id: "off", options: &[("pcsx2_dithering", "disabled")] },
+    ]),
     setting("deinterlace", Scope::Screen, true, &[
         Choice { id: "auto", options: &[("pcsx2_deinterlace_mode", "Automatic")] },
         Choice { id: "adaptive", options: &[("pcsx2_deinterlace_mode", "Adaptive TFF")] },
@@ -205,6 +230,10 @@ pub const PS2_SETTINGS: &[Setting] = &[
     setting("fastLoading", Scope::Machine, false, &[
         Choice { id: "off", options: &[("pcsx2_fastcdvd", "disabled")] },
         Choice { id: "on", options: &[("pcsx2_fastcdvd", "enabled")] },
+    ]),
+    setting(BOOT_INTRO, Scope::Machine, false, &[
+        Choice { id: "off", options: &[("pcsx2_fastboot", "enabled")] },
+        Choice { id: "on", options: &[("pcsx2_fastboot", "disabled")] },
     ]),
     setting("cpuSpeed", Scope::Solo, true, &[
         Choice { id: "100", options: &[("pcsx2_ee_cycle_rate", "100% (Normal Speed)")] },
