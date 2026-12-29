@@ -79,7 +79,9 @@ instruction.
   machine that tests.
 - With the feature `vu-check` every stretch and every block of a real game runs both ways, and the first difference stops
   the helper with the program's listing; `REWIND_VU_FUZZ=<unit>:<programs>` does that with random vector programs instead
-  (`check.rs`, `fuzz.rs`). In a browser's build too.
+  (`check.rs`, `fuzz.rs`). In a browser's build too. On 2026-12-29 the checking build itself came to stand still on GTA's
+  opening video, where the game polls D3_CHCR (0x1000b000) for a transfer from the IPU that never ends, and mostly on its heavy
+  scene; the light one runs through. The cause isn't known; the plain build runs all three.
 - With the same feature, `REWIND_EE_FUZZ=<rounds>` runs that many random instructions of the EE's that only touch
   registers, compiled and by the core's own function (`ee/fuzz.rs`).
 - `scripts/parity.sh` compares two builds, as for any core patch.

@@ -1,8 +1,6 @@
 //! Checks each block the compiler runs against the core's interpreter, on the program being played (the `vu-check`
 //! feature): the interpreter goes first and is undone, then the code runs, and what they leave has to be the same.
 
-use std::mem::offset_of;
-
 use super::abi::{EeRegs, FpuRegs, Offer};
 use super::decode::{Op, Word};
 use super::plan::{Plan, Step};
@@ -12,7 +10,6 @@ use crate::vu::abi::{VI_VPU_STAT, VuRegs};
 /// An event so far ahead that neither runs into it.
 const NEVER: u64 = 1 << 62;
 const LINE_BYTES: usize = 16;
-const VI_BYTES: usize = 16;
 
 /// What a block may change but memory.
 pub(super) struct State {
@@ -38,12 +35,7 @@ impl State {
         unsafe {
             offer.regs.copy_from(&raw const self.regs, 1);
             offer.fpu.copy_from(&raw const self.fpu, 1);
-            // But for the units' status, which VU1's thread writes too: an old one would have VU1 run for ever.
-            let (whole, status) = (size_of::<VuRegs>(), offset_of!(VuRegs, vi) + VI_VPU_STAT * VI_BYTES);
-            let (from, to) = ((&raw const self.vu0).cast::<u8>(), offer.vu0.cast::<u8>());
-            for part in [0..status, status + VI_BYTES..whole] {
-                to.add(part.start).copy_from(from.add(part.start), part.len());
-            }
+            offer.vu0.copy_from(&raw const self.vu0, 1);
             *offer.block_cycles = self.block_cycles;
             *offer.last_branch_to = self.last_branch_to;
         }
@@ -55,7 +47,7 @@ impl State {
         let quads = r.gpr.iter().chain([&r.hi, &r.lo]).chain(&self.vu0.vf).enumerate();
         let quads = quads.flat_map(|(i, quad)| quad.iter().enumerate().map(move |(lane, w)| (Name("quad", i, lane), u64::from(*w))));
         let words = r.cp0.iter().chain(&self.fpu.fpr).chain(&self.fpu.control).enumerate().map(|(i, w)| (Name("word", i, 0), u64::from(*w)));
-        let integers = self.vu0.vi.iter().enumerate().filter(|(i, _)| *i != VI_VPU_STAT).map(|(i, vi)| (Name("vi", i, 0), u64::from(vi[0])));
+        let integers = self.vu0.vi.iter().enumerate().map(|(i, vi)| (Name("vi", i, 0), u64::from(vi[0])));
         let named = [("sa", r.shift_amount), ("pc", r.pc), ("acc", self.fpu.acc), ("block cycles", self.block_cycles), ("last branch", self.last_branch_to)];
         let named = named.into_iter().map(|(name, w)| (Name(name, 0, 0), u64::from(w)));
         quads.chain(words).chain(integers).chain(named).chain([(Name("cycle", 0, 0), r.cycle)])
@@ -109,7 +101,9 @@ pub unsafe fn expect(offer: &Offer, pages: *const usize, plan: &Plan) -> Option<
                 Op::LoadQuad | Op::StoreQuad | Op::Access => 1,
                 Op::LoadVector | Op::StoreVector | Op::Add { traps: true, .. } | Op::Sub { traps: true, .. } => return false,
                 Op::FromVu(_) | Op::ToVu(_) if (*offer.vu0).vi[VI_VPU_STAT][0] & VU0_RUNS != 0 => return false,
-                Op::Called { .. } | Op::Leaves if matches!(word.major(), 0x10 | 0x12) => return false,
+                // An exception or its end, whose events have to stay.
+                Op::Leaves => return false,
+                Op::Called { .. } if matches!(word.major(), 0x10 | 0x12) => return false,
                 _ => 0,
             };
             if bytes != 0 {
