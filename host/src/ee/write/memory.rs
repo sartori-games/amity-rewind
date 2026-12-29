@@ -125,17 +125,24 @@ impl<E: Emit> Block<'_, E> {
                 if moves_clock {
                     self.pay();
                 }
-                let regs = self.e.pointer(REGS);
-                let code = self.e.int(word.0);
-                self.e.store_word(regs, offset_of!(EeRegs, code), code);
-                if let Some(interpret) = step.facts.interpret {
-                    self.e.call(interpret);
-                }
+                self.call_core(step);
                 // The only two fields that name a register it may write.
                 self.forget(word.rt());
                 self.forget(word.rd());
             }
+            Op::Float { op, to, a, b } => self.float(step, op, to, a, b),
+            Op::CompareFloats { compare, a, b } => self.compare_floats(compare, a, b),
             _ => unreachable!("computed, or a branch, or not in a block"),
+        }
+    }
+
+    /// Has the core's function do an instruction.
+    pub(super) fn call_core(&mut self, step: &Step) {
+        let regs = self.e.pointer(REGS);
+        let code = self.e.int(step.word.0);
+        self.e.store_word(regs, offset_of!(EeRegs, code), code);
+        if let Some(interpret) = step.facts.interpret {
+            self.e.call(interpret);
         }
     }
 
@@ -201,7 +208,7 @@ impl<E: Emit> Block<'_, E> {
         self.refuse_when(refused, retry);
     }
 
-    fn and(&mut self, value: E::Int, mask: u32) -> E::Int {
+    pub(super) fn and(&mut self, value: E::Int, mask: u32) -> E::Int {
         let mask = self.e.int(mask);
         self.e.int_op(IntOp::And, value, mask)
     }

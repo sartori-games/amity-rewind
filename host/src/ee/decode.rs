@@ -42,6 +42,23 @@ pub enum Condition {
     Float(bool),
 }
 
+/// Of two float registers.
+#[derive(Clone, Copy, Debug)]
+pub enum FloatOp {
+    Add,
+    Sub,
+    Mul,
+    /// The product added to what is in `FpuRegs` at `accumulator`, or subtracted from it.
+    AddProduct { accumulator: usize, subtracts: bool },
+}
+
+#[derive(Clone, Copy, Debug)]
+pub enum Compare {
+    Equal,
+    Less,
+    LessOrEqual,
+}
+
 #[derive(Clone, Copy, Debug)]
 pub enum Op {
     Nothing,
@@ -73,6 +90,9 @@ pub enum Op {
     Access,
     /// Words of `FpuRegs`: `to` the bits of `from` that `keep` has, `flip` of them inverted.
     FloatBits { to: usize, from: usize, keep: u32, flip: u32, clears_flags: bool },
+    /// Where in `FpuRegs` they are.
+    Float { op: FloatOp, to: usize, a: usize, b: usize },
+    CompareFloats { compare: Compare, a: usize, b: usize },
     FromFloat { to: usize, from: usize },
     ToFloat { to: usize, from: usize },
     /// The core's function, which raises no exception and leaves pc alone. One that `moves_clock` may let VU0 catch up,
@@ -226,8 +246,12 @@ fn system(w: Word) -> Op {
 }
 
 fn float(w: Word) -> Op {
-    let (from, to) = (fpr_at(w.rd()), fpr_at(w.sa()));
+    let (from, second, to) = (fpr_at(w.rd()), fpr_at(w.rt()), fpr_at(w.sa()));
+    let accumulator = offset_of!(FpuRegs, acc);
     let sign = 1 << 31;
+    let of_two = |op, to| Op::Float { op, to, a: from, b: second };
+    let with_product = |subtracts, to| of_two(FloatOp::AddProduct { accumulator, subtracts }, to);
+    let compare = |compare| Op::CompareFloats { compare, a: from, b: second };
     match (w.rs(), w.funct()) {
         (0x00, _) => Op::FromFloat { to: w.rt(), from },
         (0x04, _) => Op::ToFloat { to: from, from: w.rt() },
@@ -238,6 +262,19 @@ fn float(w: Word) -> Op {
             3 => branch(Condition::Float(true), true),
             _ => Op::Stepped,
         },
+        (0x10, 0x00) => of_two(FloatOp::Add, to),
+        (0x10, 0x01) => of_two(FloatOp::Sub, to),
+        (0x10, 0x02) => of_two(FloatOp::Mul, to),
+        (0x10, 0x18) => of_two(FloatOp::Add, accumulator),
+        (0x10, 0x19) => of_two(FloatOp::Sub, accumulator),
+        (0x10, 0x1a) => of_two(FloatOp::Mul, accumulator),
+        (0x10, 0x1c) => with_product(false, to),
+        (0x10, 0x1d) => with_product(true, to),
+        (0x10, 0x1e) => with_product(false, accumulator),
+        (0x10, 0x1f) => with_product(true, accumulator),
+        (0x10, 0x32) => compare(Compare::Equal),
+        (0x10, 0x34) => compare(Compare::Less),
+        (0x10, 0x36) => compare(Compare::LessOrEqual),
         (0x10, 0x05) => Op::FloatBits { to, from, keep: !sign, flip: 0, clears_flags: true },
         (0x10, 0x06) => Op::FloatBits { to, from, keep: !0, flip: 0, clears_flags: false },
         (0x10, 0x07) => Op::FloatBits { to, from, keep: !0, flip: sign, clears_flags: true },

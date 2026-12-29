@@ -11,6 +11,7 @@ use crate::jit::Slot;
 use crate::jit::emit::{Emit, IntOp, LongOp, LongTest, Target, VecOp};
 
 mod compute;
+mod float;
 mod memory;
 
 const GPRS: usize = 32;

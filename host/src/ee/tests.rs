@@ -115,7 +115,8 @@ impl Console {
         (self.regs.hi, self.regs.lo) = (std::array::from_fn(|_| random.word()), std::array::from_fn(|_| random.word()));
         self.regs.cycle = 1000;
         self.regs.next_event = 1000 + u64::from(random.below(EVENT_CYCLES_MAX));
-        self.fpu.fpr = std::array::from_fn(|_| random.word());
+        self.fpu.fpr = std::array::from_fn(|_| float(&mut random));
+        self.fpu.acc = float(&mut random);
         self.fpu.control[31] = random.word();
         self.vu0.vf = std::array::from_fn(|_| std::array::from_fn(|_| random.word()));
         self.vu0.vi[29][0] = u32::from(random.one_in(4));
@@ -142,6 +143,13 @@ impl Console {
     }
 }
 
+/// A float's word: most of them near enough to each other to matter to one another, some with few digits.
+fn float(random: &mut Random) -> u32 {
+    let word = random.word();
+    let word = if random.one_in(4) { word & 0xfff0_0000 } else { word };
+    if random.one_in(4) { word } else { word & 0x807f_ffff | (112 + random.below(30)) << 23 }
+}
+
 /// An instruction the compiler tells from the others, with few registers, so that they depend on each other.
 fn instruction(random: &mut Random) -> u32 {
     let reg = |r: &mut Random| r.below(7);
@@ -157,7 +165,11 @@ fn instruction(random: &mut Random) -> u32 {
             MAJORS[random.below(MAJORS.len() as u32) as usize] << 26 | fields & !0xffff | offset
         }
         10 => 0x1c << 26 | fields | random.below(64),
-        11 => 0x11 << 26 | [0x00, 0x04, 0x10, 0x10, 0x10][random.below(5) as usize] << 21 | fields & 0x001f_ffc0 | random.below(8),
+        11 => {
+            const FUNCTS: [u32; 17] = [0, 1, 2, 5, 6, 7, 0x18, 0x19, 0x1a, 0x1c, 0x1d, 0x1e, 0x1f, 0x30, 0x32, 0x34, 0x36];
+            let funct = FUNCTS[random.below(FUNCTS.len() as u32) as usize];
+            0x11 << 26 | [0x00, 0x04, 0x10, 0x10, 0x10][random.below(5) as usize] << 21 | fields & 0x001f_ffc0 | funct
+        }
         12 => 0x11 << 26 | 0x08 << 21 | random.below(4) << 16 | near,
         13 => 0x01 << 26 | fields & 0x03e0_0000 | [0, 1, 2, 3, 0x10, 0x11, 0x12, 0x13][random.below(8) as usize] << 16 | near,
         14 => [0x04, 0x05, 0x06, 0x07, 0x14, 0x15, 0x16, 0x17][random.below(8) as usize] << 26 | fields & 0x03ff_0000 | near,
@@ -283,5 +295,79 @@ fn functions_that_go_on_with_each_other_compute_what_one_does() {
             slots_apart[at] = empty_slot(at);
             slots_together[at] = empty_slot(at);
         }
+    }
+}
+
+/// What the console's adder makes of two floats that are neither zero nor out of each other's reach, as ps2float.c has
+/// it: the lesser is cut to a bit more than the greater one has, and the sum to a float. None out of range.
+fn sum(a: u32, b: u32) -> Option<u32> {
+    let exponent = |word: u32| (word >> 23 & 0xff) as i32;
+    let behind = |word: u32, other: u32| (exponent(other) - exponent(word)).max(0);
+    // In units of the greater number's last bit, over two.
+    let part = |word: u32, other: u32| {
+        let mantissa = i64::from(word & 0x7f_ffff | 0x80_0000) << 1 >> behind(word, other);
+        if word >> 31 == 0 { mantissa } else { -mantissa }
+    };
+    let sum = part(a, b) + part(b, a);
+    let digits = 64 - sum.unsigned_abs().leading_zeros() as i32;
+    let power = exponent(a).max(exponent(b)) + digits - 25;
+    let mantissa = if digits > 24 { sum.unsigned_abs() >> (digits - 24) } else { sum.unsigned_abs() << (24 - digits) };
+    (sum != 0 && (1..=255).contains(&power)).then(|| u32::from(sum < 0) << 31 | (power as u32) << 23 | mantissa as u32 & 0x7f_ffff)
+}
+
+/// The product, cut. None out of range.
+fn product(a: u32, b: u32) -> Option<u32> {
+    let mantissa = |word: u32| u64::from(word & 0x7f_ffff | 0x80_0000);
+    let whole = mantissa(a) * mantissa(b);
+    let carry = (whole >> 47) as u32;
+    let power = (a >> 23 & 0xff) as i32 + (b >> 23 & 0xff) as i32 - 127 + carry as i32;
+    (1..=255).contains(&power).then(|| (a ^ b) & 0x8000_0000 | (power as u32) << 23 | (whole >> (23 + carry)) as u32 & 0x7f_ffff)
+}
+
+/// ADD.S, SUB.S, MUL.S, MADD.S and MSUB.S of registers 1 and 2 to 3, one at a time: what the code makes itself is what
+/// the console's units make, and it makes nearly all of it itself.
+#[test]
+fn floats_are_cut_as_the_console_cuts_them() {
+    const SAMPLES: u32 = 40_000;
+    const OPS: [u32; 5] = [0x00, 0x01, 0x02, 0x1c, 0x1d];
+    let _turn = turn();
+    let (mut map, mut slots) = (vec![NO_MEMORY; PAGES], empty_slots());
+    let mut console = Console::new();
+    let mut random = Random(7);
+    for op in OPS {
+        let word = 0x11 << 26 | 0x10 << 21 | 2 << 16 | 1 << 11 | 3 << 6 | op;
+        let program = Program {
+            word: &|at| (at == CODE_AT).then_some(word),
+            describe: &|_| Facts { cost: 8, interpret: Some(interpret) },
+            is_idle: &|_| false,
+        };
+        let plan = program.plan(CODE_AT);
+        let mut left_to_core = 0;
+        for _ in 0..SAMPLES {
+            // SAFETY: as `Console::new`'s.
+            *console = unsafe { std::mem::zeroed() };
+            console.code[0] = word;
+            let near = |random: &mut Random| random.next() as u32 & 0x807f_ffff | (112 + random.below(24)) << 23;
+            let (a, b, accumulator) = (near(&mut random), near(&mut random), near(&mut random));
+            (console.fpu.fpr[1], console.fpu.fpr[2], console.fpu.acc) = (a, b, accumulator);
+            show(&mut map, &console);
+            let core = console.core(true);
+            let mut e = Direct::new(pointers(&mut console, &mut map, &mut slots), 0);
+            block(&mut e, &core, &plan, 0, 0, |_| None);
+            if console.calls != 0 {
+                left_to_core += 1;
+                continue;
+            }
+            let negative = |word: u32| word ^ 0x8000_0000;
+            let expected = match op {
+                0x00 => sum(a, b),
+                0x01 => sum(a, negative(b)),
+                0x02 => product(a, b),
+                0x1c => product(a, b).and_then(|product| sum(accumulator, product)),
+                _ => product(a, b).and_then(|product| sum(accumulator, negative(product))),
+            };
+            assert_eq!(Some(console.fpu.fpr[3]), expected, "{op:02x} of {a:08x}, {b:08x} and {accumulator:08x}");
+        }
+        assert!(left_to_core < SAMPLES / 12, "{left_to_core} of {op:02x} left to the core");
     }
 }

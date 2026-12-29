@@ -8,7 +8,7 @@ use std::ptr::NonNull;
 use cranelift_codegen::Context;
 use cranelift_codegen::ir::condcodes::IntCC;
 use cranelift_codegen::ir::immediates::V128Imm;
-use cranelift_codegen::ir::types::{F32, F32X4, I16, I32, I32X4, I64, I8, I8X16};
+use cranelift_codegen::ir::types::{F32, F32X4, F64, I16, I32, I32X4, I64, I8, I8X16};
 use cranelift_codegen::ir::{AbiParam, Block, ConstantData, Endianness, InstBuilder, JumpTableData, MemFlagsData, SigRef, Signature, Value};
 use cranelift_codegen::isa::CallConv;
 use cranelift_codegen::settings::{self, Configurable};
@@ -422,6 +422,11 @@ impl Emit for Writer<'_> {
             LongOp::Shr => self.b.ins().ushr(a, b),
             LongOp::Sar => self.b.ins().sshr(a, b),
             LongOp::Mul => self.b.ins().imul(a, b),
+            LongOp::AddDoubles | LongOp::MulDoubles => {
+                let (a, b) = (self.b.ins().bitcast(F64, same_bits(), a), self.b.ins().bitcast(F64, same_bits(), b));
+                let result = if matches!(op, LongOp::AddDoubles) { self.b.ins().fadd(a, b) } else { self.b.ins().fmul(a, b) };
+                self.b.ins().bitcast(I64, same_bits(), result)
+            }
         }
     }
 
@@ -440,6 +445,12 @@ impl Emit for Writer<'_> {
     fn long_pick(&mut self, when: Value, a: Value, b: Value) -> Value { self.b.ins().select(when, a, b) }
     fn low(&mut self, of: Value) -> Value { self.b.ins().ireduce(I32, of) }
     fn widen(&mut self, value: Value, signed: bool) -> Value { if signed { self.b.ins().sextend(I64, value) } else { self.b.ins().uextend(I64, value) } }
+
+    fn float_to_double(&mut self, word: Value) -> Value {
+        let float = self.b.ins().bitcast(F32, same_bits(), word);
+        let double = self.b.ins().fpromote(F64, float);
+        self.b.ins().bitcast(I64, same_bits(), double)
+    }
 
     fn vec(&mut self, lanes: [u32; 4]) -> Value {
         let mut bytes = [0u8; 16];

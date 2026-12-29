@@ -53,6 +53,9 @@ pub enum LongOp {
     Shr,
     Sar,
     Mul,
+    /// Of the bits of two doubles; only where the result is exact, since the processor's rounding is whatever it is.
+    AddDoubles,
+    MulDoubles,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -157,6 +160,8 @@ pub trait Emit {
     fn long_pick(&mut self, when: Self::Int, a: Self::Long, b: Self::Long) -> Self::Long;
     fn low(&mut self, of: Self::Long) -> Self::Int;
     fn widen(&mut self, value: Self::Int, signed: bool) -> Self::Long;
+    /// The bits of the double that the float with these bits is; of a denormal, infinity or NaN, any.
+    fn float_to_double(&mut self, word: Self::Int) -> Self::Long;
 
     fn vec(&mut self, lanes: [u32; 4]) -> Self::Vec;
     fn splat(&mut self, value: Self::Int) -> Self::Vec;

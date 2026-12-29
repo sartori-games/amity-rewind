@@ -575,7 +575,12 @@ impl Emit for Writer {
     fn long(&mut self, value: u64) -> Long { Long::Known(value) }
 
     fn long_op(&mut self, op: LongOp, a: Long, b: Long) -> Long {
-        self.push_long(a).push_long(b);
+        if matches!(op, LongOp::AddDoubles | LongOp::MulDoubles) {
+            self.push_long(a).op().f64_reinterpret_i64();
+            self.push_long(b).op().f64_reinterpret_i64();
+        } else {
+            self.push_long(a).push_long(b);
+        }
         match op {
             LongOp::Add => self.op().i64_add(),
             LongOp::Sub => self.op().i64_sub(),
@@ -586,6 +591,8 @@ impl Emit for Writer {
             LongOp::Shr => self.op().i64_shr_u(),
             LongOp::Sar => self.op().i64_shr_s(),
             LongOp::Mul => self.op().i64_mul(),
+            LongOp::AddDoubles => self.op().f64_add().i64_reinterpret_f64(),
+            LongOp::MulDoubles => self.op().f64_mul().i64_reinterpret_f64(),
         };
         self.keep_long()
     }
@@ -620,6 +627,11 @@ impl Emit for Writer {
         } else {
             self.op().i64_extend_i32_u();
         }
+        self.keep_long()
+    }
+
+    fn float_to_double(&mut self, word: Int) -> Long {
+        self.push_int(word).op().f32_reinterpret_i32().f64_promote_f32().i64_reinterpret_f64();
         self.keep_long()
     }
 

@@ -149,6 +149,8 @@ impl Emit for Direct {
             LongOp::Shr => a.wrapping_shr(b as u32),
             LongOp::Sar => (a as i64).wrapping_shr(b as u32) as u64,
             LongOp::Mul => a.wrapping_mul(b),
+            LongOp::AddDoubles => (f64::from_bits(a) + f64::from_bits(b)).to_bits(),
+            LongOp::MulDoubles => (f64::from_bits(a) * f64::from_bits(b)).to_bits(),
         }
     }
     fn long_test(&mut self, test: LongTest, a: u64, b: u64) -> u32 {
@@ -165,6 +167,7 @@ impl Emit for Direct {
     fn long_pick(&mut self, when: u32, a: u64, b: u64) -> u64 { if when != 0 { a } else { b } }
     fn low(&mut self, of: u64) -> u32 { of as u32 }
     fn widen(&mut self, value: u32, signed: bool) -> u64 { if signed { i64::from(value as i32) as u64 } else { value.into() } }
+    fn float_to_double(&mut self, word: u32) -> u64 { f64::from(f32::from_bits(word)).to_bits() }
     fn vec(&mut self, lanes: [u32; 4]) -> [u32; 4] { lanes }
     fn splat(&mut self, value: u32) -> [u32; 4] { [value; 4] }
     fn lane(&mut self, from: [u32; 4], lane: u8) -> u32 { from[lane as usize] }

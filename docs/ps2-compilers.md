@@ -59,8 +59,11 @@ executable memory), and what lets the two take turns within one program.
 - **A loop that only waits** for an event is told by its instructions, once, when it is written; the core then compares its
   registers round by round.
 - Only what runs often is written: a place is interpreted 200 times first.
-- Left to the interpreter: exceptions, events, the instructions that change how memory looks, and the first runs. Most of
-  the FPU's arithmetic and of the 128-bit instructions are calls to the interpreter's functions.
+- **The FPU's sums, products and comparisons** are done in doubles, where they are exact whatever the processor's
+  rounding, and cut to a float as the console cuts them: the same to the bit as `ps2float.c`, which still does zeros, the
+  greatest exponent, results out of range and the products the console's multiplier gets wrong.
+- Left to the interpreter: exceptions, events, the instructions that change how memory looks, and the first runs. The
+  FPU's divisions and roots and most of the 128-bit instructions are calls to its functions.
 
 ## Checking it
 
