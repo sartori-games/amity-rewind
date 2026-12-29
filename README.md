@@ -120,6 +120,15 @@ bookkeeping out of the saved state, so states stay byte for byte those of v0.2.0
 homebrew programs identical to it for 3600 frames (RAM every frame, the whole state at the end), and 2
 v0.2.0 desktops with 2 patched browsers at 60±20 ms and 3 % loss, no desync.
 
+Then (2026-12-28, i9-14900K, Jackie Chan Stuntmaster, 4 players) `0005` runs the commonest instructions in the
+interpreter's loop instead of through its tables, and a match hashes only the states its peers compare: a browser's frame
+went from 6.0 to 4.7 ms. A machine that still can't replay in time reads its peers' packets every second or third frame
+and corrects several guesses at once (`steps_to_hold` in `host/src/netplay.rs`). Two browsers against two desktops, every
+pad mashed 20 times a second at 60±20 ms and 3 % loss: from 48 to 56 fps, as the desktops; both on one core, from 36 to 51.
+The whole state stayed the same for 7200 frames of the game and 900 of each program of
+[ps1-tests](https://github.com/JaCzekanski/ps1-tests), which also showed a Windows and a browser disagreeing on a copy
+within the video memory that overlaps itself: `0006`. Run them after any change to the core; `trace` takes each as a disc.
+
 ## The PS2 determinism lab
 
 Every PS2 in a match must compute the same machine. Computers of one instruction set do on the recompilers: 200 frames

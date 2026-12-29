@@ -22,12 +22,13 @@ root="$(cd "$(dirname "$0")/.." && pwd)"
 console="${1:?usage: build-web.sh <console> [out-dir]}"
 out="${2:-$root/dist/web-$console}"
 # threaded: the console's extra link flags; cargo_args and rustflags how rust-std is built for them. PS1 leaves
-# them empty, so they expand as ${a[@]+"${a[@]}"}: macOS's bash 3.2 calls an empty array unbound under `set -u`.
+# the first two empty, so they expand as ${a[@]+"${a[@]}"}: macOS's bash 3.2 calls an empty array unbound under `set -u`.
 threaded=()
 module=rewind-host.js
 toolchain=()
 cargo_args=()
-rustflags=()
+# Every browser that can open the window has them (Safari since 16.4), and states are hashed with them.
+rustflags=(-C target-feature=+simd128)
 case "$console" in
   ps1) ;;
   ps2)
@@ -39,7 +40,7 @@ case "$console" in
     module=rewind_host.js
     toolchain=(+nightly)
     cargo_args=(-Z build-std=std,panic_unwind)
-    rustflags=(-C target-feature=+atomics,+bulk-memory,+mutable-globals)
+    rustflags+=(-C target-feature=+atomics,+bulk-memory,+mutable-globals)
     ;;
   *) echo "unknown console $console" >&2; exit 1 ;;
 esac

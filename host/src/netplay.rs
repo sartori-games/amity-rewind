@@ -9,7 +9,7 @@
 use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::rc::Rc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use ggrs::{
     DesyncDetection, GgrsError, GgrsEvent, GgrsRequest, Message, NonBlockingSocket, P2PSession, PlayerType,
@@ -38,6 +38,11 @@ impl ggrs::Config for RewindConfig {
 /// Frames a peer may run ahead of the last confirmed input. Replaying 8 frames costs about
 /// 9 ms on a PS1 (1.07 ms a frame, measured by `bench`), which still fits one 16.7 ms frame.
 const MAX_PREDICTION_FRAMES: usize = 8;
+/// A step that takes this much of a frame leaves the machine no time for the rest of it (the picture, the sound).
+const STEP_BUDGET: f64 = 0.8;
+/// Steps a slow machine may leave its peers' packets unread for: their pads then correct its guesses at most two frames
+/// later than they could, well inside `MAX_PREDICTION_FRAMES`.
+const HOLD_MAX_STEPS: u32 = 2;
 /// Peers compare state checksums this often (frames): twice a second at 60 fps.
 const DESYNC_CHECK_INTERVAL_FRAMES: u32 = 30;
 /// Silence after which a peer is dropped and its port goes idle.
@@ -74,6 +79,8 @@ pub struct Relay {
     peers: Vec<Seat>,
     pub outgoing: Vec<(Seat, Vec<u8>)>,
     incoming: Vec<(Seat, Message)>,
+    /// Steps for which GGRS isn't given what arrived (`steps_to_hold`).
+    held: u32,
     /// Peers' RAM hashes not yet compared with ours, newest last.
     ram_checks: VecDeque<RamCheck>,
 }
@@ -145,8 +152,20 @@ impl NonBlockingSocket<Seat> for RelaySocket {
     }
 
     fn receive_all_messages(&mut self) -> Vec<(Seat, Message)> {
-        std::mem::take(&mut self.0.borrow_mut().incoming)
+        let mut relay = self.0.borrow_mut();
+        if relay.held > 0 {
+            return Vec::new();
+        }
+        std::mem::take(&mut relay.incoming)
     }
+}
+
+/// How many steps to let the peers' packets wait after one that took `took` of a `frame`. A step replays every frame since
+/// the first wrong guess, and in a match of four one is wrong almost every frame: a machine too slow to replay five
+/// frames sixty times a second can still replay seven, twenty times.
+fn steps_to_hold(took: Duration, frame: Duration) -> u32 {
+    let budgets = took.as_secs_f64() / (frame.as_secs_f64() * STEP_BUDGET);
+    (budgets as u32).min(HOLD_MAX_STEPS)
 }
 
 /// The places kept for rollback, one buffer per frame GGRS may still load, reused forever:
@@ -225,6 +244,8 @@ pub struct Netplay {
     pads: Vec<Pad>,
     pub rollback_frames_last: usize,
     netcode: Netcode,
+    /// How long a frame lasts.
+    frame_time: Duration,
     /// Frames run so far; in lockstep every one is final.
     frame: i32,
     /// This machine's RAM hashes in lockstep, newest last.
@@ -244,6 +265,7 @@ impl Netplay {
             peers: roster.peers()?,
             outgoing: Vec::new(),
             incoming: Vec::new(),
+            held: 0,
             ram_checks: VecDeque::new(),
         }));
         let (max_prediction, desync_detection) = match roster.netcode {
@@ -272,6 +294,7 @@ impl Netplay {
             pads: Vec::with_capacity(roster.players),
             rollback_frames_last: 0,
             netcode: roster.netcode,
+            frame_time: Duration::from_secs_f64(1.0 / roster.fps as f64),
             frame: 0,
             ram_checks: VecDeque::with_capacity(RAM_CHECKS_KEPT),
         })
@@ -337,8 +360,23 @@ impl Netplay {
     }
 
     /// Advances one frame of real time: hands GGRS this machine's pads, then saves, loads and
-    /// replays as it asks. Only the newest frame is drawn and heard.
+    /// replays as it asks. Only the newest frame is drawn and heard. A machine this takes too long on reads its peers'
+    /// packets less often from then on, and so corrects several guesses at once.
     pub fn advance(&mut self, core: &mut Core, local_pads: &[Pad]) -> Result<(), Stall> {
+        let started = Instant::now();
+        let advanced = self.step(core, local_pads);
+        let mut relay = self.relay.borrow_mut();
+        relay.held = match advanced {
+            // It waits for a pad that may be here already.
+            Err(_) => 0,
+            Ok(()) if relay.held > 0 => relay.held - 1,
+            Ok(()) if self.netcode == Netcode::Rollback => steps_to_hold(started.elapsed(), self.frame_time),
+            Ok(()) => 0,
+        };
+        advanced
+    }
+
+    fn step(&mut self, core: &mut Core, local_pads: &[Pad]) -> Result<(), Stall> {
         if self.session.current_state() != SessionState::Running {
             return Err(Stall::Synchronizing);
         }
@@ -364,7 +402,9 @@ impl Netplay {
                 GgrsRequest::SaveGameState { cell, frame } => {
                     let saved = self.states.slot(frame);
                     saved.keep(core).expect("the core saves its state");
-                    cell.save(frame, Some(frame), Some(state_checksum(&saved.state)));
+                    // Peers compare only these frames, and hashing 4 MB takes about as long as saving them.
+                    let compared = frame % DESYNC_CHECK_INTERVAL_FRAMES as i32 == 0;
+                    cell.save(frame, Some(frame), compared.then(|| state_checksum(&saved.state)));
                 }
                 GgrsRequest::LoadGameState { cell, frame } => {
                     let loaded = cell.load().expect("GGRS loads only frames it saved");
@@ -482,6 +522,31 @@ mod tests {
         for heard in &heard {
             assert_eq!(heard.last(), Some(&vec![held(0), held(1), held(2)]));
         }
+    }
+
+    #[test]
+    fn only_a_machine_that_cannot_keep_up_lets_packets_wait() {
+        let frame = Duration::from_millis(16);
+        let held = [4, 12, 13, 26, 200].map(|ms| steps_to_hold(Duration::from_millis(ms), frame));
+        assert_eq!(held, [0, 0, 1, 2, HOLD_MAX_STEPS]);
+    }
+
+    /// Packets held back reach the session later, none of them lost.
+    #[test]
+    fn packets_wait_while_held() {
+        let net = lockstep(0);
+        let mut socket = RelaySocket(net.relay.clone());
+        let mut peer = lockstep(1);
+        peer.poll();
+        let sent = std::mem::take(&mut peer.relay.borrow_mut().outgoing);
+        assert!(!sent.is_empty());
+        net.relay.borrow_mut().held = 1;
+        for (_, bytes) in &sent {
+            net.relay.borrow_mut().receive(1, bytes);
+        }
+        assert!(socket.receive_all_messages().is_empty());
+        net.relay.borrow_mut().held = 0;
+        assert_eq!(socket.receive_all_messages().len(), sent.len());
     }
 
     fn ram_check(match_id: u32, frame: i32, hash: u128) -> Vec<u8> {
