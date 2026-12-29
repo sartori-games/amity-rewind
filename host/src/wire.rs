@@ -118,6 +118,8 @@ pub enum Event<'a> {
     Error { id: Option<u32>, message: String },
     Peer { seat: Seat, status: &'static str },
     Desync { frame: i32 },
+    /// How the motors of one of this computer's pads run from now on, by the window's number for the pad.
+    Rumble { pad: usize, strong: u8, weak: u8 },
     #[serde(rename_all = "camelCase")]
     Stats { fps: f64, rollback_frames: usize, stalled_frames: u32 },
     /// A slot or card command done; `id` is the command's, none for protocol 1's.

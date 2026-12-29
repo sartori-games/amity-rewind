@@ -15,6 +15,13 @@ pub struct Pad {
     pub right_y: i8,
 }
 
+/// How hard a pad's two motors run, 0 still to 255: the DualShock's large, heavy one and its small, buzzing one.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Motors {
+    pub strong: u8,
+    pub weak: u8,
+}
+
 /// The wire size of a `Pad` in the game window's input message.
 pub const PAD_BYTES: usize = 6;
 

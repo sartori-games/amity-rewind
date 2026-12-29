@@ -18,7 +18,7 @@ use libloading::Library;
 #[cfg(not(target_os = "emscripten"))]
 use crate::gpu;
 use crate::libretro as lr;
-use crate::pad::Pad;
+use crate::pad::{Motors, Pad};
 
 /// Controller ports the frontend exposes: the four slots of two multitaps.
 pub const MAX_PORTS: usize = 8;
@@ -68,6 +68,8 @@ struct Frontend {
     pixel_format: PixelFormat,
     av_enable: i32,
     pads: [Pad; MAX_PORTS],
+    /// What the game has each port's motors do.
+    motors: [Motors; MAX_PORTS],
     picture: Picture,
     /// The GPU context the core asked for while loading its game, and how it wants its device made.
     #[cfg(not(target_os = "emscripten"))]
@@ -320,6 +322,7 @@ impl Core {
                 pixel_format: PixelFormat::Rgb1555,
                 av_enable: lr::AV_ENABLE_VIDEO | lr::AV_ENABLE_AUDIO,
                 pads: [Pad::default(); MAX_PORTS],
+                motors: [Motors::default(); MAX_PORTS],
                 picture: Picture { width: 0, height: 0, format: PixelFormat::Rgb1555, pixels: Vec::new(), serial: 0 },
                 #[cfg(not(target_os = "emscripten"))]
                 context: None,
@@ -378,6 +381,11 @@ impl Core {
             f.pads = [Pad::default(); MAX_PORTS];
             f.pads[..pads.len()].copy_from_slice(pads);
         });
+    }
+
+    /// How each port's motors run after the last frame.
+    pub fn motors(&self) -> [Motors; MAX_PORTS] {
+        with_frontend(|f| f.motors)
     }
 
     /// Emulates one frame, heard only when `heard`: not one replayed in a rollback, whose sound has played already. The
@@ -452,6 +460,8 @@ impl Core {
     }
 
     pub fn load_state(&mut self, state: &[u8]) -> Result<(), CoreError> {
+        // A core that remembers how they ran says so while it loads.
+        with_frontend(|f| f.motors = [Motors::default(); MAX_PORTS]);
         // SAFETY: the core only reads `state.len()` bytes.
         if unsafe { (self.api.unserialize)(state.as_ptr().cast(), state.len()) } {
             Ok(())
@@ -650,6 +660,10 @@ unsafe extern "C" fn environment(cmd: c_uint, data: *mut c_void) -> bool {
             unsafe { *data.cast::<*const c_void>() = gpu.interface() };
             true
         }
+        lr::ENV_GET_RUMBLE_INTERFACE => {
+            unsafe { *data.cast::<lr::RumbleInterface>() = lr::RumbleInterface { set_rumble_state: Some(set_rumble_state) } };
+            true
+        }
         lr::ENV_GET_AUDIO_VIDEO_ENABLE => {
             if !data.is_null() {
                 unsafe { *data.cast::<i32>() = f.av_enable };
@@ -765,6 +779,20 @@ unsafe extern "C" fn audio_sample_batch(data: *const i16, frames: usize) -> usiz
 }
 
 unsafe extern "C" fn input_poll() {}
+
+unsafe extern "C" fn set_rumble_state(port: c_uint, effect: c_uint, strength: u16) -> bool {
+    on_core_thread(|f| {
+        let Some(motors) = f.motors.get_mut(port as usize) else { return false };
+        let [strength, _] = strength.to_be_bytes();
+        match effect {
+            lr::RUMBLE_STRONG => motors.strong = strength,
+            lr::RUMBLE_WEAK => motors.weak = strength,
+            _ => return false,
+        }
+        true
+    })
+    .unwrap_or(false)
+}
 
 unsafe extern "C" fn input_state(port: c_uint, device: c_uint, index: c_uint, id: c_uint) -> i16 {
     on_core_thread(|f| {

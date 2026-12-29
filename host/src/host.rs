@@ -16,7 +16,7 @@ use crate::history::History;
 use crate::machine::{Boot, Machine};
 use crate::media;
 use crate::netplay::{NetEvent, Netplay, Roster, Seat, Stall};
-use crate::pad::Pad;
+use crate::pad::{Motors, Pad};
 use crate::savefile;
 use crate::store;
 use crate::settings::{self, Selection};
@@ -85,6 +85,8 @@ struct Session {
     pending_state: Option<wire::MachineState>,
     /// The shape the window last heard; none before the first picture.
     aspect: Option<f32>,
+    /// What the window last heard of each of its pads' motors.
+    motors: [Motors; MAX_PORTS],
     /// The disc's identity the card and slots are named for; none for a guest.
     disc_id: Option<String>,
     /// Offline only, like everything below.
@@ -450,6 +452,7 @@ impl<O: Outbox> Host<O> {
             card_written,
             pending_state: None,
             aspect: None,
+            motors: [Motors::default(); MAX_PORTS],
             disc_id: card,
             speed: Speed::NORMAL,
             ahead: RunAhead::by(settings::run_ahead(self.console, kind, settings)),
@@ -581,9 +584,30 @@ impl<O: Outbox> Host<O> {
             self.send_event(&message);
         }
         if ran {
+            self.tell_motors();
             self.present();
         }
         ran
+    }
+
+    /// Tells the window of each of its pads whose motors the last frame changed. Time running backwards shakes nothing.
+    fn tell_motors(&mut self) {
+        let Some(session) = &mut self.session else { return };
+        let ports = if session.rewinding { [Motors::default(); MAX_PORTS] } else { session.machine.core.motors() };
+        let mut changed = Vec::new();
+        for (pad, heard) in session.motors.iter_mut().enumerate() {
+            let port = match &session.mode {
+                Some(Mode::Online(net)) => net.local().get(pad).map(|seat| usize::from(*seat)),
+                _ => Some(pad),
+            };
+            let motors = port.map_or(Motors::default(), |port| ports[port]);
+            if std::mem::replace(heard, motors) != motors {
+                changed.push(Event::Rumble { pad, strong: motors.strong, weak: motors.weak });
+            }
+        }
+        for event in &changed {
+            self.send_event(event);
+        }
     }
 
     fn present(&mut self) {

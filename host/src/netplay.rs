@@ -359,6 +359,11 @@ impl Netplay {
         self.relay.borrow_mut().send_ram_check(self.frame, hash);
     }
 
+    /// The ports of this computer's pads, in the order the window numbers them.
+    pub fn local(&self) -> &[Seat] {
+        &self.local
+    }
+
     /// Advances one frame of real time: hands GGRS this machine's pads, then saves, loads and
     /// replays as it asks. Only the newest frame is drawn and heard. A machine this takes too long on reads its peers'
     /// packets less often from then on, and so corrects several guesses at once.

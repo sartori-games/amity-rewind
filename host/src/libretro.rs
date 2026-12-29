@@ -11,6 +11,7 @@ pub const ENV_SET_PIXEL_FORMAT: c_uint = 10;
 pub const ENV_SET_HW_RENDER: c_uint = 14;
 pub const ENV_GET_VARIABLE: c_uint = 15;
 pub const ENV_GET_VARIABLE_UPDATE: c_uint = 17;
+pub const ENV_GET_RUMBLE_INTERFACE: c_uint = 23;
 pub const ENV_GET_SAVE_DIRECTORY: c_uint = 31;
 pub const ENV_SET_GEOMETRY: c_uint = 37;
 pub const ENV_GET_CORE_OPTIONS_VERSION: c_uint = 52;
@@ -45,6 +46,9 @@ pub const DEVICE_ANALOG: c_uint = 5;
 pub const DEVICE_DUALSHOCK: c_uint = ((1 + 1) << 8) | DEVICE_ANALOG;
 
 pub const DEVICE_ID_JOYPAD_MASK: c_uint = 256;
+/// `retro_rumble_effect`: a DualShock's two motors.
+pub const RUMBLE_STRONG: c_uint = 0;
+pub const RUMBLE_WEAK: c_uint = 1;
 pub const DEVICE_INDEX_ANALOG_LEFT: c_uint = 0;
 pub const DEVICE_INDEX_ANALOG_RIGHT: c_uint = 1;
 
@@ -87,6 +91,14 @@ pub struct SystemTiming {
 pub struct SystemAvInfo {
     pub geometry: GameGeometry,
     pub timing: SystemTiming,
+}
+
+pub type SetRumbleStateFn = unsafe extern "C" fn(port: c_uint, effect: c_uint, strength: u16) -> bool;
+
+/// `retro_rumble_interface`, filled in for the core.
+#[repr(C)]
+pub struct RumbleInterface {
+    pub set_rumble_state: Option<SetRumbleStateFn>,
 }
 
 pub type HwContextFn = unsafe extern "C" fn();
