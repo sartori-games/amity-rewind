@@ -717,6 +717,10 @@ unsafe extern "C" fn environment(cmd: c_uint, data: *mut c_void) -> bool {
 
 /// The commands answered from the fixed settings, on any thread; None for every other command.
 unsafe fn shared_setting(cmd: c_uint, data: *mut c_void) -> Option<bool> {
+    if cmd == lr::ENV_VU_COMPILER {
+        // SAFETY: the core passes its `VuCompiler`.
+        return Some(unsafe { crate::vu::offer(data) });
+    }
     if cmd == lr::ENV_GET_VARIABLE_UPDATE {
         // Taken only when there is a change: the core asks every frame, and its threads read the options meanwhile.
         let changed = SETTINGS.read().ok()?.as_ref()?.changed && std::mem::take(&mut SETTINGS.write().ok()?.as_mut()?.changed);

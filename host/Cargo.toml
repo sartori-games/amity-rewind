@@ -5,6 +5,10 @@ edition = "2024"
 license = "GPL-2.0-or-later"
 description = "Runs one emulated console for an Amity game window, with rollback netplay."
 
+[features]
+# Runs the compiled vector units beside the interpreter and stops where they differ (src/vu/check.rs).
+vu-check = []
+
 [dependencies]
 bincode = "1"
 ggrs = "0.13.0"
@@ -19,10 +23,20 @@ xxhash-rust = { version = "0.8.21", features = ["xxh3"] }
 # The web build links the core in and leaves sound and transport to the browser (src/web.rs).
 [target.'cfg(not(target_os = "emscripten"))'.dependencies]
 ash = "0.38.0"
+# The PS2's vector units, compiled (src/vu).
+cranelift-codegen = "0.139.1"
+cranelift-frontend = "0.139.1"
+cranelift-jit = "0.139.1"
+cranelift-module = "0.139.1"
+cranelift-native = "0.139.1"
 cpal = "0.18.2"
 libloading = "0.9.1"
 ringbuf = "0.6.0"
 tungstenite = "0.30.0"
+
+[target.'cfg(target_os = "emscripten")'.dependencies]
+# The PS2's vector units, compiled (src/vu).
+wasm-encoder = "0.264.0"
 
 # GGRS 0.13.0 as published, except that emscripten counts as a platform with `std` time: upstream
 # takes every wasm32 for wasm-bindgen's, which the web build (emscripten) doesn't link. vendor/ggrs/REWIND.md.

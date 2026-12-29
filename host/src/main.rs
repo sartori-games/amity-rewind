@@ -38,6 +38,7 @@ mod store;
 #[cfg(not(target_os = "emscripten"))]
 mod stretch;
 mod trace;
+mod vu;
 #[cfg(target_os = "emscripten")]
 mod web;
 mod wire;

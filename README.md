@@ -31,9 +31,10 @@ leaves the machine.
     match's host picks, and to run every processor on its interpreter when a match needs it: LRPS2's
     arm64 and x86-64 recompilers compute different machines, its interpreters the same one. So there are three
     kinds of machine (`consoles.rs` `Kind`):
-    - `portable`, the interpreters: any computers in one match;
+    - `portable`, the interpreters, and a compiler of our own for the vector units that computes what theirs does
+      (`docs/ps2-vector-units.md`): any computers in one match;
     - `native`, the recompilers: a match between computers of one instruction set (the `cpu` of the helper's `hello`),
-      7 to 12 times as fast. A running console moves between these two with the state a match starts from (`play { kind }`);
+      several times as fast. A running console moves between these two with the state a match starts from (`play { kind }`);
     - `solo`: nobody has to compute it, so it adds a thread for VU1 and the GPU's renderer, and the helper refuses to take
       it online.
 - **The helper runs as the game in front** (`host/src/priority.rs`): the desktop starts it without a
@@ -163,8 +164,10 @@ every N frames (PPM), to see where the scripted pads took the game. A lab build 
   it ends, to name the first program two engines disagree on;
 - `REWIND_PS2_VU1PC`: every 1024th VU1 instruction pair's address and words.
 
-A recompiler joins the portable machine once a patch makes `parity.sh` report it identical to the
-interpreter on both architectures over long sessions of real games.
+A recompiler joins the portable machine once `parity.sh` reports it identical to the interpreter on every architecture
+over long sessions of real games. The vector units' (`docs/ps2-vector-units.md`) took GTA LCS's heaviest scene from 106 to
+12 ms a frame on an i9-14900K, and to 30 in a browser's build, where the console takes 16.7. Windows, Linux and the
+browser's build agreed on 1800 frames of the game around it; on arm64 only the compiler's own tests ran yet.
 
 ## License
 
