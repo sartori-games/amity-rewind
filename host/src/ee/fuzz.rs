@@ -111,7 +111,7 @@ pub unsafe fn fuzz(offer: &Offer, core: &Core, rounds: u32) -> ! {
         unsafe { (*offer.regs).pc = CODE_AT };
         // SAFETY: as above.
         let now = unsafe { State::of(offer) };
-        let differs: Vec<_> = expected.words().into_iter().zip(now.words()).filter(|(then, now)| then.1 != now.1).collect();
+        let differs: Vec<_> = expected.words().zip(now.words()).filter(|(then, now)| then.1 != now.1).collect();
         if !differs.is_empty() {
             eprintln!("EE {word:08x} {:?}, round {seed}: {differs:x?}", decode(word));
             std::process::exit(1);

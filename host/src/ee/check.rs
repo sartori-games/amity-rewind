@@ -1,6 +1,8 @@
 //! Checks each block the compiler runs against the core's interpreter, on the program being played (the `vu-check`
 //! feature): the interpreter goes first and is undone, then the code runs, and what they leave has to be the same.
 
+use std::mem::offset_of;
+
 use super::abi::{EeRegs, FpuRegs, Offer};
 use super::decode::{Op, Word};
 use super::plan::{Plan, Step};
@@ -10,6 +12,7 @@ use crate::vu::abi::{VI_VPU_STAT, VuRegs};
 /// An event so far ahead that neither runs into it.
 const NEVER: u64 = 1 << 62;
 const LINE_BYTES: usize = 16;
+const VI_BYTES: usize = 16;
 
 /// What a block may change but memory.
 pub(super) struct State {
@@ -35,26 +38,36 @@ impl State {
         unsafe {
             offer.regs.copy_from(&raw const self.regs, 1);
             offer.fpu.copy_from(&raw const self.fpu, 1);
-            offer.vu0.copy_from(&raw const self.vu0, 1);
+            // But for the units' status, which VU1's thread writes too: an old one would have VU1 run for ever.
+            let (whole, status) = (size_of::<VuRegs>(), offset_of!(VuRegs, vi) + VI_VPU_STAT * VI_BYTES);
+            let (from, to) = ((&raw const self.vu0).cast::<u8>(), offer.vu0.cast::<u8>());
+            for part in [0..status, status + VI_BYTES..whole] {
+                to.add(part.start).copy_from(from.add(part.start), part.len());
+            }
             *offer.block_cycles = self.block_cycles;
             *offer.last_branch_to = self.last_branch_to;
         }
     }
 
     /// By name, what a program can tell apart.
-    pub fn words(&self) -> Vec<(String, u64)> {
+    pub fn words(&self) -> impl Iterator<Item = (Name, u64)> + '_ {
         let r = &self.regs;
-        let mut all = Vec::new();
         let quads = r.gpr.iter().chain([&r.hi, &r.lo]).chain(&self.vu0.vf).enumerate();
-        all.extend(quads.flat_map(|(i, q)| q.iter().enumerate().map(move |(lane, w)| (format!("quad {i}.{lane}"), u64::from(*w)))));
-        let words = r.cp0.iter().chain(&self.fpu.fpr).chain(&self.fpu.control).enumerate();
-        all.extend(words.map(|(i, w)| (format!("word {i}"), u64::from(*w))));
-        all.extend(self.vu0.vi.iter().enumerate().map(|(i, vi)| (format!("vi {i}"), u64::from(vi[0]))));
+        let quads = quads.flat_map(|(i, quad)| quad.iter().enumerate().map(move |(lane, w)| (Name("quad", i, lane), u64::from(*w))));
+        let words = r.cp0.iter().chain(&self.fpu.fpr).chain(&self.fpu.control).enumerate().map(|(i, w)| (Name("word", i, 0), u64::from(*w)));
+        let integers = self.vu0.vi.iter().enumerate().filter(|(i, _)| *i != VI_VPU_STAT).map(|(i, vi)| (Name("vi", i, 0), u64::from(vi[0])));
         let named = [("sa", r.shift_amount), ("pc", r.pc), ("acc", self.fpu.acc), ("block cycles", self.block_cycles), ("last branch", self.last_branch_to)];
-        all.extend(named.map(|(name, w)| (name.into(), w.into())));
-        all.push(("cycle".into(), r.cycle));
-        all
+        let named = named.into_iter().map(|(name, w)| (Name(name, 0, 0), u64::from(w)));
+        quads.chain(words).chain(integers).chain(named).chain([(Name("cycle", 0, 0), r.cycle)])
     }
+}
+
+/// What a word is, its number among those, and its lane.
+#[derive(Clone, Copy)]
+pub(super) struct Name(&'static str, usize, usize);
+
+impl std::fmt::Debug for Name {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result { write!(f, "{} {}.{}", self.0, self.1, self.2) }
 }
 
 type Line = [u8; LINE_BYTES];
@@ -131,6 +144,15 @@ pub unsafe fn expect(offer: &Offer, pages: *const usize, plan: &Plan) -> Option<
 }
 
 impl Expected {
+    /// For code that left before doing anything: the next event is where it was.
+    ///
+    /// # Safety
+    /// As `expect`.
+    pub unsafe fn forgo(&self, offer: &Offer) {
+        // SAFETY: the caller's.
+        unsafe { (*offer.regs).next_event = self.before.regs.next_event };
+    }
+
     /// Stops the program where the code left something else.
     ///
     /// # Safety
@@ -138,9 +160,9 @@ impl Expected {
     pub unsafe fn check(&self, offer: &Offer, plan: &Plan) {
         // SAFETY: the caller's.
         let (now, lines) = unsafe { (State::of(offer), self.lines.iter().map(|(at, _)| **at).collect::<Vec<Line>>()) };
-        let differs: Vec<String> = (self.after.words().iter().zip(now.words()).zip(self.before.words()))
+        let differs: Vec<String> = (self.after.words().zip(now.words()).zip(self.before.words()))
             .filter(|((then, now), _)| then.1 != now.1)
-            .map(|((then, now), before)| format!("{}: {:x} from {:x}, not {:x}", now.0, now.1, before.1, then.1))
+            .map(|((then, now), before)| format!("{:?}: {:x} from {:x}, not {:x}", now.0, now.1, before.1, then.1))
             .collect();
         let same_memory = lines.iter().zip(&self.lines).all(|(now, (_, then))| now == then);
         if !differs.is_empty() || !same_memory {
@@ -151,6 +173,6 @@ impl Expected {
             std::process::exit(1);
         }
         // SAFETY: the caller's.
-        unsafe { (*offer.regs).next_event = self.before.regs.next_event };
+        unsafe { self.forgo(offer) };
     }
 }

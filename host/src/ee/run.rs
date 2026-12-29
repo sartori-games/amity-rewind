@@ -178,11 +178,9 @@ impl Compiler {
                 unsafe { (*regs).pc = pc };
             }
             #[cfg(feature = "vu-check")]
-            if way != Way::Changed
-                && let Some(expected) = expected
-            {
+            if let Some(expected) = expected {
                 // SAFETY: as above.
-                unsafe { expected.check(offer, &plan) };
+                unsafe { if way == Way::Changed { expected.forgo(offer) } else { expected.check(offer, &plan) } };
                 // SAFETY: as above.
                 if unsafe { (*regs).cycle >= (*regs).next_event } {
                     return abi::TEST_EVENTS;
