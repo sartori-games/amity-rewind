@@ -589,6 +589,13 @@ impl<T: Config> P2PSession<T> {
         std::thread::yield_now();
     }
 
+    /// Rewind's: the newest frame whose input from `handle` is here (`NULL_FRAME` before the first), none once it is
+    /// disconnected.
+    pub fn last_received_frame(&self, handle: PlayerHandle) -> Option<Frame> {
+        let status = &self.local_connect_status[handle];
+        (!status.disconnected).then_some(status.last_frame)
+    }
+
     /// Returns the current frame of a session.
     pub fn current_frame(&self) -> Frame {
         self.sync_layer.current_frame()

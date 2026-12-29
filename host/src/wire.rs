@@ -15,15 +15,16 @@ use crate::settings::Selection;
 
 /// Bumped when either side's messages change shape. 2 added speed, rewind and slot files; every message of 1 still
 /// means what it did, so a window that knows 2 also drives a host of 1, without those. 3 added the player's settings,
-/// the sound's volume and delay, several seats on one machine, kinds of machine, pictures from a GPU (`pixel_format_byte` 3) and the shape they are shown at.
+/// the sound's volume and delay, several seats on one machine, kinds of machine, pictures from a GPU (`pixel_format_byte` 3) and the shape they are shown at,
+/// whom a match waits for (`stats`) and the sound for the window to pass on.
 pub const PROTOCOL_VERSION: u32 = 3;
 
 pub const TAG_PAD: u8 = 1;
 pub const TAG_NET: u8 = 2;
 pub const TAG_STATE: u8 = 3;
 pub const TAG_PICTURE: u8 = 4;
-/// Sound, host to window, for the browser's build only: the desktop's helper plays its own (`audio.rs`).
-#[cfg(any(target_os = "emscripten", test))]
+/// Sound, host to window: always from the browser's build, from the desktop's helper, which plays its own (`audio.rs`),
+/// while the window asks (`share-sound`).
 pub const TAG_SOUND: u8 = 5;
 /// A whole file: window to host, the one an `import-*` command takes next; host to window, `[id u32][bytes]`
 /// answering an `export-*`.
@@ -86,6 +87,9 @@ pub enum Command {
     Cheats { id: u32, codes: Vec<String> },
     /// The window no longer has the last picture: it goes out again, though nothing in it changed.
     Redraw,
+    /// While `on`, the console's sound goes to the window too (`TAG_SOUND`), for it to send on: the desktop's helper
+    /// otherwise only plays it. The browser's build always sends it.
+    ShareSound { on: bool },
     Stop,
 }
 
@@ -106,6 +110,14 @@ pub struct SlotInfo {
     pub saved_at: u64,
 }
 
+/// How long this machine's frames were held for another's pads since the last `stats`.
+#[derive(Debug, Serialize)]
+pub struct Waited {
+    /// The other machine's address: its lowest seat.
+    pub seat: Seat,
+    pub ms: u32,
+}
+
 #[derive(Debug, Serialize)]
 #[serde(tag = "type", rename_all = "kebab-case")]
 pub enum Event<'a> {
@@ -123,7 +135,7 @@ pub enum Event<'a> {
     /// How the motors of one of this computer's pads run from now on, by the window's number for the pad.
     Rumble { pad: usize, strong: u8, weak: u8 },
     #[serde(rename_all = "camelCase")]
-    Stats { fps: f64, rollback_frames: usize, stalled_frames: u32 },
+    Stats { fps: f64, rollback_frames: usize, stalled_frames: u32, waited: Vec<Waited> },
     /// A slot or card command done; `id` is the command's, none for protocol 1's.
     Saved { id: Option<u32> },
     Slots { id: u32, slots: Vec<SlotInfo> },
@@ -219,7 +231,6 @@ pub fn picture_message(width: u32, height: u32, format: u8, pixels: &[u8]) -> Ve
 }
 
 /// `[TAG_SOUND][rate u32][interleaved stereo i16 samples]`, little-endian.
-#[cfg(any(target_os = "emscripten", test))]
 pub fn sound_message(rate: f64, samples: &[i16]) -> Vec<u8> {
     let mut out = Vec::with_capacity(5 + samples.len() * 2);
     out.push(TAG_SOUND);

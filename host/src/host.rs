@@ -20,7 +20,7 @@ use crate::pad::{Motors, Pad};
 use crate::savefile;
 use crate::store;
 use crate::settings::{self, Selection};
-use crate::wire::{self, Command, Event, Inbound, SlotInfo};
+use crate::wire::{self, Command, Event, Inbound, SlotInfo, Waited};
 
 /// How often the window hears the session's numbers.
 const STATS_INTERVAL: Duration = Duration::from_secs(1);
@@ -35,6 +35,8 @@ pub trait Outbox {
     fn sound(&mut self, samples: &[i16], rate: f64);
     /// Plays from here on at `volume` (0 to 1), `queue_s` of sound behind the console.
     fn set_sound(&mut self, volume: f32, queue_s: f64);
+    /// The window wants the sound as well, or no longer. Nothing to do where it gets it anyway.
+    fn share_sound(&mut self, _on: bool) {}
     /// Whether the window took what it was sent: until then a new picture waits, and an even newer one replaces it.
     fn caught_up(&self) -> bool {
         true
@@ -131,6 +133,20 @@ struct Stats {
     /// Frames that waited for a peer at least once.
     stalled: u32,
     rollback_max: usize,
+    /// How long frames were held for each other machine's pads, by its address.
+    waited: [Duration; MAX_PORTS],
+    /// When the frame now held was last tried.
+    held_since: Option<Instant>,
+}
+
+impl Stats {
+    /// The frame waits for `machines` still, or again.
+    fn hold(&mut self, machines: impl Iterator<Item = Seat>, now: Instant) {
+        let since = self.held_since.replace(now).unwrap_or(now);
+        for machine in machines {
+            self.waited[usize::from(machine)] += now - since;
+        }
+    }
 }
 
 /// What a memory card of the wrong size is kept as, beside the new one.
@@ -324,6 +340,7 @@ impl<O: Outbox> Host<O> {
                 self.last_picture = SentPicture::default();
                 self.deliver_picture();
             }
+            Command::ShareSound { on } => self.out.share_sound(on),
             Command::Stop => self.stop(),
         }
     }
@@ -584,9 +601,15 @@ impl<O: Outbox> Host<O> {
                 let ran = match advanced {
                     Ok(()) => {
                         self.stats.rollback_max = self.stats.rollback_max.max(net.rollback_frames_last);
+                        self.stats.held_since = None;
                         true
                     }
-                    Err(Stall::Synchronizing | Stall::WaitingForPeers) => false,
+                    Err(Stall::WaitingForPeers) => {
+                        self.stats.hold(net.awaited(), Instant::now());
+                        false
+                    }
+                    // Everyone waits for everyone.
+                    Err(Stall::Synchronizing) => false,
                 };
                 let outgoing = std::mem::take(&mut net.relay.borrow_mut().outgoing);
                 for (to, payload) in outgoing {
@@ -698,12 +721,14 @@ impl<O: Outbox> Host<O> {
         if elapsed < STATS_INTERVAL {
             return;
         }
+        let waited = self.stats.waited.iter().enumerate().filter(|(_, held)| !held.is_zero());
         let event = Event::Stats {
             fps: f64::from(self.stats.frames) / elapsed.as_secs_f64(),
             rollback_frames: self.stats.rollback_max,
             stalled_frames: self.stats.stalled,
+            waited: waited.map(|(seat, held)| Waited { seat: seat as Seat, ms: held.as_millis() as u32 }).collect(),
         };
-        self.stats = Stats { since: Some(now), ..Stats::default() };
+        self.stats = Stats { since: Some(now), held_since: self.stats.held_since, ..Stats::default() };
         self.send_event(&event);
     }
 

@@ -244,6 +244,8 @@ pub struct Netplay {
     pads: Vec<Pad>,
     pub rollback_frames_last: usize,
     netcode: Netcode,
+    /// The other machines, by address.
+    peers: Vec<Seat>,
     /// How long a frame lasts.
     frame_time: Duration,
     /// Frames run so far; in lockstep every one is final.
@@ -260,9 +262,10 @@ pub enum Stall {
 
 impl Netplay {
     pub fn start(roster: &Roster) -> Result<Netplay, GgrsError> {
+        let peers = roster.peers()?;
         let relay = Rc::new(RefCell::new(Relay {
             match_id: roster.match_id,
-            peers: roster.peers()?,
+            peers: peers.clone(),
             outgoing: Vec::new(),
             incoming: Vec::new(),
             held: 0,
@@ -294,6 +297,7 @@ impl Netplay {
             pads: Vec::with_capacity(roster.players),
             rollback_frames_last: 0,
             netcode: roster.netcode,
+            peers,
             frame_time: Duration::from_secs_f64(1.0 / roster.fps as f64),
             frame: 0,
             ram_checks: VecDeque::with_capacity(RAM_CHECKS_KEPT),
@@ -362,6 +366,14 @@ impl Netplay {
     /// The ports of this computer's pads, in the order the window numbers them.
     pub fn local(&self) -> &[Seat] {
         &self.local
+    }
+
+    /// The machines a held frame waits for: those whose pads are the furthest behind. One that only waits for another
+    /// itself has sent more than that other.
+    pub fn awaited(&self) -> impl Iterator<Item = Seat> + '_ {
+        let heard = |peer: &Seat| self.session.last_received_frame(usize::from(*peer));
+        let furthest = self.peers.iter().filter_map(heard).min();
+        self.peers.iter().copied().filter(move |peer| furthest.is_some() && heard(peer) == furthest)
     }
 
     /// Advances one frame of real time: hands GGRS this machine's pads, then saves, loads and
@@ -463,6 +475,34 @@ mod tests {
     fn a_machine_with_several_seats_is_one_peer() {
         assert_eq!(roster(&[1], &[0, 1, 0, 3]).peers().unwrap(), [0, 3]);
         assert_eq!(roster(&[0, 2], &[0, 1, 0, 3]).peers().unwrap(), [1, 3]);
+    }
+
+    /// Three machines find each other and play; then the last goes silent, and both others name it, though neither has the
+    /// other's next pad either.
+    #[test]
+    fn a_match_waits_for_the_machine_whose_pads_are_missing() {
+        const TICKS: usize = 200;
+        let mut nets = [0, 1, 2].map(|local| Netplay::start(&roster(&[local], &[0, 1, 2])).unwrap());
+        for tick in 0..TICKS {
+            let playing = if tick < TICKS / 2 { 3 } else { 2 };
+            for i in 0..playing {
+                nets[i].poll();
+                if nets[i].session.current_state() == SessionState::Running {
+                    nets[i].session.add_local_input(i, Pad::default()).unwrap();
+                    nets[i].session.advance_frame().unwrap();
+                    nets[i].session.poll_remote_clients();
+                }
+                let sent = std::mem::take(&mut nets[i].relay.borrow_mut().outgoing);
+                for (to, bytes) in sent {
+                    nets[usize::from(to)].relay.borrow_mut().receive(i as Seat, &bytes);
+                }
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert!(nets[0].session.current_frame() > 0);
+        for net in &nets[..2] {
+            assert_eq!(net.awaited().collect::<Vec<_>>(), [2]);
+        }
     }
 
     #[test]

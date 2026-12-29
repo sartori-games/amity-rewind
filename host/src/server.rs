@@ -16,6 +16,7 @@ use tungstenite::{Message, WebSocket};
 use crate::audio::{AudioOut, DEFAULT_QUEUE_S};
 use crate::consoles::Console;
 use crate::host::{Host, Outbox};
+use crate::wire;
 
 /// How often a changed memory card is written back to the player's file.
 const CARD_FLUSH_INTERVAL: Duration = Duration::from_secs(5);
@@ -69,6 +70,8 @@ struct SocketOut {
     /// How the player wants it, for the next device: 0 to 1, and the seconds kept queued.
     volume: f32,
     queue_s: f64,
+    /// The window asked for the sound too (`share-sound`).
+    shares_sound: bool,
     /// When a device to play on was last looked for.
     sought_audio_at: Instant,
     /// Cleared when the socket fails: the window is gone.
@@ -79,7 +82,7 @@ struct SocketOut {
 
 impl SocketOut {
     fn new(socket: WebSocket<TcpStream>, audio: Option<AudioOut>) -> Self {
-        SocketOut { socket, audio, volume: 1.0, queue_s: DEFAULT_QUEUE_S, sought_audio_at: Instant::now(), alive: true, behind: false }
+        SocketOut { socket, audio, volume: 1.0, queue_s: DEFAULT_QUEUE_S, shares_sound: false, sought_audio_at: Instant::now(), alive: true, behind: false }
     }
 
     fn open_audio(&mut self) {
@@ -144,7 +147,14 @@ impl Outbox for SocketOut {
         !self.behind
     }
 
+    fn share_sound(&mut self, on: bool) {
+        self.shares_sound = on;
+    }
+
     fn sound(&mut self, samples: &[i16], rate: f64) {
+        if self.shares_sound {
+            self.binary(wire::sound_message(rate, samples));
+        }
         // Headphones pulled out: the sound goes to whatever the system plays on now.
         if self.audio.as_ref().is_none_or(AudioOut::lost) && self.sought_audio_at.elapsed() >= AUDIO_RETRY {
             self.open_audio();
