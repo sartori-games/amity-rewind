@@ -1,0 +1,299 @@
+What the portable machine's processors did beyond running the game. The EE's and the IOP's interpreters tested for events
+at every branch and now test once one is due, as the recompilers' blocks do; the IOP's idle thread, which jumps to itself,
+skips to the next event; and the EE keeps what each instruction decoded to, checked against the word it fetches. The
+idle loop's registers are compared by words, as wasm has no fast memcmp.
+
+diff --git a/pcsx2/Interpreter.c b/pcsx2/Interpreter.c
+index 31139f579..e0c811795 100644
+--- a/pcsx2/Interpreter.c
++++ b/pcsx2/Interpreter.c
+@@ -59,6 +59,15 @@ void (*g_ee_block_runner)(void) = NULL;
+ 
+ static void intEventTest(void);
+ 
++/* At a branch: runs the events that are due, as the recompilers' blocks do. Testing them before only
++ * runs the IOP in more, smaller slices, for nothing but time; whatever makes one due sooner (an
++ * interrupt let through, a DMA started) brings nextEventCycle forward. */
++static __fi void intTestDueEvents(void)
++{
++	if ((s64)(cpuRegs.cycle - cpuRegs.nextEventCycle) >= 0)
++		intEventTest();
++}
++
+ void intUpdateCPUCycles(void)
+ {
+ 	const bool lowcycles = (cpuBlockCycles <= 40);
+@@ -90,9 +99,30 @@ void intUpdateCPUCycles(void)
+ 		cpuBlockCycles &= 0x7;
+ }
+ 
+-/* These macros are used to assemble the repassembler functions */
++/* An instruction word looked up in the opcode tables: what runs it and what it costs. */
++typedef struct EeDecoded
++{
++	u32 word;
++	u32 cycles;
++	void (*interpret)(void); /* NULL: an entry never filled */
++} EeDecoded;
++
++/* Remembered by address, each entry checked against the word fetched, so code written over needs no
++ * telling and two addresses sharing an entry only look up again. A power of two, about the code a
++ * frame of a large game runs. */
++#define EE_DECODED_ENTRIES 0x10000u
++static EeDecoded ee_decoded[EE_DECODED_ENTRIES];
++
++static const EeDecoded* ee_decode(EeDecoded* entry, u32 word)
++{
++	const OPCODE* const opcode = R5900_GetInstruction(word);
++	entry->word      = word;
++	entry->cycles    = opcode->cycles;
++	entry->interpret = opcode->interpret;
++	return entry;
++}
+ 
+-static void execI(void)
++static __fi void execI(void)
+ {
+ 	/* execI is called for every instruction so it must remains as light as possible. */
+ 	/* If you enable the next define, Interpreter will be much slower (around */
+@@ -100,7 +130,8 @@ static void execI(void)
+ 	/* Extra note: due to some cycle count issue PCSX2's internal debugger is */
+ 	/* not yet usable with the interpreter */
+ 	const u32 pc = cpuRegs.pc;
+-	const OPCODE* opcode;
++	EeDecoded* const entry = &ee_decoded[(pc >> 2) & (EE_DECODED_ENTRIES - 1)];
++	const EeDecoded* decoded = entry;
+ 	/* We need to increase the pc before executing the memRead32. An exception could appears */
+ 	/* and it expects the PC counter to be pre-incremented */
+ 	cpuRegs.pc += 4;
+@@ -108,8 +139,9 @@ static void execI(void)
+ 	/* interprete instruction */
+ 	cpuRegs.code = memRead32( pc );
+ 
+-	opcode = R5900_GetCurrentInstruction();
+-	cpuBlockCycles += opcode->cycles * (2 - ((cpuRegs.CP0.n.Config >> 18) & 0x1));
++	if (unlikely(entry->word != cpuRegs.code || !entry->interpret))
++		decoded = ee_decode(entry, cpuRegs.code);
++	cpuBlockCycles += decoded->cycles * (2 - ((cpuRegs.CP0.n.Config >> 18) & 0x1));
+ #ifdef REWIND_LAB
+ 	{
+ 		/* REWIND_PS2_PCSAMPLE: every 65536th EE instruction's address and word, for where time goes. */
+@@ -122,7 +154,7 @@ static void execI(void)
+ 	}
+ #endif
+ 
+-	opcode->interpret();
++	decoded->interpret();
+ }
+ 
+ /* Whether every instruction in [head, end) only reads memory or computes registers: no stores, no
+@@ -166,11 +198,28 @@ static bool idle_body_is_pure(u32 head, u32 end)
+ 	return true;
+ }
+ 
++/* memcmp, a cache line at a time: wasm's goes byte by byte, and this runs at every round of a short loop. */
++static bool idle_same_registers(void)
++{
++	const u64* const then = (const u64*)&intIdle.gpr;
++	const u64* const now  = (const u64*)&cpuRegs.GPR;
++	const u32 words = sizeof(intIdle.gpr) / sizeof(u64);
++	u32 i, k;
++	for (i = 0; i < words; i += 8)
++	{
++		u64 differ = 0;
++		for (k = 0; k < 8; k++)
++			differ |= then[i + k] ^ now[i + k];
++		if (differ)
++			return false;
++	}
++	return true;
++}
++
+ /* At the taken branch that closes a loop round: skips to the next event when this round was idle. */
+ static void idle_check(u32 tar)
+ {
+-	const bool round_again = intIdle.head == tar && intIdle.io_reads == vtlb_io_reads
+-		&& memcmp(&intIdle.gpr, &cpuRegs.GPR, sizeof(intIdle.gpr)) == 0;
++	const bool round_again = intIdle.head == tar && intIdle.io_reads == vtlb_io_reads && idle_same_registers();
+ 	if (round_again && idle_body_is_pure(tar, cpuRegs.pc))
+ 	{
+ 		intUpdateCPUCycles();
+@@ -238,11 +287,7 @@ static void doBranch( u32 target )
+ {
+ 	_doBranch_shared( target );
+ 	intUpdateCPUCycles();
+-	/* The interpreter, the portable machine, tests events at every taken branch. A recompiler's
+-	 * stretch of interpreted code tests them once they are due, as its own blocks do: testing
+-	 * early runs the IOP in more, smaller slices for nothing but time. */
+-	if (Cpu == &intCpu || (s64)(cpuRegs.cycle - cpuRegs.nextEventCycle) >= 0)
+-		intEventTest();
++	intTestDueEvents();
+ }
+ 
+ void intDoBranch(u32 target)
+@@ -252,7 +297,7 @@ void intDoBranch(u32 target)
+ 	if( Cpu == &intCpu )
+ 	{
+ 		intUpdateCPUCycles();
+-		intEventTest();
++		intTestDueEvents();
+ 	}
+ }
+ 
+@@ -305,7 +350,7 @@ void intBEQ(void)  /* Branch if Rs == Rt */
+ 	if (cpuRegs.GPR.r[_Rs_].SD[0] == cpuRegs.GPR.r[_Rt_].SD[0])
+ 		doBranch(_BranchTarget_);
+ 	else
+-		intEventTest();
++		intTestDueEvents();
+ }
+ 
+ void intBNE(void)  /* Branch if Rs != Rt */
+@@ -313,7 +358,7 @@ void intBNE(void)  /* Branch if Rs != Rt */
+ 	if (cpuRegs.GPR.r[_Rs_].SD[0] != cpuRegs.GPR.r[_Rt_].SD[0])
+ 		doBranch(_BranchTarget_);
+ 	else
+-		intEventTest();
++		intTestDueEvents();
+ }
+ 
+ /*********************************************************
+@@ -386,7 +431,7 @@ void intBEQL(void)    /* Branch if Rs == Rt */
+ 	else
+ 	{
+ 		cpuRegs.pc +=4;
+-		intEventTest();
++		intTestDueEvents();
+ 	}
+ }
+ 
+@@ -399,7 +444,7 @@ void intBNEL(void)     /* Branch if Rs != Rt */
+ 	else
+ 	{
+ 		cpuRegs.pc +=4;
+-		intEventTest();
++		intTestDueEvents();
+ 	}
+ }
+ 
+@@ -412,7 +457,7 @@ void intBLEZL(void)    /* Branch if Rs <= 0 */
+ 	else
+ 	{
+ 		cpuRegs.pc +=4;
+-		intEventTest();
++		intTestDueEvents();
+ 	}
+ }
+ 
+@@ -425,7 +470,7 @@ void intBGTZL(void)     /* Branch if Rs >  0 */
+ 	else
+ 	{
+ 		cpuRegs.pc +=4;
+-		intEventTest();
++		intTestDueEvents();
+ 	}
+ }
+ 
+@@ -438,7 +483,7 @@ void intBLTZL(void)     /* Branch if Rs <  0 */
+ 	else
+ 	{
+ 		cpuRegs.pc +=4;
+-		intEventTest();
++		intTestDueEvents();
+ 	}
+ }
+ 
+@@ -451,7 +496,7 @@ void intBGEZL(void)     /* Branch if Rs >= 0 */
+ 	else
+ 	{
+ 		cpuRegs.pc +=4;
+-		intEventTest();
++		intTestDueEvents();
+ 	}
+ }
+ 
+@@ -465,7 +510,7 @@ void intBLTZALL(void)   /* Branch if Rs <  0 and link */
+ 	else
+ 	{
+ 		cpuRegs.pc +=4;
+-		intEventTest();
++		intTestDueEvents();
+ 	}
+ }
+ 
+@@ -479,7 +524,7 @@ void intBGEZALL(void)   /* Branch if Rs >= 0 and link */
+ 	else
+ 	{
+ 		cpuRegs.pc +=4;
+-		intEventTest();
++		intTestDueEvents();
+ 	}
+ }
+ 
+diff --git a/pcsx2/R3000AInterpreter.c b/pcsx2/R3000AInterpreter.c
+index f9500acdf..ac13274e1 100644
+--- a/pcsx2/R3000AInterpreter.c
++++ b/pcsx2/R3000AInterpreter.c
+@@ -25,6 +25,7 @@
+ 
+ #include "IopBios.h"
+ #include "IopHw.h"
++#include "IopIdle.h"
+ 
+ 
+ static bool branch2 = false;
+@@ -63,6 +64,20 @@ static __fi void execI(void)
+ 	psxBSC[psxRegs.code >> 26]();
+ }
+ 
++/* An interrupt the CPU lets through waits to be taken. */
++static __fi bool iopInterruptPending(void)
++{
++	return psxHu32(0x1078) != 0 && (psxHu32(0x1070) & psxHu32(0x1074)) != 0
++		&& (psxRegs.CP0.n.Status & 0xFE01) >= 0x401;
++}
++
++/* At a branch: runs the events that are due, as the recompilers' blocks do; testing them before finds nothing. */
++static __fi void iopTestDueEvents(void)
++{
++	if ((s32)(psxRegs.cycle - psxRegs.iopNextEventCycle) >= 0 || iopInterruptPending())
++		iopEventTest();
++}
++
+ static void doBranch(s32 tar)
+ {
+ 	/* IOPBOOT takes its memory size in megabytes. */
+@@ -75,7 +90,7 @@ static void doBranch(s32 tar)
+ 	iopIsDelaySlot = false;
+ 	psxRegs.pc = branchPC;
+ 
+-	iopEventTest();
++	iopTestDueEvents();
+ }
+ 
+ 
+@@ -163,6 +178,24 @@ void psxJ(void)
+ 		}
+ 	}
+ 
++	/* The kernel's idle thread jumps to itself until an event interrupts it: the rounds up to the next
++	 * one, or to the end of this slice, change nothing but the clock. */
++	if (iopIdleSelfJump(psxRegs.pc - 4, psxRegs.code, delayslot) && !iopIsDelaySlot && !(psxHu32(HW_ICFG) & (1 << 3)))
++	{
++		const s32 to_event = (s32)(psxRegs.iopNextEventCycle - psxRegs.cycle);
++		const s32 to_end = (psxRegs.iopCycleEE + 7) >> 3;
++		const s32 skipped = to_event < to_end ? to_event : to_end;
++		if (skipped > 0)
++		{
++			psxRegs.cycle += skipped;
++			psxRegs.iopCycleEE -= skipped * 8;
++		}
++		psxRegs.pc -= 4;
++		branch2 = true;
++		iopTestDueEvents();
++		return;
++	}
++
+ 	doBranch(_JumpTarget_);
+ }
+ 

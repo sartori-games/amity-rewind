@@ -1,0 +1,53 @@
+The GS thread is told of finished packets by the batch, not one by one. In a match it renders in memory and mostly keeps
+up with the EE, so it slept between packets and every one of them woke it, which in a browser took 4 % of the emulation
+thread. Whoever waits for it still tells it of what is left.
+
+diff --git a/pcsx2/MTGS.c b/pcsx2/MTGS.c
+index 9370d004f..db8f567ac 100644
+--- a/pcsx2/MTGS.c
++++ b/pcsx2/MTGS.c
+@@ -760,6 +760,24 @@ void mtgs_apply_settings(void)
+ 		mtgs_wait_gs(false);
+ }
+ 
++/* The GS thread is told of packets by the batch, of as many or as many bytes: it often keeps up with the EE, and
++ * waking it for each costs more than most of them are to draw. Whoever waits for it tells it of the rest. */
++#define MTGS_BATCH_PACKETS 64
++#define MTGS_BATCH_BYTES   (32 * 1024)
++
++static void mtgs_notify_batch(u32 bytes)
++{
++	/* EE thread only; what a wait has told already is counted again, which only notifies sooner. */
++	static u32 untold_packets, untold_bytes;
++	untold_packets++;
++	untold_bytes += bytes;
++	if (untold_packets < MTGS_BATCH_PACKETS && untold_bytes < MTGS_BATCH_BYTES)
++		return;
++	untold_packets = 0;
++	untold_bytes   = 0;
++	work_eventcount_notify(&s_sem_event);
++}
++
+ /* Adds a finished GS packet to the ring. */
+ void Gif_AddCompletedGSPacket(const GS_Packet* gsPack, GIF_PATH _path)
+ {
+@@ -783,7 +801,11 @@ void Gif_AddCompletedGSPacket(const GS_Packet* gsPack, GIF_PATH _path)
+ 	}
+ 	tag->w.data[2] = (u32)_path;
+ 	RingWriteEnd();
+-	work_eventcount_notify(&s_sem_event);
++	/* One the VU1 thread completes has its size to come. */
++	if (gsPack->size == ~0u)
++		work_eventcount_notify(&s_sem_event);
++	else
++		mtgs_notify_batch(gsPack->size);
+ }
+ 
+ void Gif_AddBlankGSPacket(u32 _size, GIF_PATH _path)
+@@ -806,5 +828,5 @@ void Gif_AddBlankGSPacket(u32 _size, GIF_PATH _path)
+ 	tag->w.data[2] = (u32)_path;
+ 
+ 	RingWriteEnd();
+-	work_eventcount_notify(&s_sem_event);
++	mtgs_notify_batch(0);
+ }

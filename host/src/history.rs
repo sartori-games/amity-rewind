@@ -4,7 +4,7 @@
 //!
 //! `head` is the newest state, whole; each delta in the ring turns a state into the one before it. Stepping back pops
 //! the newest delta and applies it to `head`. Every buffer is allocated once, when the history starts: recording and
-//! stepping back run inside a frame and allocate nothing.
+//! stepping back allocate nothing. Saving the state is the frame's; packing it is another thread's.
 
 use std::collections::VecDeque;
 
@@ -20,10 +20,146 @@ struct Span {
     len: usize,
 }
 
+/// How long a capture waits for a frame with time to spare before it is made anyway: a game that never leaves any
+/// keeps a sparser past, not none.
+const BUSY_FRAMES_MAX: u32 = 30;
+
 pub struct History {
     every_frames: u32,
-    /// Frames until the next capture.
+    /// Frames until the next capture is due.
     countdown: u32,
+    /// Frames a due capture has waited.
+    waited: u32,
+    /// The past, here except while the last capture is being packed.
+    past: Option<Past>,
+    packer: Packer,
+}
+
+impl History {
+    /// A history for states of `state_bytes`, as the console's `spec` sizes it.
+    pub fn new(spec: &RewindSpec, state_bytes: usize) -> History {
+        History {
+            every_frames: spec.every_frames,
+            countdown: spec.every_frames,
+            waited: 0,
+            past: Some(Past::new(spec.bytes_max, state_bytes)),
+            packer: Packer::start(),
+        }
+    }
+
+    /// Counts a frame played forward. Where this one is to be captured: the buffer to save the state into (the core
+    /// resizes it to its state size) and then `commit`. `busy` says the frame left no time for it: the capture then
+    /// waits for one that does. It waits too while the one before is still being packed.
+    pub fn frame_played(&mut self, busy: bool) -> Option<&mut Vec<u8>> {
+        self.countdown = self.countdown.saturating_sub(1);
+        if self.countdown > 0 {
+            return None;
+        }
+        self.waited += 1;
+        if busy && self.waited <= BUSY_FRAMES_MAX {
+            return None;
+        }
+        if self.past.is_none() {
+            self.past = self.packer.packed_if_done();
+        }
+        let past = self.past.as_mut()?;
+        self.countdown = self.every_frames;
+        self.waited = 0;
+        Some(&mut past.scratch)
+    }
+
+    /// Keeps the state just saved into the buffer `frame_played` gave as the newest.
+    pub fn commit(&mut self) {
+        if let Some(past) = self.past.take() {
+            self.past = self.packer.pack(past);
+        }
+    }
+
+    /// Goes back one capture: the state before the newest, for the caller to load. None when the past is used up.
+    pub fn step_back(&mut self) -> Option<&[u8]> {
+        self.countdown = self.every_frames;
+        self.waited = 0;
+        self.settled().step_back()
+    }
+
+    /// The past with every commit in it, waiting for the one being packed.
+    fn settled(&mut self) -> &mut Past {
+        let packer = &self.packer;
+        self.past.get_or_insert_with(|| packer.packed())
+    }
+
+    /// Captures the ring can still step back through.
+    pub fn depth(&mut self) -> usize {
+        self.settled().entries.len()
+    }
+}
+
+/// Packs captures on a thread of its own: 13 ms for a PS2 state (i9-14900K), most of a frame. The past itself goes to
+/// the thread and comes back, so only one side ever has it. The thread ends with the history.
+#[cfg(not(target_os = "emscripten"))]
+struct Packer {
+    work: std::sync::mpsc::SyncSender<Past>,
+    done: std::sync::mpsc::Receiver<Past>,
+}
+
+#[cfg(not(target_os = "emscripten"))]
+impl Packer {
+    fn start() -> Packer {
+        // One past goes round, so neither channel ever holds more; bounded ones allocate only here.
+        let (work, jobs) = std::sync::mpsc::sync_channel::<Past>(1);
+        let (results, done) = std::sync::mpsc::sync_channel(1);
+        std::thread::spawn(move || {
+            for mut past in jobs {
+                past.keep_scratch();
+                if results.send(past).is_err() {
+                    break;
+                }
+            }
+        });
+        Packer { work, done }
+    }
+
+    /// Takes `past` to pack its scratch; None says it comes back later.
+    fn pack(&self, past: Past) -> Option<Past> {
+        self.work.send(past).expect("the packer lives as long as its history");
+        None
+    }
+
+    fn packed_if_done(&self) -> Option<Past> {
+        self.done.try_recv().ok()
+    }
+
+    fn packed(&self) -> Past {
+        self.done.recv().expect("the packer lives as long as its history")
+    }
+}
+
+/// The browser's build of the helper has one thread: a capture packs inside its frame.
+#[cfg(target_os = "emscripten")]
+struct Packer;
+
+#[cfg(target_os = "emscripten")]
+impl Packer {
+    fn start() -> Packer {
+        Packer
+    }
+
+    fn pack(&self, mut past: Past) -> Option<Past> {
+        past.keep_scratch();
+        Some(past)
+    }
+
+    fn packed_if_done(&self) -> Option<Past> {
+        None
+    }
+
+    fn packed(&self) -> Past {
+        unreachable!("packing here always hands the past back")
+    }
+}
+
+/// The states themselves: the newest one and the way back from it.
+struct Past {
     /// The newest state, whole; empty until the first capture.
     head: Vec<u8>,
     /// Where the core writes a capture, and where a delta is unpacked.
@@ -37,38 +173,20 @@ pub struct History {
     write: usize,
 }
 
-impl History {
-    /// A history for states of `state_bytes`, as the console's `spec` sizes it.
-    pub fn new(spec: &RewindSpec, state_bytes: usize) -> History {
-        History {
-            every_frames: spec.every_frames,
-            countdown: spec.every_frames,
+impl Past {
+    fn new(ring_bytes: usize, state_bytes: usize) -> Past {
+        Past {
             head: Vec::with_capacity(state_bytes),
             scratch: Vec::with_capacity(state_bytes),
             packed: vec![0; lz4_flex::block::get_maximum_output_size(state_bytes)],
-            ring: vec![0; spec.bytes_max],
+            ring: vec![0; ring_bytes],
             entries: VecDeque::with_capacity(ENTRIES_MAX),
             write: 0,
         }
     }
 
-    /// Counts a frame played forward; true when this one is to be captured into `capture_buffer` and `commit`ted.
-    pub fn frame_played(&mut self) -> bool {
-        self.countdown -= 1;
-        if self.countdown > 0 {
-            return false;
-        }
-        self.countdown = self.every_frames;
-        true
-    }
-
-    /// Where the caller saves the state to capture (the core resizes it to its state size).
-    pub fn capture_buffer(&mut self) -> &mut Vec<u8> {
-        &mut self.scratch
-    }
-
-    /// Keeps the state just written into `capture_buffer` as the newest.
-    pub fn commit(&mut self) {
+    /// Keeps the state in `scratch` as the newest.
+    fn keep_scratch(&mut self) {
         if self.head.len() != self.scratch.len() {
             // The first capture, or a core whose state changed size: nothing before it can be reached any more.
             self.clear();
@@ -89,8 +207,8 @@ impl History {
         }
     }
 
-    /// Goes back one capture: the state before the newest, for the caller to load. None when the past is used up.
-    pub fn step_back(&mut self) -> Option<&[u8]> {
+    /// See `History::step_back`.
+    fn step_back(&mut self) -> Option<&[u8]> {
         let span = self.entries.pop_back()?;
         self.write = span.start;
         self.scratch.resize(self.head.len(), 0);
@@ -103,13 +221,7 @@ impl History {
         for (state, delta) in self.head.iter_mut().zip(&self.scratch) {
             *state ^= *delta;
         }
-        self.countdown = self.every_frames;
         Some(&self.head)
-    }
-
-    /// Captures the ring can still step back through.
-    pub fn depth(&self) -> usize {
-        self.entries.len()
     }
 
     fn clear(&mut self) {
@@ -159,8 +271,9 @@ mod tests {
 
     fn record(history: &mut History, frames: std::ops::Range<u32>) {
         for frame in frames {
-            if history.frame_played() {
-                *history.capture_buffer() = state_at(frame);
+            history.settled();
+            if let Some(buffer) = history.frame_played(false) {
+                *buffer = state_at(frame);
                 history.commit();
             }
         }
@@ -209,7 +322,7 @@ mod tests {
         assert!(history.depth() > 0);
         // Noise shares nothing with the state before it: its delta packs to about the whole state.
         let mut noise = 0x9e37_79b9_u32;
-        *history.capture_buffer() = (0..STATE_BYTES)
+        history.settled().scratch = (0..STATE_BYTES)
             .map(|_| {
                 noise ^= noise << 13;
                 noise ^= noise >> 17;
@@ -222,10 +335,21 @@ mod tests {
     }
 
     #[test]
+    fn a_capture_waits_for_a_frame_with_time_to_spare_but_not_forever() {
+        let mut history = History::new(&RewindSpec { every_frames: 3, bytes_max: 4 << 20 }, STATE_BYTES);
+        let due = |history: &mut History, busy| history.frame_played(busy).is_some();
+        assert!(!due(&mut history, false) && !due(&mut history, false));
+        assert!(!due(&mut history, true) && !due(&mut history, true), "a busy frame puts it off");
+        assert!(due(&mut history, false), "the first with time makes it");
+        let waited = (1..).find(|_| due(&mut history, true)).unwrap_or(0);
+        assert_eq!(waited, 3 + BUSY_FRAMES_MAX, "and one is made anyway in the end");
+    }
+
+    #[test]
     fn a_state_of_another_size_starts_over() {
         let mut history = History::new(&RewindSpec { every_frames: 1, bytes_max: 4 << 20 }, STATE_BYTES);
         record(&mut history, 0..5);
-        *history.capture_buffer() = vec![1; 10];
+        history.settled().scratch = vec![1; 10];
         history.commit();
         assert_eq!(history.step_back(), None);
     }

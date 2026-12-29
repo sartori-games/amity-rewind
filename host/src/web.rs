@@ -48,6 +48,9 @@ impl Outbox for Queue {
     fn sound(&mut self, samples: &[i16], rate: f64) {
         self.push(KIND_BINARY, &wire::sound_message(rate, samples));
     }
+
+    /// The window plays the sound itself, at its own volume.
+    fn set_sound(&mut self, _volume: f32, _queue_s: f64) {}
 }
 
 thread_local! {

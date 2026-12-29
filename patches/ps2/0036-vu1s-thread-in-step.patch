@@ -1,0 +1,1267 @@
+VU1 may run on a thread of its own on a machine other computers compute too: what its programs hand the EE (GS SIGNAL,
+FINISH and LABEL, the T and D bits, their cycles) waits in a ring until the EE takes it, at a point the console's own
+clock and program fix, never when the worker happens to be done. The EE takes them when the game reads or writes CSR,
+SIGLBLID, IMR or FBRST, or by an event if one of them may interrupt: within 0.2 ms of the console's for a game whose
+VU1 does interrupt, a quarter of a frame for one that never did. A state holds those not taken.
+The interpreter, and a compiler beside it, run there as well as microVU1: they left VPU_STAT, the VIF's registers and
+the EE's clock to be written from two threads. pcsx2_mtvu "always" does it whatever the processor.
+The worker is woken for sixteen programs at once.
+
+diff --git a/libretro/libretro_core_options.h b/libretro/libretro_core_options.h
+index 468ba4929..eaca52584 100644
+--- a/libretro/libretro_core_options.h
++++ b/libretro/libretro_core_options.h
+@@ -782,7 +782,7 @@ struct retro_core_option_v2_definition option_defs_us[] = {
+       "pcsx2_mtvu",
+       "Emulation > MTVU (Multi-Threaded VU1) (Restart)",
+       "MTVU (Multi-Threaded VU1) (Restart)",
+-      "Runs VU1 on its own thread. Large speedup on multi-core CPUs; a small number of games hang with it. The default matches the platform default (on arm64, MTVU is on whenever the native VU1 recompiler drives VU1).",
++      "Runs VU1 on its own thread. Large speedup on multi-core CPUs; a small number of games hang with it. 'Always' does it whatever the CPU, for computers that have to run alike. The default matches the platform default (on arm64, MTVU is on whenever the native VU1 recompiler drives VU1).",
+       NULL,
+       "emulation",
+       {
+@@ -793,6 +793,7 @@ struct retro_core_option_v2_definition option_defs_us[] = {
+          { "disabled", NULL },
+          { "enabled", NULL },
+ #endif
++         { "always", NULL },
+          { NULL, NULL },
+       },
+ #ifdef ARCH_ARM64
+diff --git a/libretro/main.c b/libretro/main.c
+index 5a5c114eb..bc5558182 100644
+--- a/libretro/main.c
++++ b/libretro/main.c
+@@ -1579,7 +1579,8 @@ static void check_variables(bool first_run)
+ 		var.key = "pcsx2_mtvu";
+ 		if (environ_cb(RETRO_ENVIRONMENT_GET_VARIABLE, &var) && var.value)
+ 		{
+-			const bool mtvu_on = !strcmp(var.value, "enabled");
++			const bool mtvu_on = strcmp(var.value, "disabled") != 0;
++			vm_mtvu_always     = !strcmp(var.value, "always");
+ 			/* Apply the same hardware gate as VMManager's boot hook.
+ 			 * check_variables(true) runs after CPUThreadInitialize, so
+ 			 * an ungated write here would overwrite the gated value and
+diff --git a/pcsx2/Config.h b/pcsx2/Config.h
+index de9bc8b45..088f3ecd3 100644
+--- a/pcsx2/Config.h
++++ b/pcsx2/Config.h
+@@ -127,12 +127,12 @@ void emu_folders_ensure_exist(void);
+ 
+ /* ------------ CPU / Recompiler Options --------------- */
+ 
+-/* MTVU runs VU1 through the recompiler on its worker, so it must stand
++/* MTVU runs VU1 on its worker, through the recompiler or without it, and must stand
+  * down when VU1 soft float wants the exact interpreter -- otherwise the
+  * soft option silently does nothing while MTVU is on, which is how it
+  * first shipped here: the provider log line printed, the fps did not
+  * move, and only the missing interpreter cost gave it away. */
+-#define THREAD_VU1 (EmuConfig.Cpu.Recompiler.EnableVU1 && EmuConfig.Speedhacks.vuThread && !EmuConfig.Cpu.Recompiler.EnableVu1SoftFloat)
++#define THREAD_VU1 (EmuConfig.Speedhacks.vuThread && !EmuConfig.Cpu.Recompiler.EnableVu1SoftFloat)
+ #define INSTANT_VU1 (EmuConfig.Speedhacks.vu1Instant)
+ #define CHECK_EEREC (EmuConfig.Cpu.Recompiler.EnableEE)
+ #define CHECK_CACHE (EmuConfig.Cpu.Recompiler.EnableEECache)
+diff --git a/pcsx2/GS.c b/pcsx2/GS.c
+index c16c1cbac..77d594f65 100644
+--- a/pcsx2/GS.c
++++ b/pcsx2/GS.c
+@@ -21,6 +21,8 @@
+ #include "GS.h"
+ #include "Gif_Unit.h"
+ #include "Counters.h"
++#include "HotConfig.h"
++#include "VUmicro.h"
+ 
+ PCSX2_ALIGN(16) u8 g_RealGSMem[PS2MEM_GS_REGS];
+ retro_atomic_int_t s_GSRegistersWritten = RETRO_ATOMIC_INT_INITIALIZER(0);
+@@ -40,8 +42,16 @@ void gsReset(void)
+ 	UpdateVSyncRate(true);
+ }
+ 
++/* What VU1's programs on their own thread signalled is in the registers from here on. */
++static __fi void gs_take_signals(void)
++{
++	if (EMU_THREAD_VU1)
++		mtvu_take_all_results();
++}
++
+ static __fi void gsCSRwrite( const tGS_CSR* csr )
+ {
++	gs_take_signals();
+ 	if (csr->RESET) {
+ 		gifUnit.gsSIGNAL.queued = false;
+ 		gifUnit.gsFINISH.gsFINISHFired = true;
+@@ -91,6 +101,7 @@ static __fi void gsCSRwrite( const tGS_CSR* csr )
+ 
+ static __fi void IMRwrite(u32 value)
+ {
++	gs_take_signals();
+ 	if ((gsCSRload() & 0x1f) & (~value & GSIMR._u32) >> 8)
+ 		hwIntcIrq(INTC_GS);
+ 
+@@ -297,6 +308,7 @@ void TAKES_R128 gsWrite128_generic(u32 mem, r128 value)
+ 
+ u8 gsRead8(u32 mem)
+ {
++	gs_take_signals();
+ 	if ((mem & ~0xF) == GS_SIGLBLID)
+ 		return *(u8*)PS2GS_BASE(mem);
+ 	/* Only SIGLBLID and CSR are readable, everything else mirrors CSR */
+@@ -305,6 +317,7 @@ u8 gsRead8(u32 mem)
+ 
+ u16 gsRead16(u32 mem)
+ {
++	gs_take_signals();
+ 	if ((mem & ~0xF) == GS_SIGLBLID)
+ 		return *(u16*)PS2GS_BASE(mem);
+ 	/* Only SIGLBLID and CSR are readable, everything else mirrors CSR */
+@@ -313,6 +326,7 @@ u16 gsRead16(u32 mem)
+ 
+ u32 gsRead32(u32 mem)
+ {
++	gs_take_signals();
+ 	if ((mem & ~0xF) == GS_SIGLBLID)
+ 		return *(u32*)PS2GS_BASE(mem);
+ 	/* Only SIGLBLID and CSR are readable, everything else mirrors CSR */
+@@ -321,6 +335,7 @@ u32 gsRead32(u32 mem)
+ 
+ u64 gsRead64(u32 mem)
+ {
++	gs_take_signals();
+ 	if ((mem & ~0xF) == GS_SIGLBLID)
+ 		return *(u64*)PS2GS_BASE(mem);
+ 	/* Only SIGLBLID and CSR are readable, everything else mirrors CSR */
+diff --git a/pcsx2/MTGS.c b/pcsx2/MTGS.c
+index db8f567ac..4e39656fc 100644
+--- a/pcsx2/MTGS.c
++++ b/pcsx2/MTGS.c
+@@ -654,6 +654,8 @@ void mtgs_wait_gs(bool isMTVU)
+ 	 * drains it here. */
+ 	if (!isMTVU)
+ 	{
++		/* The ring may hold packets the VU1 thread has yet to be told to make. */
++		mtvu_kick_pending();
+ 		if (MTGS_WAIT_DRAINS(sthread_get_current_thread_id(), s_producer_thread, 0))
+ 		{
+ 			/* Entries may have been written without a notify (a frame
+@@ -802,10 +804,7 @@ void Gif_AddCompletedGSPacket(const GS_Packet* gsPack, GIF_PATH _path)
+ 	tag->w.data[2] = (u32)_path;
+ 	RingWriteEnd();
+ 	/* One the VU1 thread completes has its size to come. */
+-	if (gsPack->size == ~0u)
+-		work_eventcount_notify(&s_sem_event);
+-	else
+-		mtgs_notify_batch(gsPack->size);
++	mtgs_notify_batch(gsPack->size == ~0u ? 0 : gsPack->size);
+ }
+ 
+ void Gif_AddBlankGSPacket(u32 _size, GIF_PATH _path)
+diff --git a/pcsx2/MTVU.c b/pcsx2/MTVU.c
+index f0deefe1f..539b9d51f 100644
+--- a/pcsx2/MTVU.c
++++ b/pcsx2/MTVU.c
+@@ -74,14 +74,14 @@ enum MTVU_EVENT
+ 	MTVU_RESET
+ };
+ 
+-/* ---- the GS Signal queue ---- */
+-
+-#define MTVU_SIGNAL_POS_MASK (2 * MTVU_SIGNAL_SLOTS - 1)
+-
+-static __fi s32 mtvu_signal_count(s32 head, s32 tail)
+-{
+-	return (head - tail) & MTVU_SIGNAL_POS_MASK;
+-}
++/* How long after a program starts, in the EE's cycles, the EE has its results at the latest when they may
++ * raise an interrupt: 0.2 ms of the console's for a game whose programs do. Many a game lets the GS
++ * interrupt and never has VU1 ask for it: there the EE would wait for nothing, and a first interrupt may
++ * come late, by a quarter of a frame. */
++#define MTVU_RESULT_CYCLES 65536
++#define MTVU_QUIET_RESULT_CYCLES 1228800
++/* The programs without a signal that make a game one of those: a minute's of a busy one. */
++#define MTVU_QUIET_PROGRAMS 65536
+ 
+ /* ---- the ring, EE side ---- */
+ 
+@@ -143,12 +143,20 @@ static __fi void mtvu_read_regs(VIFregisters* dest)
+ 	vu1Thread.read_pos += SIZE_U32(sizeof(VIFregistersMTVU));
+ }
+ 
+-/* Lazy kick for VIF unpacks. The worker finds new data through
++/* The programs started before the worker is woken for them: a wake costs the EE as much as several run for. */
++#define MTVU_BATCH_PROGRAMS 16
++/* EE thread only. */
++static u32 s_programsPending = 0;
++
++/* Lazy kick for VIF unpacks and programs. The worker finds new data through
+  * ato_write_pos, not the work count: while it runs it drains the ring
+  * with no notify at all, and the notify only matters to wake it from a
+  * sleep. So an unpack publishes at once (release store per packet) and
+- * leaves the notify to the next flush point:
++ * leaves the notify to the next flush point; so does a program, but for
++ * the last of each MTVU_BATCH_PROGRAMS:
+  *   - any other command, which kicks the whole ring;
++ *   - a wait for a program's results, or for the GS, which waits for the
++ *     path-1 packets of the programs (mtgs_wait_gs);
+  *   - mtvu_wait_vu -- mandatory: the empty wait trusts the work count,
+  *     so a sleeping worker with an unnotified ring would pass it with
+  *     work still pending;
+@@ -160,7 +168,8 @@ static __fi void mtvu_read_regs(VIFregisters* dest)
+  * point is the only hazard, and every observation point notifies. */
+ static void mtvu_kick_start(void)
+ {
+-	s_kickPending = false;
++	s_kickPending     = false;
++	s_programsPending = 0;
+ 	work_eventcount_notify(&vu1Thread.semaEvent);
+ }
+ 
+@@ -268,14 +277,112 @@ static void mtvu_reserve(s32 size)
+  * stealing hack. */
+ static u32 mtvu_vu_cycles(void)
+ {
+-	return ((u32)retro_atomic_load_acquire_int(&vu1Thread.vuCycles[0]) +
+-	        (u32)retro_atomic_load_acquire_int(&vu1Thread.vuCycles[1]) +
+-	        (u32)retro_atomic_load_acquire_int(&vu1Thread.vuCycles[2]) +
+-	        (u32)retro_atomic_load_acquire_int(&vu1Thread.vuCycles[3])) >> 2;
++	return (vu1Thread.vuCycles[0] + vu1Thread.vuCycles[1] + vu1Thread.vuCycles[2] + vu1Thread.vuCycles[3]) >> 2;
++}
++
++/* ---- the programs' results, EE side ---- */
++
++static __fi bool mtvu_result_is_done(u32 program)
++{
++	return (s32)((u32)retro_atomic_load_acquire_int(&vu1Thread.ato_results_done) - program) > 0;
++}
++
++/* Waits for the worker to be done with a program started. */
++static void mtvu_wait_result(u32 program)
++{
++	s32 spins;
++	for (spins = WorkEventCount_SpinBudget(); spins > 0; spins--)
++	{
++		if (mtvu_result_is_done(program))
++			return;
++	}
++	while (!mtvu_result_is_done(program))
++	{
++		/* The worker notifies of its space after every packet, this program's among them. */
++		const int key = retro_asym_eventcount_prepare_wait(&vu1Thread.ecRingSpace);
++		if (mtvu_result_is_done(program))
++			retro_asym_eventcount_cancel_wait(&vu1Thread.ecRingSpace);
++		else
++			retro_asym_eventcount_commit_wait(&vu1Thread.ecRingSpace, key);
++	}
++}
++
++/* Takes the results of every program started before `until` starts. */
++static void mtvu_take_results(u32 until)
++{
++	VU_Thread* const t = &vu1Thread;
++	if (t->results_taken != until)
++		mtvu_kick_pending();
++	while (t->results_taken != until)
++	{
++		const MtvuResult* const r = &t->results[t->results_taken & (MTVU_RESULTS - 1)];
++		u32 i;
++		mtvu_wait_result(t->results_taken);
++		t->interrupts |= r->interrupts;
++		if (r->interrupts & (MTVU_INT_SIGNAL | MTVU_INT_FINISH | MTVU_INT_VU_TBIT | MTVU_INT_VU_DBIT))
++			t->quietPrograms = 0;
++		else if (t->quietPrograms < MTVU_QUIET_PROGRAMS)
++			t->quietPrograms++;
++		if (r->interrupts & MTVU_INT_LABEL)
++		{
++			const u32 mask = (u32)(r->label >> 32);
++			t->gsLabel = ((u64)((u32)(t->gsLabel >> 32) | mask) << 32) | ((u32)t->gsLabel & ~mask) | ((u32)r->label & mask);
++		}
++		for (i = 0; i < r->signal_count && t->gsSignalCount < MTVU_SIGNAL_SLOTS; i++)
++			t->gsSignals[t->gsSignalCount++] = r->signals[i];
++		t->vuCycles[t->vuCycleIdx] = r->cycles;
++		t->vuCycleIdx              = (t->vuCycleIdx + 1) & 3;
++		t->results_taken++;
++	}
++	mtvu_get_changes();
++}
++
++void mtvu_take_all_results(void)
++{
++	mtvu_take_results(vu1Thread.results_started);
++}
++
++/* Whether a program's results may raise an interrupt: otherwise only a look at them tells they are there. */
++static __fi bool mtvu_results_interrupt(u32 fbrst)
++{
++	return !GSIMR.SIGMSK || !GSIMR.FINISHMSK || (fbrst & 0x0C00);
++}
++
++static __fi u32 mtvu_result_cycles(void)
++{
++	return vu1Thread.quietPrograms < MTVU_QUIET_PROGRAMS ? MTVU_RESULT_CYCLES : MTVU_QUIET_RESULT_CYCLES;
++}
++
++/* The event mtvu_execute_vu asked for. The programs started since half the time are left for another, so
++ * that a frame's thousand take few events. */
++void mtvu_results_due(void)
++{
++	VU_Thread* const t = &vu1Thread;
++	const u32 within = mtvu_result_cycles();
++	u32 until = t->results_taken;
++	while (until != t->results_started && cpuRegs.cycle - t->results[until & (MTVU_RESULTS - 1)].started >= within / 2)
++		until++;
++	mtvu_take_results(until);
++	if (until != t->results_started)
++		CPU_INT(VU_MTVU_BUSY, (s32)(t->results[until & (MTVU_RESULTS - 1)].started + within - cpuRegs.cycle));
+ }
+ 
+ /* ---- the worker ---- */
+ 
++/* Where the program running, or the next one, leaves its results. */
++static __fi MtvuResult* mtvu_result(void)
++{
++	return &vu1Thread.results[(u32)retro_atomic_load_relaxed_int(&vu1Thread.ato_results_done) & (MTVU_RESULTS - 1)];
++}
++
++static void mtvu_publish_result(void)
++{
++	MtvuResult* const r = mtvu_result();
++	r->interrupts |= (u32)retro_atomic_exchange_int(&vu1Thread.mtvuInterrupts, 0);
++	r->cycles      = (u32)vuRegs[1].cycle;
++	retro_atomic_store_release_int(&vu1Thread.ato_results_done, retro_atomic_load_relaxed_int(&vu1Thread.ato_results_done) + 1);
++}
++
+ static void mtvu_execute_ring(void)
+ {
+ 	VU_Thread* t = &vu1Thread;
+@@ -300,22 +407,12 @@ static void mtvu_execute_ring(void)
+ 						if (addr != -1)
+ 							vuRegs[1].VI[REG_TPC].UL = addr & 0x7FF;
+ 						CpuVU1->SetStartPC(vuRegs[1].VI[REG_TPC].UL << 3);
+-						/* The EE side clears VPU_STAT's VU1 busy bit in MTVU
+-						 * mode, and the interpreter's loop ends at once on a
+-						 * clear bit: it would run nothing and every GS packet
+-						 * would arrive empty. So the interpreter-style
+-						 * providers get it set for the program, and their E
+-						 * bit clears it. microVU1 never clears it itself -- it
+-						 * signals the end through MTVU_INT_VU_EBIT -- so for
+-						 * it the bit would stick and the game would wait for
+-						 * VU1 forever. */
+-						if (CpuVU1->is_interpreter)
+-							vuRegs[0].VI[REG_VPU_STAT].UL |= 0x0100;
++						/* The interpreter's loop runs while this is set, and its E bit clears it. */
++						t->vuRunning = true;
+ 						CpuVU1->Execute(vu1RunCycles);
+ 						gif_path_finish_mtvu(&gifUnit.gifPath[GIF_PATH_1], true);
+ 						retro_asym_eventcount_notify(&t->ecXGkick); /* a path-1 packet for the GS */
+-						retro_atomic_store_release_int(&t->vuCycles[t->vuCycleIdx], (int)vuRegs[1].cycle);
+-						t->vuCycleIdx = (t->vuCycleIdx + 1) & 3;
++						mtvu_publish_result();
+ 					}
+ 					break;
+ 				/* The ring slot is the snapshot the EE stored in place
+@@ -405,8 +502,7 @@ void mtvu_shutdown(void)
+ 
+ void mtvu_reset(void)
+ {
+-	size_t i;
+-	vu1Thread.vuCycleIdx = 0;
++	s_programsPending    = 0;
+ 	s_kickPending        = false; /* the ring is being cleared */
+ 	s_vifPartialOpen     = false; /* a load brings vifUnpackBuffer back with it */
+ 	retro_atomic_store_release_int(&vu1Thread.ato_write_pos, 0);
+@@ -415,11 +511,18 @@ void mtvu_reset(void)
+ 	vu1Thread.read_pos = 0;
+ 	memset(&vu1Thread.vif, 0, sizeof(vu1Thread.vif));
+ 	memset(&vu1Thread.vifRegs, 0, sizeof(vu1Thread.vifRegs));
+-	for (i = 0; i < 4; ++i)
+-		retro_atomic_store_release_int(&vu1Thread.vuCycles[i], 0);
+ 	retro_atomic_store_release_int(&vu1Thread.mtvuInterrupts, 0);
+-	retro_atomic_store_release_int(&vu1Thread.ato_gsSignalHead, 0);
+-	retro_atomic_store_release_int(&vu1Thread.ato_gsSignalTail, 0);
++	memset(vu1Thread.results, 0, sizeof(vu1Thread.results));
++	retro_atomic_store_release_int(&vu1Thread.ato_results_done, 0);
++	vu1Thread.results_started = 0;
++	vu1Thread.results_taken   = 0;
++	memset(vu1Thread.vuCycles, 0, sizeof(vu1Thread.vuCycles));
++	vu1Thread.vuCycleIdx    = 0;
++	vu1Thread.interrupts    = 0;
++	vu1Thread.quietPrograms = MTVU_QUIET_PROGRAMS;
++	vu1Thread.gsLabel       = 0;
++	vu1Thread.gsSignalCount = 0;
++	memset(vu1Thread.gsSignals, 0, sizeof(vu1Thread.gsSignals));
+ }
+ 
+ void mtvu_open(void)
+@@ -456,9 +559,10 @@ void mtvu_close(void)
+ /* Saving and loading states. */
+ bool mtvuFreeze(SaveStateBase* s)
+ {
+-	size_t i;
+-	u32 gsInterrupts;
+-	u64 gsSignal, gsLabel;
++	VU_Thread* const t = &vu1Thread;
++	/* The results not taken yet: the worker is done with them, but the EE has yet to look. */
++	u32 waiting = t->results_started - t->results_taken;
++	u32 i;
+ 
+ 	if (!(SaveState_FreezeTag(s, "MTVU")))
+ 		return false;
+@@ -471,76 +575,62 @@ bool mtvuFreeze(SaveStateBase* s)
+ 	 * copied the PRE-load contents and woke the worker to write them
+ 	 * back while the EE loaded the new ones into the same memory and
+ 	 * cleared the same microVU1 -- and its unconditional Clear threw
+-	 * away the keep-code path runahead takes every frame. Only the
+-	 * worker's own VIF masks need the loaded values; the worker is
++	 * away the keep-code path runahead takes every frame. The worker is
+ 	 * idle, and the next publish orders these stores as it does
+ 	 * mtvu_reset's. */
+ 	if (!SaveState_IsSaving(s))
+-	{
+ 		mtvu_reset();
+-		vu1Thread.vif.MaskCol = vif1.MaskCol;
+-		vu1Thread.vif.MaskRow = vif1.MaskRow;
+-	}
+-	/* Each of these loads, freezes and stores back, so a load restores
+-	 * what the state holds rather than the zeros the reset just wrote. */
+-	for (i = 0; i < 4; ++i)
++	else if (!EMU_THREAD_VU1)
+ 	{
+-		unsigned int v = (unsigned int)retro_atomic_load_acquire_int(&vu1Thread.vuCycles[i]);
+-		SaveState_Freeze(s, v);
+-		retro_atomic_store_release_int(&vu1Thread.vuCycles[i], (int)v);
++		t->vif.MaskCol = vif1.MaskCol;
++		t->vif.MaskRow = vif1.MaskRow;
+ 	}
+-
+-	gsInterrupts = (u32)retro_atomic_load_acquire_int(&vu1Thread.mtvuInterrupts);
+-	SaveState_Freeze(s, gsInterrupts);
+-	retro_atomic_store_release_int(&vu1Thread.mtvuInterrupts, (int)gsInterrupts);
+-	/* The state holds one pending signal, the oldest, with 0 for none:
+-	 * the format of the single slot this queue replaced. The worker is
+-	 * idle, and on load mtvu_reset has emptied the queue. */
+-	{
+-		const s32 head = retro_atomic_load_acquire_int(&vu1Thread.ato_gsSignalHead);
+-		const s32 tail = retro_atomic_load_acquire_int(&vu1Thread.ato_gsSignalTail);
+-		gsSignal = (head != tail) ? vu1Thread.gsSignalSlots[tail & (MTVU_SIGNAL_SLOTS - 1)] : 0;
+-	}
+-	SaveState_Freeze(s, gsSignal);
+-	if (SaveState_IsLoading(s) && gsSignal != 0)
++	/* The worker's own rows, which its unpacks in difference mode move on. */
++	SaveState_Freeze(s, t->vif.MaskCol);
++	SaveState_Freeze(s, t->vif.MaskRow);
++	SaveState_Freeze(s, t->vuCycles);
++	SaveState_Freeze(s, t->vuCycleIdx);
++	SaveState_Freeze(s, t->interrupts);
++	SaveState_Freeze(s, t->quietPrograms);
++	SaveState_Freeze(s, t->gsLabel);
++	SaveState_Freeze(s, t->gsSignals);
++	SaveState_Freeze(s, t->gsSignalCount);
++	SaveState_Freeze(s, waiting);
++	if (waiting > MTVU_RESULTS)
++		return false;
++	/* The oldest first. A load's go from the ring's start, where the reset left it. */
++	for (i = 0; i < waiting; i++)
++		SaveState_Freeze(s, t->results[(t->results_taken + i) & (MTVU_RESULTS - 1)]);
++	if (SaveState_IsLoading(s))
+ 	{
+-		vu1Thread.gsSignalSlots[0] = gsSignal;
+-		retro_atomic_store_release_int(&vu1Thread.ato_gsSignalTail, 0);
+-		retro_atomic_store_release_int(&vu1Thread.ato_gsSignalHead, 1);
++		/* They index what a file says. */
++		t->vuCycleIdx    &= 3;
++		t->gsSignalCount  = pcsx2_min_u(t->gsSignalCount, MTVU_SIGNAL_SLOTS);
++		for (i = 0; i < waiting; i++)
++			t->results[i].signal_count = pcsx2_min_u(t->results[i].signal_count, MTVU_RESULT_SIGNALS);
++		t->results_started = waiting;
++		retro_atomic_store_release_int(&t->ato_results_done, (int)waiting);
+ 	}
+-	gsLabel = (u64)retro_atomic_load_acquire_64(&vu1Thread.gsLabel);
+-	SaveState_Freeze(s, gsLabel);
+-	retro_atomic_store_release_64(&vu1Thread.gsLabel, (int64_t)gsLabel);
+-
+-	/* The worker indexes vuCycles[4] with it and masks only after the
+-	 * store, so a restored value must be in range already. */
+-	SaveState_Freeze(s, vu1Thread.vuCycleIdx);
+-	if (SaveState_IsLoading(s))
+-		vu1Thread.vuCycleIdx &= 3;
+ 
+ 	return SaveState_IsOkay(s);
+ }
+ 
+-/* What the worker handed the EE: GS Signal, Finish and Label, and VU1's
+- * E and T bits. The atomic handoff is with Gif_HandlerAD_MTVU below. */
++/* What the programs whose results were taken hand the EE: GS Signal, Finish and Label, and VU1's E, T and
++ * D bits. */
+ void mtvu_get_changes(void)
+ {
+-	const u32 interrupts = (u32)retro_atomic_load_relaxed_int(&vu1Thread.mtvuInterrupts);
++	VU_Thread* const t = &vu1Thread;
++	const u32 interrupts = t->interrupts;
+ 	if (!interrupts)
+ 		return;
++	t->interrupts = 0;
+ 
+ 	if (interrupts & MTVU_INT_SIGNAL)
+ 	{
+-		s32 tail = retro_atomic_load_relaxed_int(&vu1Thread.ato_gsSignalTail);
+-		s32 head;
+-		/* Clear the flag before looking at the head: a push after the
+-		 * look sets it again with its fetch_or, which comes after this
+-		 * fetch_and, so no signal waits on a clear flag. */
+-		retro_atomic_fetch_and_int(&vu1Thread.mtvuInterrupts, ~MTVU_INT_SIGNAL);
+-		head = retro_atomic_load_acquire_int(&vu1Thread.ato_gsSignalHead);
+-		while (tail != head)
++		u32 i;
++		for (i = 0; i < t->gsSignalCount; i++)
+ 		{
+-			const u64 signal     = vu1Thread.gsSignalSlots[tail & (MTVU_SIGNAL_SLOTS - 1)];
++			const u64 signal     = t->gsSignals[i];
+ 			const u32 signalMsk  = (u32)(signal >> 32);
+ 			const u32 signalData = (u32)signal;
+ 			if (gsCSRload() & GS_CSR_SIGNAL)
+@@ -551,7 +641,7 @@ void mtvu_get_changes(void)
+ 				 * the queue and the flag up, and take them then. */
+ 				if (gifUnit.gsSIGNAL.queued)
+ 				{
+-					retro_atomic_fetch_or_int(&vu1Thread.mtvuInterrupts, MTVU_INT_SIGNAL);
++					t->interrupts |= MTVU_INT_SIGNAL;
+ 					break;
+ 				}
+ 				gifUnit.gsSIGNAL.queued  = true;
+@@ -566,14 +656,12 @@ void mtvu_get_changes(void)
+ 				if (!GSIMR.SIGMSK)
+ 					hwIntcIrq(INTC_GS);
+ 			}
+-			/* The slot is read: the worker may reuse it. */
+-			tail = (tail + 1) & MTVU_SIGNAL_POS_MASK;
+-			retro_atomic_store_release_int(&vu1Thread.ato_gsSignalTail, tail);
+ 		}
++		t->gsSignalCount -= i;
++		memmove(t->gsSignals, &t->gsSignals[i], t->gsSignalCount * sizeof(t->gsSignals[0]));
+ 	}
+ 	if (interrupts & MTVU_INT_FINISH)
+ 	{
+-		retro_atomic_fetch_and_int(&vu1Thread.mtvuInterrupts, ~MTVU_INT_FINISH);
+ 		gifUnit.gsFINISH.gsFINISHFired   = false;
+ 		gifUnit.gsFINISH.gsFINISHPending = true;
+ 
+@@ -582,77 +670,50 @@ void mtvu_get_changes(void)
+ 	}
+ 	if (interrupts & MTVU_INT_LABEL)
+ 	{
+-		u64 label;
+-		u32 labelMsk, labelData;
+-		/* The flag is cleared before gsLabel is taken, or the worker could
+-		 * merge in more and leave it with the flag clear. A second label
+-		 * coalesces; at worst the flag is seen with gsLabel already 0. */
+-		retro_atomic_fetch_and_int(&vu1Thread.mtvuInterrupts, ~MTVU_INT_LABEL);
+-		label     = (u64)retro_atomic_exchange_64(&vu1Thread.gsLabel, 0);
+-		labelMsk  = (u32)(label >> 32);
+-		labelData = (u32)label;
++		const u32 labelMsk  = (u32)(t->gsLabel >> 32);
++		const u32 labelData = (u32)t->gsLabel;
++		t->gsLabel       = 0;
+ 		GSSIGLBLID.LBLID = (GSSIGLBLID.LBLID & ~labelMsk) | (labelData & labelMsk);
+ 	}
+ 	if (interrupts & MTVU_INT_VU_EBIT)
+ 	{
+-		retro_atomic_fetch_and_int(&vu1Thread.mtvuInterrupts, ~MTVU_INT_VU_EBIT);
+ 		if (EMU_INSTANT_VU1)
+ 			vuRegs[0].VI[REG_VPU_STAT].UL &= ~0xFF00;
+ 	}
+-	if (interrupts & MTVU_INT_VU_TBIT)
++	if (interrupts & (MTVU_INT_VU_TBIT | MTVU_INT_VU_DBIT))
+ 	{
+-		retro_atomic_fetch_and_int(&vu1Thread.mtvuInterrupts, ~MTVU_INT_VU_TBIT);
+ 		vuRegs[0].VI[REG_VPU_STAT].UL &= ~0xFF00;
+-		vuRegs[0].VI[REG_VPU_STAT].UL |= 0x0400;
+-		hwIntcIrq(7);
++		if (interrupts & MTVU_INT_VU_TBIT)
++			vuRegs[0].VI[REG_VPU_STAT].UL |= 0x0400;
++		if (interrupts & MTVU_INT_VU_DBIT)
++			vuRegs[0].VI[REG_VPU_STAT].UL |= 0x0200;
++		hwIntcIrq(INTC_VU1);
+ 	}
+ }
+ 
+ /* The A+D writes on path 1 the GIF acts on, from the worker (Gif_Unit.c,
+- * gif_path_execute_mtvu), handed to the EE in mtvu_get_changes. */
++ * gif_path_execute_mtvu), left among the program's results. */
+ void Gif_HandlerAD_MTVU(u8* pMem)
+ {
++	MtvuResult* const r = mtvu_result();
+ 	const u8   reg  = pMem[8] & 0x7f;
+ 	const u32* data = (const u32*)pMem;
+ 
+ 	if (reg == GIF_A_D_REG_SIGNAL)
+ 	{
+-		/* Single producer (this thread), single consumer (the EE, in
+-		 * mtvu_get_changes), so a push is a slot store and a release
+-		 * store of the head, and nothing waits: an EE asleep in
+-		 * mtvu_wait_vu cannot pop until this ring item is done. Full
+-		 * means MTVU_SIGNAL_SLOTS signals the game has not
+-		 * acknowledged, where the GIF would have stalled on the second;
+-		 * the new one is dropped, as upstream drops every second. */
+-		const s32 head = retro_atomic_load_relaxed_int(&vu1Thread.ato_gsSignalHead);
+-		const s32 tail = retro_atomic_load_acquire_int(&vu1Thread.ato_gsSignalTail);
+-		if (mtvu_signal_count(head, tail) < MTVU_SIGNAL_SLOTS)
+-		{
+-			vu1Thread.gsSignalSlots[head & (MTVU_SIGNAL_SLOTS - 1)] = ((u64)data[1] << 32) | data[0];
+-			retro_atomic_store_release_int(&vu1Thread.ato_gsSignalHead, (head + 1) & MTVU_SIGNAL_POS_MASK);
+-		}
+-		retro_atomic_fetch_or_int(&vu1Thread.mtvuInterrupts, MTVU_INT_SIGNAL);
++		/* The GIF would have stalled on the second one until the game acknowledged the first. */
++		if (r->signal_count < MTVU_RESULT_SIGNALS)
++			r->signals[r->signal_count++] = ((u64)data[1] << 32) | data[0];
++		r->interrupts |= MTVU_INT_SIGNAL;
+ 	}
+ 	else if (reg == GIF_A_D_REG_FINISH)
+-		retro_atomic_fetch_or_int(&vu1Thread.mtvuInterrupts, MTVU_INT_FINISH);
++		r->interrupts |= MTVU_INT_FINISH;
+ 	else if (reg == GIF_A_D_REG_LABEL)
+ 	{
+-		/* Label updates coalesce: merge against the freshly observed
+-		 * value each round of the CAS. */
+-		const u32 labelData = data[0];
+-		const u32 labelMsk  = data[1];
+-		for (;;)
+-		{
+-			const u64 existing     = (u64)retro_atomic_load_acquire_64(&vu1Thread.gsLabel);
+-			const u32 existingData = (u32)existing;
+-			const u32 existingMsk  = (u32)(existing >> 32);
+-			const u32 wantedData   = (existingData & ~labelMsk) | (labelData & labelMsk);
+-			const u32 wantedMsk    = existingMsk | labelMsk;
+-			const u64 wanted       = ((u64)wantedMsk << 32) | wantedData;
+-			if (retro_atomic_cas_64(&vu1Thread.gsLabel, (int64_t)existing, (int64_t)wanted))
+-				break;
+-		}
+-		retro_atomic_fetch_or_int(&vu1Thread.mtvuInterrupts, MTVU_INT_LABEL);
++		/* Label updates coalesce. */
++		const u32 mask = data[1];
++		r->label       = ((u64)((u32)(r->label >> 32) | mask) << 32) | ((u32)r->label & ~mask) | (data[0] & mask);
++		r->interrupts |= MTVU_INT_LABEL;
+ 	}
+ }
+ 
+@@ -683,8 +744,16 @@ void mtvu_wait_vu(void)
+ 
+ void mtvu_execute_vu(u32 vu_addr, u32 vif_top, u32 vif_itop, u32 fbrst)
+ {
++	VU_Thread* const t = &vu1Thread;
++	MtvuResult* r;
+ 	u32 cycles, skip_cycles;
+ 	mtvu_get_changes(); /* clear any pending interrupts */
++	if (t->results_started - t->results_taken == MTVU_RESULTS)
++		mtvu_take_results(t->results_taken + MTVU_RESULTS / 2);
++	r = &t->results[t->results_started & (MTVU_RESULTS - 1)];
++	memset(r, 0, sizeof(*r));
++	r->started = cpuRegs.cycle;
++	t->results_started++;
+ 	mtvu_reserve(5);
+ 	mtvu_write(MTVU_VU_EXECUTE);
+ 	mtvu_write(vu_addr);
+@@ -693,18 +762,22 @@ void mtvu_execute_vu(u32 vu_addr, u32 vif_top, u32 vif_itop, u32 fbrst)
+ 	mtvu_write(fbrst);
+ 	mtvu_publish();
+ 	gif_unit_transfer(GIF_TRANS_MTVU, NULL, 0);
+-	mtvu_kick_start();
++	s_kickPending = true;
++	if (++s_programsPending == MTVU_BATCH_PROGRAMS)
++		mtvu_kick_start();
+ 	cycles      = pcsx2_max_i(mtvu_vu_cycles(), 4u);
+ 	skip_cycles = pcsx2_min_i(cycles, 3000u);
+ 	cpuRegs.cycle   += skip_cycles * emu_hot_ee_cycle_skip;
+ 	vuRegs[0].cycle += skip_cycles * emu_hot_ee_cycle_skip;
+-	mtvu_get_changes();
+ 
+ 	if (!EMU_INSTANT_VU1)
+ 	{
+ 		vuRegs[0].VI[REG_VPU_STAT].UL |= 0x100;
+ 		CPU_INT(VU_MTVU_BUSY, cycles);
+ 	}
++	/* The first of those the EE waits for: whatever changes the answer takes the results first. */
++	else if (t->results_started - t->results_taken == 1 && mtvu_results_interrupt(fbrst))
++		CPU_INT(VU_MTVU_BUSY, mtvu_result_cycles());
+ }
+ 
+ /* VIF1's unpacks (Vif_Unpack.c). */
+diff --git a/pcsx2/MTVU.h b/pcsx2/MTVU.h
+index 78b195f71..bb25ccf89 100644
+--- a/pcsx2/MTVU.h
++++ b/pcsx2/MTVU.h
+@@ -32,12 +32,32 @@
+ #define MTVU_INT_LABEL   (1 << 2)
+ #define MTVU_INT_VU_EBIT (1 << 3)
+ #define MTVU_INT_VU_TBIT (1 << 4)
++#define MTVU_INT_VU_DBIT (1 << 5)
+ 
+ /* GS Signal commands the EE has not taken yet, a power of two. Without
+  * MTVU a second SIGNAL while CSR.SIGNAL is set stalls the GIF until the
+  * game acknowledges the first; the worker cannot stall, so it queues. */
+ #define MTVU_SIGNAL_SLOTS 16
+ 
++/* Programs whose results the EE has yet to take, a power of two. */
++#define MTVU_RESULTS 1024
++/* The signals of one program that are kept: more, with none acknowledged between them, are dropped. */
++#define MTVU_RESULT_SIGNALS 4
++
++/* What one VU1 program hands the EE. The EE takes it when the game looks, or when its own clock says so if
++ * the game asked for an interrupt: never when the worker happens to be done, so that every computer sees
++ * the same in the same cycle. */
++typedef struct MtvuResult
++{
++	u64 started;  /* the EE's cycle then: the EE's to write, the rest the worker's */
++	u64 label;    /* the GS Labels merged, the mask above the data */
++	u64 signals[MTVU_RESULT_SIGNALS]; /* the same */
++	u32 signal_count;
++	u32 interrupts; /* MTVU_INT_* */
++	u32 cycles;
++	u32 pad;
++} MtvuResult;
++
+ typedef struct VU_Thread
+ {
+ 	u32 buffer[MTVU_BUFFER_SIZE];
+@@ -61,18 +81,24 @@ typedef struct VU_Thread
+ 	/* GS -> VU1: a path-1 packet was popped. The waiter wants to know
+ 	 * that progress happened, not how much. */
+ 	retro_asym_eventcount_t ecP1Progress;
+-	retro_atomic_int_t vuCycles[4]; /* the VU cycle stealing hack */
+-	u32 vuCycleIdx;
+ 	u32 vuFBRST;
++	/* The worker's: MTVU_INT_VU_* of the program running, which microVU1's code sets, and whether an
++	 * interpreter's still runs, in place of VPU_STAT's bit, which is the EE's. */
++	retro_atomic_int_t mtvuInterrupts;
++	bool vuRunning;
+ 
+-	retro_atomic_int_t mtvuInterrupts; /* MTVU_INT_* */
+-	retro_atomic_64_t  gsLabel;        /* the GS Label command */
+-	/* The GS Signal commands, oldest first: the worker pushes at the
+-	 * head, the EE pops at the tail. Positions run modulo twice the
+-	 * slot count, so full and empty differ. */
+-	u64 gsSignalSlots[MTVU_SIGNAL_SLOTS];
+-	retro_atomic_int_t ato_gsSignalHead; /* published by the worker */
+-	retro_atomic_int_t ato_gsSignalTail; /* published by the EE */
++	/* Programs run modulo MTVU_RESULTS, counted as they are started, done and taken. */
++	MtvuResult results[MTVU_RESULTS];
++	PCSX2_ALIGN(__cachelinesize) retro_atomic_int_t ato_results_done; /* published by the worker */
++	PCSX2_ALIGN(__cachelinesize) u32 results_started;                 /* the EE's own, with all below */
++	u32 results_taken;
++	u32 vuCycles[4]; /* the VU cycle stealing hack */
++	u32 vuCycleIdx;
++	u32 interrupts;  /* MTVU_INT_* taken and not acted on yet */
++	u32 quietPrograms; /* those taken since the last that signalled, up to MTVU_QUIET_PROGRAMS */
++	u64 gsLabel;
++	u64 gsSignals[MTVU_SIGNAL_SLOTS]; /* the oldest first */
++	u32 gsSignalCount;
+ } VU_Thread;
+ 
+ #ifdef __cplusplus
+diff --git a/pcsx2/R5900.c b/pcsx2/R5900.c
+index 809082776..dfd46c5f5 100644
+--- a/pcsx2/R5900.c
++++ b/pcsx2/R5900.c
+@@ -319,7 +319,13 @@ static __fi bool _cpuTestInterrupts(void)
+ 			{
+ 				cpuRegs.interrupt             &= ~(1 << VU_MTVU_BUSY);
+ 				cpuRegs.dmastall              &= ~(1 << VU_MTVU_BUSY);
+-				vuRegs[0].VI[REG_VPU_STAT].UL &= ~0xFF00;
++				if (EMU_INSTANT_VU1)
++					mtvu_results_due();
++				else
++				{
++					vuRegs[0].VI[REG_VPU_STAT].UL &= ~0xFF00;
++					mtvu_take_all_results();
++				}
+ 			}
+ 			else
+ 			{
+diff --git a/pcsx2/VMManager.c b/pcsx2/VMManager.c
+index 1b7c4ca9b..3c4429d8b 100644
+--- a/pcsx2/VMManager.c
++++ b/pcsx2/VMManager.c
+@@ -1328,6 +1328,7 @@ void vm_apply_settings(void)
+ }
+ 
+ bool vm_mtvu_menu_default    = true;
++bool vm_mtvu_always          = false;
+ bool vm_fastmem_menu_default = true;
+ 
+ 
+@@ -1434,7 +1435,7 @@ static void SetMTVUAndAffinityControlDefault(Pcsx2Config* c) { (void)c; }
+  * that never arrives (boot hang). */
+ bool vm_mtvu_hardware_allowed(void)
+ {
+-	return cpu_features_get_core_amount_physical() >= 3;
++	return vm_mtvu_always || cpu_features_get_core_amount_physical() >= 3;
+ }
+ 
+ void vm_set_vm_thread(sthread_t* thread)
+diff --git a/pcsx2/VMManager.h b/pcsx2/VMManager.h
+index 08bdeaff6..a6282f0c4 100644
+--- a/pcsx2/VMManager.h
++++ b/pcsx2/VMManager.h
+@@ -97,6 +97,7 @@ void vm_entry_point_compiling_on_cpu_thread(void);
+ 
+ /* The pcsx2_mtvu and fastmem options, kept through a settings reset. */
+ extern bool vm_mtvu_menu_default;
++extern bool vm_mtvu_always; /* on a CPU with too few cores for it too: computers that run in step run alike */
+ extern bool vm_fastmem_menu_default;
+ 
+ #ifdef __cplusplus
+diff --git a/pcsx2/VU0.c b/pcsx2/VU0.c
+index dd8cf680e..22ff04180 100644
+--- a/pcsx2/VU0.c
++++ b/pcsx2/VU0.c
+@@ -186,6 +186,8 @@ void CTC2(void) {
+ 			vuRegs[0].VI[REG_R].UL = ((cpuRegs.GPR.r[_Rt_].UL[0] & 0x7FFFFF) | 0x3F800000);
+ 			break;
+ 		case REG_FBRST:
++			if (EMU_THREAD_VU1)
++				mtvu_take_all_results();
+ 			vuRegs[0].VI[REG_FBRST].UL = cpuRegs.GPR.r[_Rt_].UL[0] & 0x0C0C;
+ 			if (cpuRegs.GPR.r[_Rt_].UL[0] & 0x2) /* VU0 Reset */
+ 				vu0ResetRegs();
+diff --git a/pcsx2/VU1micro.c b/pcsx2/VU1micro.c
+index f4173d277..35616a842 100644
+--- a/pcsx2/VU1micro.c
++++ b/pcsx2/VU1micro.c
+@@ -35,8 +35,12 @@ void vu1Finish(bool add_cycles)
+ 	if (EMU_THREAD_VU1)
+ 	{
+ 		if (EMU_INSTANT_VU1 || add_cycles)
++		{
+ 			mtvu_wait_vu();
+-		mtvu_get_changes();
++			mtvu_take_all_results();
++		}
++		else
++			mtvu_get_changes();
+ 		return;
+ 	}
+ 	vu1cycles = vuRegs[1].cycle;
+diff --git a/pcsx2/VU1microInterp.c b/pcsx2/VU1microInterp.c
+index edee04512..661cc2fd2 100644
+--- a/pcsx2/VU1microInterp.c
++++ b/pcsx2/VU1microInterp.c
+@@ -18,6 +18,7 @@
+ #include "Common.h"
+ #include "common/Pcsx2Defs.h"
+ 
++#include "MTVU.h"
+ #include "VUmicro.h"
+ #include "ps2/HwInternal.h"
+ 
+@@ -69,6 +70,14 @@ static void vu_program_ended(VURegs* VU)
+ #ifdef REWIND_LAB
+ 	lab_vu1_program_end(VU);
+ #endif
++	if (EMU_THREAD_VU1)
++	{
++		/* VPU_STAT, the VIF and the clock are the EE's: it learns of the end from the program's results. */
++		if (VU->xgkickenable)
++			_vuXGKICKTransfer(0, true);
++		vu1Thread.vuRunning = false;
++		return;
++	}
+ 	vuRegs[0].VI[REG_VPU_STAT].UL &= ~0x100;
+ 	vif1Regs.stat.VEW = false;
+ 
+@@ -106,6 +115,11 @@ static void interp_vu1_set_start_pc(u32 startPC)
+ 	vuRegs[1].start_pc = startPC;
+ }
+ 
++static __fi bool vu1_runs(void)
++{
++	return EMU_THREAD_VU1 ? vu1Thread.vuRunning : (vuRegs[0].VI[REG_VPU_STAT].UL & 0x100) != 0;
++}
++
+ static void interp_vu1_execute(u32 cycles)
+ {
+ 	const u64 fpcr = emu_fpcr_set_vu(1);
+@@ -118,7 +132,7 @@ static void interp_vu1_execute(u32 cycles)
+ 
+ 	while ((vuRegs[1].cycle - startcycles) < cycles)
+ 	{
+-		if (!(vuRegs[0].VI[REG_VPU_STAT].UL & 0x100))
++		if (!vu1_runs())
+ 		{
+ 			if (vuRegs[1].branch == 1)
+ 			{
+@@ -133,7 +147,8 @@ static void interp_vu1_execute(u32 cycles)
+ 		vu_go_on(&vuRegs[1], vu1_pairs, &turns, startcycles + cycles, VU1_PROGMASK, 1);
+ 	}
+ 	vuRegs[1].VI[REG_TPC].UL >>= 3;
+-	vuRegs[1].nextBlockCycles = (vuRegs[1].cycle - cpuRegs.cycle) + 1;
++	if (!EMU_THREAD_VU1)
++		vuRegs[1].nextBlockCycles = (vuRegs[1].cycle - cpuRegs.cycle) + 1;
+ 	emu_fpcr_restore(fpcr);
+ }
+ 
+diff --git a/pcsx2/VUcompiled.c b/pcsx2/VUcompiled.c
+index 4c14d91af..62b0ef4a0 100755
+--- a/pcsx2/VUcompiled.c
++++ b/pcsx2/VUcompiled.c
+@@ -4,6 +4,7 @@
+ #include "Common.h"
+ #include "common/FPControl.h"
+ 
++#include "HotConfig.h"
+ #include "VUcompiled.h"
+ #include "VUmicro.h"
+ #include "VUpipes.h"
+@@ -63,6 +64,12 @@ static void vu_settle_unit(int unit)
+ 	vu_settle(&vuRegs[unit]);
+ }
+ 
++static void vu_wait_for_vu1(void)
++{
++	if (EMU_THREAD_VU1)
++		mtvu_wait_vu();
++}
++
+ /* A unit's pipelines say what is in flight and when it lands; where in their rings the entries lie, and
+  * what the ones that landed held, depends on who ran the program. Queues from the first place, the rest
+  * zero. */
+@@ -145,6 +152,7 @@ VuCompiler vu_compiler =
+ 	vu_step_until,
+ 	vu_finish,
+ 	vu_settle_unit,
++	vu_wait_for_vu1,
+ 	NULL,
+ 	NULL
+ };
+diff --git a/pcsx2/VUcompiled.h b/pcsx2/VUcompiled.h
+index 497938a3f..3faa646b6 100755
+--- a/pcsx2/VUcompiled.h
++++ b/pcsx2/VUcompiled.h
+@@ -3,7 +3,7 @@
+  * The core offers it the units' state and how a pair of instructions is described; the frontend, when it
+  * has a compiler for this computer, fills in `run`. What it compiles computes exactly what VUstep.h does,
+  * cycles and flags included, so the two take turns on one program: whatever isn't compiled is stepped.
+- * Everything here is called on the thread that runs the unit. */
++ * Everything here is called on the thread that runs the unit: VU0's the EE's, VU1's its own while it has one. */
+ 
+ #ifndef PCSX2_VUCOMPILED_H
+ #define PCSX2_VUCOMPILED_H
+@@ -14,7 +14,7 @@
+ #define REWIND_ENVIRONMENT_VU_COMPILER (0x20000 | 0x5655)
+ 
+ /* Changes with anything below, and with VURegs. */
+-#define VU_COMPILER_VERSION 1
++#define VU_COMPILER_VERSION 2
+ 
+ /* `run`'s answer: the program came to its end, all but its flush; otherwise how many pairs to step
+  * before asking again, none when it stopped for the caller to look at the unit. */
+@@ -49,6 +49,8 @@ typedef struct VuCompiler
+ 	void (*step_until)(int unit, u64 cycle);
+ 	void (*finish)(int unit);
+ 	void (*settle)(int unit);
++	/* For VU0, before it reaches VU1's registers: until VU1 has run all it was given. */
++	void (*wait_for_vu1)(void);
+ 
+ 	/* The frontend's. `run` goes on from the unit's state, TPC in bytes, while its cycle is before `until`. */
+ 	u32 (*run)(int unit, u64 until);
+diff --git a/pcsx2/VUmicro.h b/pcsx2/VUmicro.h
+index 877e97cd2..da6a447c6 100644
+--- a/pcsx2/VUmicro.h
++++ b/pcsx2/VUmicro.h
+@@ -111,6 +111,9 @@ extern void vu_memory_release(const struct VirtualMemoryManager* main_map);
+  * publishes it with mtvu_write_mem_commit; the _micro/_data_mem forms copy
+  * from a buffer. */
+ extern void mtvu_wait_vu(void);
++/* The results of the programs started: the EE has them all from here on, or those due by its clock. */
++extern void mtvu_take_all_results(void);
++extern void mtvu_results_due(void);
+ /* Pcsx2Config.c: the host rounding mode a VU unit runs under: set
+  * returns the mode it replaced, for restore to put back. Whether VU1 runs
+  * on its own thread is EMU_THREAD_VU1, in HotConfig.h. */
+diff --git a/pcsx2/VUops.c b/pcsx2/VUops.c
+index 274749c9d..8acd7946b 100644
+--- a/pcsx2/VUops.c
++++ b/pcsx2/VUops.c
+@@ -343,7 +343,11 @@ static __fi u32* GET_VU_MEM(VURegs* VU, u32 addr)
+ 	if (VU == &vuRegs[1])
+ 		return (u32*)(vuRegs[1].Mem + (addr & 0x3fff));
+ 	else if (addr & 0x4000)
++	{
++		if (EMU_THREAD_VU1)
++			mtvu_wait_vu();
+ 		return (u32*)((u8*)vuRegs[1].VF + (addr & 0x3ff)); /* get VF and VI regs (they're mapped to 0x4xx0 in VU0 mem!) */
++	}
+ 	return (u32*)(vuRegs[0].Mem + (addr & 0xfff)); /* for addr 0x0000 to 0x4000 just wrap around */
+ }
+ 
+@@ -1129,22 +1133,13 @@ void _vuXGKICKTransfer(s32 cycles, bool flush)
+ 			transfersize = pcsx2_min_i(transfersize, vuRegs[1].xgkickdiff / 0x10);
+ 		}
+ 
+-		/* Would be "nicer" to do the copy until it's all up, */
+-		/* however this really screws up PATH3 masking stuff */
+-		/* So lets just do it the other way :) */
+-		/*if (EMU_THREAD_VU1)
+-		{
+-			if ((transfersize * 0x10) < vuRegs[1].xgkicksizeremaining)
+-				gif_path_copy(&gifUnit.gifPath[GIF_PATH_1], &vuRegs[1].Mem[vuRegs[1].xgkickaddr], transfersize * 0x10);
+-			else
+-				gif_unit_transfer(GIF_TRANS_XGKICK, &vuRegs[1].Mem[vuRegs[1].xgkickaddr], transfersize * 0x10);
+-		}
+-		else*/
+-		/* { */
++		/* On VU1's thread a tag is looked at once all of it is there. */
++		if (EMU_THREAD_VU1 && (transfersize * 0x10) < vuRegs[1].xgkicksizeremaining)
++			gif_path_copy(&gifUnit.gifPath[GIF_PATH_1], &vuRegs[1].Mem[vuRegs[1].xgkickaddr], transfersize * 0x10);
++		else
+ 			gif_unit_transfer(GIF_TRANS_XGKICK, &vuRegs[1].Mem[vuRegs[1].xgkickaddr], transfersize * 0x10);
+-		/* } */
+ 
+-		if ((vuRegs[0].VI[REG_VPU_STAT].UL & 0x100) && flush)
++		if ((EMU_THREAD_VU1 ? vu1Thread.vuRunning : (vuRegs[0].VI[REG_VPU_STAT].UL & 0x100) != 0) && flush)
+ 			vuRegs[1].cycle += transfersize * 2;
+ 
+ 		vuRegs[1].xgkickcyclecount -= transfersize * 2;
+@@ -1157,9 +1152,10 @@ void _vuXGKICKTransfer(s32 cycles, bool flush)
+ 		else
+ 		{
+ 			vuRegs[1].xgkickenable = false;
+-			vuRegs[0].VI[REG_VPU_STAT].UL &= ~(1 << 12);
++			if (!EMU_THREAD_VU1)
++				vuRegs[0].VI[REG_VPU_STAT].UL &= ~(1 << 12);
+ 			/* Check if VIF is waiting for the GIF to not be busy */
+-			if (vif1Regs.stat.VGW)
++			if (!EMU_THREAD_VU1 && vif1Regs.stat.VGW)
+ 			{
+ 				vif1Regs.stat.VGW = false;
+ 				CPU_INT(DMAC_VIF1, 8);
+@@ -1188,7 +1184,8 @@ static __ri void _vuXGKICK(VURegs* VU)
+ 	/* XGKick command counts as one cycle for the transfer. */
+ 	/* Can be tested with Resident Evil: Outbreak, Kingdom Hearts, CART Fury. */
+ 	VU->xgkickcyclecount     = 1;
+-	vuRegs[0].VI[REG_VPU_STAT].UL |= (1 << 12);
++	if (!EMU_THREAD_VU1)
++		vuRegs[0].VI[REG_VPU_STAT].UL |= (1 << 12);
+ }
+ 
+ static __ri void _vuXTOP(VURegs* VU)
+diff --git a/pcsx2/VUstep.h b/pcsx2/VUstep.h
+index 3df006110..6937fa104 100755
+--- a/pcsx2/VUstep.h
++++ b/pcsx2/VUstep.h
+@@ -10,6 +10,8 @@
+ 
+ #include <string.h>
+ 
++#include "HotConfig.h"
++#include "MTVU.h"
+ #include "VUcompiled.h"
+ #include "VUops.h"
+ #include "VUpipes.h"
+@@ -235,6 +237,15 @@ static __fi void vu_run_halves(VURegs* VU, const VuPair* p, u32 upper, u32 lower
+ /* The bits that raise an interrupt on the EE when it asked for them: `enable` in FBRST, `stat` in VPU_STAT. */
+ static __fi void vu_stop_bit(VURegs* VU, u32 enable, u32 stat, int irq)
+ {
++	if (irq == INTC_VU1 && EMU_THREAD_VU1)
++	{
++		if (vu1Thread.vuFBRST & enable)
++		{
++			retro_atomic_fetch_or_int(&vu1Thread.mtvuInterrupts, stat == 0x400 ? MTVU_INT_VU_TBIT : MTVU_INT_VU_DBIT);
++			VU->ebit = 1;
++		}
++		return;
++	}
+ 	if (!(vuRegs[0].VI[REG_FBRST].UL & enable))
+ 		return;
+ 	vuRegs[0].VI[REG_VPU_STAT].UL |= stat;
+diff --git a/tests/mtvu/main.c b/tests/mtvu/main.c
+index 74df61e5c..728b12e91 100644
+--- a/tests/mtvu/main.c
++++ b/tests/mtvu/main.c
+@@ -7,13 +7,15 @@
+  *   - a micro-memory write reaches VU1 memory after a Clear of its
+  *     range, and a data write lands, in order with a program after them;
+  *   - a program runs at its address with the VIF's TOP and ITOP, and
+- *     finishes its path-1 packet; an interpreter-style VU1 (the only one
+- *     a Switch 2 build has) is given VPU_STAT's busy bit for it, which
+- *     microVU1 is not;
++ *     finishes its path-1 packet; it is marked as running meanwhile, and
++ *     VPU_STAT, the EE's, is left alone;
+  *   - an unpack hands the unpacker the data and VIF1's registers as the
+  *     EE had them;
+  *   - more packets than the ring holds go through, so it wraps;
+- *   - a GS SIGNAL, FINISH and LABEL from the worker reach the EE. */
++ *   - a program's GS SIGNAL, FINISH and LABEL reach the EE when it takes
++ *     the results and never before, however long the worker has been done;
++ *     with an interrupt asked for, an event takes them;
++ *   - a state holds the results not taken, and a load has them again. */
+ #include <stdio.h>
+ #include <string.h>
+ 
+@@ -31,6 +33,7 @@
+ PCSX2_ALIGN(16) u8 g_RealGSMem[PS2MEM_GS_REGS];
+ Gif_Unit gifUnit;
+ PCSX2_ALIGN(16) vifStruct vif0, vif1;
++VifUnpackBuffer vifUnpackBuffer[2];
+ VURegs vuRegs[2];
+ cpuRegisters cpuRegs;
+ u32 emu_hot;
+@@ -42,13 +45,29 @@ retro_log_printf_t log_cb = log_stub;
+ static int irqs_gs, finished, transfers, xgkicks_finished;
+ static u32 vu_start_pc, vu_cleared_addr, vu_cleared_size, unpack_bytes, unpack_first;
+ static u16 unpack_num;
+-static int programs;
++static int programs, ran_running;
++static const u8* program_ads; /* what the next program writes: three A+D, then nothing */
++static u8 state[0x10000];
+ 
+ static void vu_set_start_pc(u32 pc) { vu_start_pc = pc; }
+-static void vu_execute(u32 cycles) { (void)cycles; programs++; vuRegs[1].cycle = 40; }
++static void vu_execute(u32 cycles) { (void)cycles; 
++	programs++;
++	ran_running       = vu1Thread.vuRunning;
++	vuRegs[1].cycle = 40;
++	if (program_ads)
++	{
++		u8 ad[16];
++		int i;
++		for (i = 0; i < 3; i++)
++		{
++			memcpy(ad, program_ads + i * 16, sizeof(ad));
++			Gif_HandlerAD_MTVU(ad);
++		}
++		program_ads = NULL;
++	}
++}
+ static void vu_clear(u32 addr, u32 size) { vu_cleared_addr = addr; vu_cleared_size = size; }
+ static const struct VUmicroCpu vu1_stub = { 1, 1, NULL, NULL, vu_set_start_pc, vu_execute, vu_clear, NULL };
+-static const struct VUmicroCpu vu1_rec_stub = { 1, 0, NULL, NULL, vu_set_start_pc, vu_execute, vu_clear, NULL };
+ const struct VUmicroCpu* CpuVU1 = &vu1_stub;
+ 
+ void dvif_unpack(int idx, const u8* data, int isFill)
+@@ -64,6 +83,8 @@ u32  gif_unit_transfer(GIF_TRANSFER_TYPE type, u8* pMem, u32 size) { (void)type;
+ void Gif_FinishIRQ(void) { finished++; }
+ void hwIntcIrq(int n) { if (n == INTC_GS) irqs_gs++; }
+ void cpuSetNextEventDelta(s32 delta) { (void)delta; }
++extern int vu1_events; /* stubs.c */
++
+ s32 WorkEventCount_SpinBudget(void) { return 0; }
+ 
+ static int fails;
+@@ -74,7 +95,8 @@ static void run_once(int round)
+ 	static u8 micro[256];
+ 	u32 data[4] = { 0xCAFEF00D, 2, 3, 4 };
+ 	int i;
+-	u8 ad[16];
++	static u8 ads[3 * 16];
++	SaveStateBase s;
+ 
+ 	mtvu_init();
+ 	mtvu_reset();
+@@ -88,13 +110,8 @@ static void run_once(int round)
+ 	vuRegs[0].VI[REG_VPU_STAT].UL &= ~0x100u;
+ 	mtvu_execute_vu(0x12, 7, 9, 0);
+ 	mtvu_wait_vu();
+-	CHECK(vuRegs[0].VI[REG_VPU_STAT].UL & 0x100, "an interpreter VU1 runs with VPU_STAT's busy bit set");
+-	vuRegs[0].VI[REG_VPU_STAT].UL &= ~0x100u;
+-	CpuVU1 = &vu1_rec_stub;
+-	mtvu_execute_vu(0x12, 7, 9, 0);
+-	mtvu_wait_vu();
+-	CpuVU1 = &vu1_stub;
+-	CHECK(!(vuRegs[0].VI[REG_VPU_STAT].UL & 0x100), "microVU1 is not given VPU_STAT's busy bit");
++	CHECK(ran_running, "a program runs marked as running");
++	CHECK(!(vuRegs[0].VI[REG_VPU_STAT].UL & 0x100), "and VPU_STAT is not touched");
+ 	CHECK(vu_cleared_addr == 0x100 && vu_cleared_size == sizeof(micro), "micro write clears its range");
+ 	CHECK(!memcmp(&vuRegs[1].Micro[0x100], micro, sizeof(micro)), "micro write lands");
+ 	CHECK(!memcmp(&vuRegs[1].Mem[0x40], data, sizeof(data)), "data write lands");
+@@ -125,21 +142,50 @@ static void run_once(int round)
+ 		CHECK(vuRegs[1].Mem[0] == (u8)2047 && vuRegs[1].Mem[0x3FFF] == (u8)2047, "the last write is the one in memory");
+ 	}
+ 
+-	/* The worker's A+D writes, as Gif_Unit.c hands them over. */
+-	memset(ad, 0, sizeof(ad));
+-	ad[0] = 0x05; ad[4] = 0x0F; ad[8] = 0x62; /* LABEL 5, mask 0xF */
+-	Gif_HandlerAD_MTVU(ad);
+-	ad[8] = 0x61;                             /* FINISH */
+-	Gif_HandlerAD_MTVU(ad);
+-	ad[0] = 0x03; ad[4] = 0xFF; ad[8] = 0x60; /* SIGNAL 3, mask 0xFF */
+-	Gif_HandlerAD_MTVU(ad);
+-	irqs_gs = finished = 0;
++	/* A program's A+D writes, as Gif_Unit.c hands them over. */
++	memset(ads, 0, sizeof(ads));
++	ads[0]  = 0x05; ads[4]  = 0x0F; ads[8]  = 0x62; /* LABEL 5, mask 0xF */
++	ads[24] = 0x61;                                 /* FINISH */
++	ads[32] = 0x03; ads[36] = 0xFF; ads[40] = 0x60; /* SIGNAL 3, mask 0xFF */
++	mtvu_take_all_results();
++	irqs_gs = finished = vu1_events = 0;
++	GSSIGLBLID.LBLID = GSSIGLBLID.SIGID = 0;
+ 	GSCSRr = 0; /* SIGNAL clear, so the signal is taken rather than queued */
++	GSIMR.SIGMSK = GSIMR.FINISHMSK = 1;
++	program_ads = ads;
++	mtvu_execute_vu(0, 0, 0, 0);
++	mtvu_wait_vu();
+ 	mtvu_get_changes();
++	CHECK(!finished && !irqs_gs && GSSIGLBLID.LBLID == 0, "a program done is not told of before the EE takes its results");
++	CHECK(vu1_events == 0, "nor by an event when nothing may interrupt");
++
++	memset(&s, 0, sizeof(s));
++	s.memory    = state;
++	s.is_saving = true;
++	CHECK(mtvuFreeze(&s), "a state is saved");
++	s.idx       = 0;
++	s.is_saving = false;
++	CHECK(mtvuFreeze(&s), "and loaded");
++	CHECK(!finished, "a load tells nothing either");
++
++	mtvu_take_all_results();
+ 	CHECK(GSSIGLBLID.LBLID == 5, "LABEL reaches the register");
+ 	CHECK(finished == 1, "FINISH reaches the GIF");
+-	CHECK(GSSIGLBLID.SIGID == 3 && irqs_gs == 1, "SIGNAL reaches the register and raises the GS interrupt");
+-	CHECK(retro_atomic_load_acquire_int(&vu1Thread.mtvuInterrupts) == 0, "and every flag is taken");
++	CHECK(GSSIGLBLID.SIGID == 3 && irqs_gs == 0, "SIGNAL reaches the register, and is masked");
++	CHECK(vu1Thread.interrupts == 0 && vu1Thread.gsSignalCount == 0, "and every flag is taken");
++
++	GSIMR.SIGMSK = 0;
++	program_ads = ads;
++	GSCSRr      = 0;
++	cpuRegs.cycle += 1000;
++	mtvu_execute_vu(0, 0, 0, 0);
++	CHECK(vu1_events == 1, "an event is asked for when SIGNAL may interrupt");
++	cpuRegs.cycle += 1000;
++	mtvu_results_due();
++	CHECK(finished == 1 && vu1_events == 2, "a program started just before it waits for the next");
++	cpuRegs.cycle += 1000000;
++	mtvu_results_due();
++	CHECK(finished == 2 && vu1_events == 2 && irqs_gs == 1, "one long started is told of, and interrupts");
+ 
+ 	mtvu_close();
+ 	CHECK(!mtvu_is_open(), "close");
+diff --git a/tests/mtvu/stubs.c b/tests/mtvu/stubs.c
+index ada661c35..e8e3cb326 100644
+--- a/tests/mtvu/stubs.c
++++ b/tests/mtvu/stubs.c
+@@ -5,12 +5,21 @@ void retro_faulthandler_unregister_thread(void) { }
+ 
+ #include "Common.h"
+ #include "SaveState.h"
++#include <string.h>
+ 
+ PCSX2_ALIGN(__pagealignsize) u8 eeHw[PS2MEM_HARDWARE];
+ 
+-/* Instant VU1 here, so no event is ever scheduled. */
+-void CPU_INT(EE_EventType n, s32 ecycle) { (void)n; (void)ecycle; }
++/* The events asked for to take the results of programs. */
++int vu1_events;
++void CPU_INT(EE_EventType n, s32 ecycle) { (void)ecycle; if (n == VU_MTVU_BUSY) vu1_events++; }
+ 
+-/* Savestates are not exercised. */
+-void SaveState_FreezeMem(SaveStateBase *s, void *data, int size) { (void)s; (void)data; (void)size; }
+-bool SaveState_FreezeTag(SaveStateBase *s, const char *src) { (void)s; (void)src; return false; }
++/* A state is its bytes in a row, which the test makes room for. */
++void SaveState_FreezeMem(SaveStateBase *s, void *data, int size)
++{
++	if (SaveState_IsSaving(s))
++		memcpy(&s->memory[s->idx], data, size);
++	else
++		memcpy(data, &s->memory[s->idx], size);
++	s->idx += size;
++}
++bool SaveState_FreezeTag(SaveStateBase *s, const char *src) { (void)s; (void)src; return true; }

@@ -1,0 +1,580 @@
+The vector units' interpreters offer their work to a compiler of the frontend's (pcsx2/VUcompiled.h). When the frontend
+answers the private environment call at a game's loading with a `run`, the interpreters ask it to go on with the program
+before each stretch, and step the pairs it leaves to them; without one nothing changes. The two compute the same, cycles,
+stalls and flags included, so computers with and without a compiler, or with different ones, play one match.
+
+For their states to be the same too, saving one first puts the pipelines in the one order that says what is in flight and
+clears what no longer means anything. A jump to a register wraps the program counter as a branch does, and a program
+starts without the sticky flags in its status pipeline, which only FSSET puts there.
+
+diff --git a/Makefile.common b/Makefile.common
+index 8a7a3f240..ff1c05e29 100644
+--- a/Makefile.common
++++ b/Makefile.common
+@@ -273,6 +273,7 @@ SOURCES_C += \
+ 	$(LRPS2_DIR)/Gif_Unit.c \
+ 	$(LRPS2_DIR)/FiFo.c \
+ 	$(LRPS2_DIR)/VU0micro.c \
++	$(LRPS2_DIR)/VUcompiled.c \
+ 	$(LRPS2_DIR)/VU0microInterp.c \
+ 	$(LRPS2_DIR)/VU1micro.c \
+ 	$(LRPS2_DIR)/VU1microInterp.c \
+diff --git a/libretro/main.c b/libretro/main.c
+index aed61a2e4..eb0cf4a3d 100644
+--- a/libretro/main.c
++++ b/libretro/main.c
+@@ -51,6 +51,7 @@
+ #include "../pcsx2/IopBios.h"
+ #include "../pcsx2/R5900.h"
+ #include "../pcsx2/VUmicro.h"
++#include "../pcsx2/VUcompiled.h"
+ #include "../pcsx2/vtlb.h"
+ #include "../pcsx2/Host.h"
+ 
+@@ -2854,6 +2855,8 @@ bool retro_load_game(const struct retro_game_info* game)
+ 	const char* system_base = NULL;
+ 	int format;
+ 
++	environ_cb(REWIND_ENVIRONMENT_VU_COMPILER, &vu_compiler);
++
+ 	/* No game yet: its patches' options are hidden until it is named. */
+ 	retro_atomic_store_release_int(&patch_game_found, 0);
+ 	retro_atomic_store_release_int(&patch_ttt_features, 0);
+diff --git a/pcsx2/CMakeLists.txt b/pcsx2/CMakeLists.txt
+index 177bb8c00..df2809b7b 100644
+--- a/pcsx2/CMakeLists.txt
++++ b/pcsx2/CMakeLists.txt
+@@ -170,6 +170,7 @@ set(pcsx2Sources
+ 	VU0.c
+ 	VUmicro.c
+ 	VU0micro.c
++	VUcompiled.c
+ 	VU0microInterp.c
+ 	VU1micro.c
+ 	VU1microInterp.c
+diff --git a/pcsx2/VU0micro.c b/pcsx2/VU0micro.c
+index 8657f05de..0b0ff5dec 100644
+--- a/pcsx2/VU0micro.c
++++ b/pcsx2/VU0micro.c
+@@ -52,7 +52,8 @@ void vu0ExecMicro(u32 addr)
+ 	STATUS = vuRegs[0].VI[REG_STATUS_FLAG].UL;
+ 	vuRegs[0].clipflag   = CLIP;
+ 	vuRegs[0].macflag    = MAC;
+-	vuRegs[0].statusflag = STATUS;
++	/* The sticky bits are only in flight between an FSSET and its landing. */
++	vuRegs[0].statusflag = STATUS & 0x3F;
+ 
+ 	/* Copy flags to micro instances, since they may be out of sync if COP2 has run. */
+ 	/* We do this at program start time, because COP2 can't execute until the program has completed, */
+diff --git a/pcsx2/VU0microInterp.c b/pcsx2/VU0microInterp.c
+index d308dc99c..309f08cfc 100644
+--- a/pcsx2/VU0microInterp.c
++++ b/pcsx2/VU0microInterp.c
+@@ -37,8 +37,12 @@ static VuPair vu0_pairs[VU0_PROGSIZE / 8];
+ /* VU0microInterpreter */
+ /* -------------------------------------------------------------------------------------- */
+ 
++void vu0_step_until(u64 cycle) { vu_interpret_until(&vuRegs[0], vu0_pairs, cycle, VU0_PROGMASK, 0); }
++void vu0_finish(void) { vu_end_program(&vuRegs[0]); }
++
+ static void interp_vu0_reset(void)
+ {
++	vu_micro_written(0);
+ 	vuRegs[0].fmacwritepos = 0;
+ 	vuRegs[0].fmacreadpos = 0;
+ 	vuRegs[0].fmaccount = 0;
+@@ -55,13 +59,13 @@ static void interp_vu0_execute(u32 cycles)
+ {
+ 	const u64 fpcr = emu_fpcr_set_vu(0);
+ 	const int cycle_rate = emu_hot_ee_cycle_rate;
+-	VuReady ready;
++	VuTurns turns;
+ 	u64 startcycles;
+ 
+ 	vuRegs[0].VI[REG_TPC].UL <<= 3;
+ 	vuRegs[0].flags &= ~VUFLAG_MFLAGSET;
+ 	startcycles = vuRegs[0].cycle;
+-	vu_ready_start(&vuRegs[0], &ready);
++	vu_turns_start(&turns);
+ 	while ((vuRegs[0].cycle - startcycles) < cycles)
+ 	{
+ 		if (!(vuRegs[0].VI[REG_VPU_STAT].UL & 0x1))
+@@ -77,7 +81,7 @@ static void interp_vu0_execute(u32 cycles)
+ 		if (vuRegs[0].flags & VUFLAG_MFLAGSET)
+ 			break;
+ 
+-		vu_step(&vuRegs[0], vu0_pairs, &ready, VU0_PROGMASK, 0);
++		vu_go_on(&vuRegs[0], vu0_pairs, &turns, startcycles + cycles, VU0_PROGMASK, 0);
+ 	}
+ 
+ 	vuRegs[0].VI[REG_TPC].UL >>= 3;
+@@ -117,7 +121,12 @@ static void interp_vu0_execute(u32 cycles)
+ }
+ 
+ static void interp_vu0_shutdown(void) {}
+-static void interp_vu0_clear(u32 addr, u32 size) { (void)addr; (void)size; }
++static void interp_vu0_clear(u32 addr, u32 size)
++{
++	(void)addr;
++	(void)size;
++	vu_micro_written(0);
++}
+ 
+ const struct VUmicroCpu vucpu_interp_vu0 =
+ {
+diff --git a/pcsx2/VU1microInterp.c b/pcsx2/VU1microInterp.c
+index 745416d1a..edee04512 100644
+--- a/pcsx2/VU1microInterp.c
++++ b/pcsx2/VU1microInterp.c
+@@ -87,8 +87,12 @@ static void vu_program_ended(VURegs* VU)
+ 
+ static VuPair vu1_pairs[VU1_PROGSIZE / 8];
+ 
++void vu1_step_until(u64 cycle) { vu_interpret_until(&vuRegs[1], vu1_pairs, cycle, VU1_PROGMASK, 1); }
++void vu1_finish(void) { vu_end_program(&vuRegs[1]); }
++
+ static void interp_vu1_reset(void)
+ {
++	vu_micro_written(1);
+ 	vuRegs[1].fmacwritepos = 0;
+ 	vuRegs[1].fmacreadpos = 0;
+ 	vuRegs[1].fmaccount = 0;
+@@ -105,12 +109,12 @@ static void interp_vu1_set_start_pc(u32 startPC)
+ static void interp_vu1_execute(u32 cycles)
+ {
+ 	const u64 fpcr = emu_fpcr_set_vu(1);
+-	VuReady ready;
++	VuTurns turns;
+ 	u64 startcycles;
+ 
+ 	vuRegs[1].VI[REG_TPC].UL <<= 3;
+ 	startcycles = vuRegs[1].cycle;
+-	vu_ready_start(&vuRegs[1], &ready);
++	vu_turns_start(&turns);
+ 
+ 	while ((vuRegs[1].cycle - startcycles) < cycles)
+ 	{
+@@ -126,7 +130,7 @@ static void interp_vu1_execute(u32 cycles)
+ #ifdef REWIND_LAB
+ 		lab_vu1_pair(&vuRegs[1]);
+ #endif
+-		vu_step(&vuRegs[1], vu1_pairs, &ready, VU1_PROGMASK, 1);
++		vu_go_on(&vuRegs[1], vu1_pairs, &turns, startcycles + cycles, VU1_PROGMASK, 1);
+ 	}
+ 	vuRegs[1].VI[REG_TPC].UL >>= 3;
+ 	vuRegs[1].nextBlockCycles = (vuRegs[1].cycle - cpuRegs.cycle) + 1;
+@@ -134,7 +138,12 @@ static void interp_vu1_execute(u32 cycles)
+ }
+ 
+ static void interp_vu1_shutdown(void) {}
+-static void interp_vu1_clear(u32 addr, u32 size) { (void)addr; (void)size; }
++static void interp_vu1_clear(u32 addr, u32 size)
++{
++	(void)addr;
++	(void)size;
++	vu_micro_written(1);
++}
+ 
+ const struct VUmicroCpu vucpu_interp_vu1 =
+ {
+diff --git a/pcsx2/VUcompiled.c b/pcsx2/VUcompiled.c
+new file mode 100755
+index 000000000..4c14d91af
+--- /dev/null
++++ b/pcsx2/VUcompiled.c
+@@ -0,0 +1,150 @@
++#include <stddef.h>
++#include <string.h>
++
++#include "Common.h"
++#include "common/FPControl.h"
++
++#include "VUcompiled.h"
++#include "VUmicro.h"
++#include "VUpipes.h"
++
++static void vu_describe(int unit, int upper, u32 code, VuHalfFacts* facts)
++{
++	VURegs* const VU = &vuRegs[unit];
++	const u32 code_before = VU->code;
++	_VURegsNum regs;
++
++	memset(&regs, 0, sizeof(regs));
++	VU->code = code;
++	if (upper)
++		(unit ? VU1regs_UPPER_OPCODE : VU0regs_UPPER_OPCODE)[code & 0x3f](&regs);
++	else
++		(unit ? VU1regs_LOWER_OPCODE : VU0regs_LOWER_OPCODE)[code >> 25](&regs);
++	VU->code = code_before;
++
++	facts->pipe             = regs.pipe;
++	facts->vf_write         = regs.VFwrite;
++	facts->vf_write_lanes   = regs.VFwxyzw;
++	facts->vf_read[0]       = regs.VFread0;
++	facts->vf_read[1]       = regs.VFread1;
++	facts->vf_read_lanes[0] = regs.VFr0xyzw & 15;
++	facts->vf_read_lanes[1] = regs.VFr1xyzw & 15;
++	facts->vi_write         = regs.VIwrite;
++	facts->vi_read          = regs.VIread;
++	facts->cycles           = (u32)regs.cycles;
++	facts->run              = upper ? vu_upper_function(unit, code) : vu_lower_function(unit, code);
++}
++
++static void vu_move_transfer(void)
++{
++	/* None since its XGKICK, in whose own cycle it starts, or since the last pair that moved it. */
++	const s32 cycles = (s32)(vuRegs[1].cycle - vuRegs[1].xgkicklastcycle) - 1;
++	if (cycles > 0)
++		_vuXGKICKTransfer(cycles, false);
++}
++
++static int vu_rounds_toward_zero(void)
++{
++	return fpcr_round_mode(fpcr_get_current()) == FPROUND_CHOP;
++}
++
++static void vu_step_until(int unit, u64 cycle)
++{
++	(unit ? vu1_step_until : vu0_step_until)(cycle);
++}
++
++static void vu_finish(int unit)
++{
++	(unit ? vu1_finish : vu0_finish)();
++}
++
++static void vu_settle_unit(int unit)
++{
++	vu_settle(&vuRegs[unit]);
++}
++
++/* A unit's pipelines say what is in flight and when it lands; where in their rings the entries lie, and
++ * what the ones that landed held, depends on who ran the program. Queues from the first place, the rest
++ * zero. */
++void vu_settle(VURegs* VU)
++{
++	fmacPipe fmac[4];
++	ialuPipe ialu[4];
++	u32 i;
++
++	memset(fmac, 0, sizeof(fmac));
++	for (i = 0; i < VU->fmaccount; i++)
++	{
++		const fmacPipe* const from = &VU->fmac[(VU->fmacreadpos + i) & VU_QUEUE_MASK];
++		fmacPipe* const f = &fmac[i];
++		/* Field by field: the struct has padding. */
++		f->regupper   = from->regupper;
++		f->reglower   = from->reglower;
++		f->flagreg    = from->flagreg & ((1 << REG_STATUS_FLAG) | (1 << REG_CLIP_FLAG));
++		f->xyzwupper  = from->regupper ? from->xyzwupper : 0;
++		f->xyzwlower  = from->reglower ? from->xyzwlower : 0;
++		f->sCycle     = from->sCycle;
++		f->Cycle      = from->Cycle;
++		f->macflag    = from->macflag;
++		f->statusflag = (from->flagreg & (1 << REG_STATUS_FLAG)) ? from->statusflag : from->statusflag & 0xF;
++		f->clipflag   = (from->flagreg & (1 << REG_CLIP_FLAG)) ? from->clipflag : 0;
++	}
++	memcpy(VU->fmac, fmac, sizeof(fmac));
++	VU->fmacreadpos  = 0;
++	VU->fmacwritepos = VU->fmaccount & VU_QUEUE_MASK;
++
++	memset(ialu, 0, sizeof(ialu));
++	for (i = 0; i < VU->ialucount; i++)
++	{
++		const ialuPipe* const from = &VU->ialu[(VU->ialureadpos + i) & VU_QUEUE_MASK];
++		ialu[i].reg    = from->reg;
++		ialu[i].sCycle = from->sCycle;
++		ialu[i].Cycle  = from->Cycle;
++	}
++	memcpy(VU->ialu, ialu, sizeof(ialu));
++	VU->ialureadpos  = 0;
++	VU->ialuwritepos = VU->ialucount & VU_QUEUE_MASK;
++
++	if (!VU->fdiv.enable)
++		memset(&VU->fdiv, 0, sizeof(VU->fdiv));
++	else
++		VU->fdiv.statusflag &= 0x30;
++	if (!VU->efu.enable)
++		memset(&VU->efu, 0, sizeof(VU->efu));
++	if (VU->VIBackupCycles == 0)
++	{
++		VU->VIOldValue  = 0;
++		VU->VIRegNumber = 0;
++	}
++	if (VU->branch == 0)
++		VU->branchpc = 0;
++	if (!VU->takedelaybranch)
++		VU->delaybranchpc = 0;
++	if (!VU->xgkickenable)
++	{
++		VU->xgkickaddr          = 0;
++		VU->xgkickdiff          = 0;
++		VU->xgkicksizeremaining = 0;
++		VU->xgkicklastcycle     = 0;
++		VU->xgkickcyclecount    = 0;
++		VU->xgkickendpacket     = 0;
++	}
++	VU->code = 0;
++}
++
++VuCompiler vu_compiler =
++{
++	VU_COMPILER_VERSION,
++	sizeof(VURegs),
++	offsetof(VURegs, fmac),
++	offsetof(VURegs, ialucount),
++	vuRegs,
++	vu_describe,
++	vu_move_transfer,
++	vu_rounds_toward_zero,
++	vu_step_until,
++	vu_finish,
++	vu_settle_unit,
++	NULL,
++	NULL
++};
+diff --git a/pcsx2/VUcompiled.h b/pcsx2/VUcompiled.h
+new file mode 100755
+index 000000000..497938a3f
+--- /dev/null
++++ b/pcsx2/VUcompiled.h
+@@ -0,0 +1,74 @@
++/* A frontend's compiler for the vector units' micro programs, in place of stepping through them.
++ *
++ * The core offers it the units' state and how a pair of instructions is described; the frontend, when it
++ * has a compiler for this computer, fills in `run`. What it compiles computes exactly what VUstep.h does,
++ * cycles and flags included, so the two take turns on one program: whatever isn't compiled is stepped.
++ * Everything here is called on the thread that runs the unit. */
++
++#ifndef PCSX2_VUCOMPILED_H
++#define PCSX2_VUCOMPILED_H
++
++#include "VUops.h"
++
++/* The frontend's environment call this is offered through: RETRO_ENVIRONMENT_PRIVATE and a number of ours. */
++#define REWIND_ENVIRONMENT_VU_COMPILER (0x20000 | 0x5655)
++
++/* Changes with anything below, and with VURegs. */
++#define VU_COMPILER_VERSION 1
++
++/* `run`'s answer: the program came to its end, all but its flush; otherwise how many pairs to step
++ * before asking again, none when it stopped for the caller to look at the unit. */
++#define VU_RAN_TO_THE_END 0x80000000u
++
++/* One half of a pair: the instruction and what it reads and writes, as _VURegsNum has it. */
++typedef struct VuHalfFacts
++{
++	u32 pipe;
++	u32 vf_write, vf_write_lanes;
++	u32 vf_read[2], vf_read_lanes[2];
++	u32 vi_write, vi_read;
++	u32 cycles;
++	FnPtr_VuVoid run; /* runs the unit's `code` on its registers */
++} VuHalfFacts;
++
++typedef struct VuCompiler
++{
++	u32 version;
++	u32 unit_bytes;     /* sizeof(VURegs) */
++	u32 pipes_at;       /* offsetof(VURegs, fmac) */
++	u32 last_field_at;  /* offsetof(VURegs, ialucount) */
++	VURegs* units;
++
++	void (*describe)(int unit, int upper, u32 code, VuHalfFacts* facts);
++	/* Moves VU1's transfer to the GIF on to its cycle. */
++	void (*move_transfer)(void);
++	/* Whether the thread's floats round toward zero, which wasm's code has to imitate. */
++	int (*rounds_toward_zero)(void);
++	/* Steps pairs, TPC in bytes, up to `cycle`; ends a program that ran its last pair; puts the pipelines'
++	 * queues in the one order that says the same. For checking compiled code against the interpreter. */
++	void (*step_until)(int unit, u64 cycle);
++	void (*finish)(int unit);
++	void (*settle)(int unit);
++
++	/* The frontend's. `run` goes on from the unit's state, TPC in bytes, while its cycle is before `until`. */
++	u32 (*run)(int unit, u64 until);
++	/* The unit's micro memory was written. */
++	void (*forget)(int unit);
++} VuCompiler;
++
++extern VuCompiler vu_compiler;
++
++/* What the interpreters share with it. */
++extern void vu0_step_until(u64 cycle);
++extern void vu1_step_until(u64 cycle);
++extern void vu0_finish(void);
++extern void vu1_finish(void);
++extern void vu_settle(VURegs* VU);
++
++static __fi void vu_micro_written(int unit)
++{
++	if (vu_compiler.forget)
++		vu_compiler.forget(unit);
++}
++
++#endif
+diff --git a/pcsx2/VUmicroMem.c b/pcsx2/VUmicroMem.c
+index ced6126ca..b105576ad 100644
+--- a/pcsx2/VUmicroMem.c
++++ b/pcsx2/VUmicroMem.c
+@@ -18,6 +18,7 @@
+ #include "Common.h"
+ #include "../common/Align.h"
+ #include "VUmicro.h"
++#include "VUcompiled.h"
+ 
+ PCSX2_ALIGN(16) VURegs vuRegs[2];
+ 
+@@ -78,7 +79,13 @@ void vu_memory_reset(void)
+ bool vuMicroFreeze(SaveStateBase *s)
+ {
+ 	if(SaveState_IsSaving(s))
++	{
+ 		mtvu_wait_vu();
++		if (CpuVU0->is_interpreter)
++			vu_settle(&vuRegs[0]);
++		if (CpuVU1->is_interpreter)
++			vu_settle(&vuRegs[1]);
++	}
+ 
+ 	if (!(SaveState_FreezeTag(s,  "vuMicroRegs" )))
+ 		return false;
+@@ -189,6 +196,7 @@ bool vuMicroFreeze(SaveStateBase *s)
+ 				vuRegs[i].fmaccount = 0;
+ 			if (vuRegs[i].ialucount > 4)
+ 				vuRegs[i].ialucount = 0;
++			vu_micro_written((int)i);
+ 		}
+ 	}
+ 
+diff --git a/pcsx2/VUops.c b/pcsx2/VUops.c
+index 2823edd38..274749c9d 100644
+--- a/pcsx2/VUops.c
++++ b/pcsx2/VUops.c
+@@ -606,11 +606,11 @@ static __fi void _vuFCGET(VURegs* VU)
+ 	VU->VI[_It_].US[0] = VU->VI[REG_CLIP_FLAG].UL & 0x0FFF;
+ }
+ 
++static __fi u32 _programMask(const VURegs* VU) { return (VU == &vuRegs[1]) ? VU1_PROGMASK : VU0_PROGMASK; }
++
+ static s32 _branchAddr(VURegs* VU)
+ {
+-	s32 bpc = VU->VI[REG_TPC].SL + (_Imm11_ * 8);
+-	bpc &= (VU == &vuRegs[1]) ? 0x3fff : 0x0fff;
+-	return bpc;
++	return (VU->VI[REG_TPC].SL + (_Imm11_ * 8)) & _programMask(VU);
+ }
+ 
+ static __fi void _setBranch(VURegs* VU, u32 bpc)
+@@ -764,14 +764,14 @@ static __ri void _vuBAL(VURegs* VU)
+ 
+ static __ri void _vuJR(VURegs* VU)
+ {
+-	u32 bpc = VU->VI[_Is_].US[0] * 8;
++	const u32 bpc = (VU->VI[_Is_].US[0] * 8) & _programMask(VU);
+ 	_setBranch(VU, bpc);
+ }
+ 
+ /* If this is in a branch delay, the jump isn't taken ( Evil Dead - Fistfull of Boomstick ) */
+ static __ri void _vuJALR(VURegs* VU)
+ {
+-	u32 bpc = VU->VI[_Is_].US[0] * 8;
++	const u32 bpc = (VU->VI[_Is_].US[0] * 8) & _programMask(VU);
+ 
+ 	if (_It_)
+ 	{
+diff --git a/pcsx2/VUstep.h b/pcsx2/VUstep.h
+index adc00063b..3df006110 100755
+--- a/pcsx2/VUstep.h
++++ b/pcsx2/VUstep.h
+@@ -10,6 +10,7 @@
+ 
+ #include <string.h>
+ 
++#include "VUcompiled.h"
+ #include "VUops.h"
+ #include "VUpipes.h"
+ #include "VUvec.h"
+@@ -241,6 +242,14 @@ static __fi void vu_stop_bit(VURegs* VU, u32 enable, u32 stat, int irq)
+ 	VU->ebit = 1;
+ }
+ 
++/* The program ran its last pair: what is in flight lands. */
++static __fi void vu_end_program(VURegs* VU)
++{
++	VU->VIBackupCycles = 0;
++	_vuFlushAll(VU);
++	vu_program_ended(VU);
++}
++
+ /* The pair at TPC. `pairs` holds one per address, `program_mask` wraps the program counter. */
+ static __fi void vu_step(VURegs* const VU, VuPair* const pairs, VuReady* const ready, const u32 program_mask, const int unit)
+ {
+@@ -296,15 +305,62 @@ static __fi void vu_step(VURegs* const VU, VuPair* const pairs, VuReady* const r
+ 	}
+ 
+ 	if (VU->ebit > 0 && VU->ebit-- == 1)
+-	{
+-		VU->VIBackupCycles = 0;
+-		_vuFlushAll(VU);
+-		vu_program_ended(VU);
+-	}
++		vu_end_program(VU);
+ 
+ 	/* The end's flush above empties the queue from its read position, so the write one moves last. */
+ 	if (p->is_fmac)
+ 		VU->fmacwritepos = (VU->fmacwritepos + 1) & VU_QUEUE_MASK;
+ }
+ 
++/* The interpreter's side of a stretch of a program that compiled code runs what it can of (VUcompiled.h). */
++typedef struct VuTurns
++{
++	VuReady ready;  /* the interpreter's, stale once anything else ran */
++	bool stale;
++	u32 steps;      /* pairs to step before asking the compiler again */
++} VuTurns;
++
++static __fi void vu_turns_start(VuTurns* turns)
++{
++	turns->stale = true;
++	turns->steps = 0;
++}
++
++/* Goes on with the program at TPC: as far as compiled code takes it before `until`, or by one pair. */
++static __fi void vu_go_on(VURegs* const VU, VuPair* const pairs, VuTurns* const turns, u64 until, const u32 program_mask, const int unit)
++{
++	if (turns->steps == 0)
++	{
++		if (vu_compiler.run)
++		{
++			const u32 ran = vu_compiler.run(unit, until);
++			turns->stale = true;
++			if (ran & VU_RAN_TO_THE_END)
++				vu_end_program(VU);
++			else
++				turns->steps = ran;
++			if (turns->steps == 0)
++				return;
++		}
++		else
++			turns->steps = ~0u;
++	}
++	if (turns->stale)
++	{
++		vu_ready_start(VU, &turns->ready);
++		turns->stale = false;
++	}
++	turns->steps--;
++	vu_step(VU, pairs, &turns->ready, program_mask, unit);
++}
++
++/* The interpreter alone, up to `cycle`. */
++static void vu_interpret_until(VURegs* const VU, VuPair* const pairs, u64 cycle, const u32 program_mask, const int unit)
++{
++	VuReady ready;
++	vu_ready_start(VU, &ready);
++	while (VU->cycle < cycle)
++		vu_step(VU, pairs, &ready, program_mask, unit);
++}
++
+ #endif

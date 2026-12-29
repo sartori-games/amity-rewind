@@ -6,11 +6,15 @@
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-use crate::consoles::{Console, RewindSpec};
+use crate::ahead;
+use crate::cheats;
+use crate::consoles::{Console, Kind, Netcode, RewindSpec};
 use crate::core::Core;
+use crate::guesses;
 use crate::history::History;
 use crate::machine::{state_checksum, Boot, Machine};
 use crate::pad::Pad;
+use crate::settings::Selection;
 
 pub const DEFAULT_FRAMES: usize = 1200;
 pub const DEFAULT_PLAYERS: usize = 2;
@@ -18,6 +22,8 @@ pub const DEFAULT_PLAYERS: usize = 2;
 pub const DEFAULT_WARMUP_FRAMES: usize = 600;
 /// How far the determinism check replays: longer than any rollback window we would allow.
 const REPLAY_FRAMES: usize = 120;
+/// The script those frames play, the same in every run compared.
+const REPLAY_SEED: usize = 5;
 /// How long the third run plays elsewhere before loading: a few seconds of a different game.
 const WANDER_FRAMES: usize = 211;
 /// Frames played into the history before rewinding through it: ten seconds.
@@ -51,9 +57,28 @@ pub fn scripted_pads(into: &mut Vec<Pad>, players: usize, frame: usize, seed: us
     }));
 }
 
+/// Runs of differing bytes named in a report; the first ones say which part of the machine it is.
+const RUNS_SHOWN: usize = 12;
+/// Equal bytes that end a run: fewer are a value that happens to share some.
+const RUN_GAP_BYTES: usize = 16;
+
+/// Where two states differ, as `start+length` runs.
+pub fn differing_runs(a: &[u8], b: &[u8]) -> String {
+    let mut runs: Vec<(usize, usize)> = Vec::new();
+    for at in a.iter().zip(b).enumerate().filter(|(_, (a, b))| a != b).map(|(at, _)| at) {
+        match runs.last_mut() {
+            Some((_, end)) if at - *end < RUN_GAP_BYTES => *end = at,
+            _ => runs.push((at, at)),
+        }
+    }
+    let shown: Vec<String> = runs.iter().take(RUNS_SHOWN).map(|(start, end)| format!("{start}+{}", end - start + 1)).collect();
+    format!("{} ({} runs, {} and {} bytes long)", shown.join(" "), runs.len(), a.len(), b.len())
+}
+
 /// What rewinding costs, a capture into the history and a step back through it, and whether every step back lands
-/// exactly on the state it captured. A console without a history is measured with MEASURED_REWIND.
-fn measure_history(console: &Console, core: &mut Core, pads: &mut Vec<Pad>, players: usize) -> Result<(), String> {
+/// exactly on the state it captured: where the core missed, if it did, which the caller weighs with its other checks.
+/// A console without a history is measured with MEASURED_REWIND.
+fn measure_history(console: &Console, core: &mut Core, pads: &mut Vec<Pad>, players: usize) -> Result<Option<String>, String> {
     let spec = console.rewind.as_ref().unwrap_or(&MEASURED_REWIND);
     let mut history = History::new(spec, core.state_size());
     let mut captures = Vec::new();
@@ -62,34 +87,37 @@ fn measure_history(console: &Console, core: &mut Core, pads: &mut Vec<Pad>, play
         scripted_pads(pads, players, frame, 3);
         core.set_pads(pads);
         core.run_frame(true);
-        if !history.frame_played() {
-            continue;
-        }
+        let Some(buffer) = history.frame_played(false) else { continue };
         let t = Instant::now();
-        core.save_state(history.capture_buffer()).map_err(|e| e.to_string())?;
+        core.save_state(buffer).map_err(|e| e.to_string())?;
         let saved = t.elapsed();
-        captured.push(state_checksum(history.capture_buffer()));
+        captured.push(state_checksum(buffer));
         let t = Instant::now();
         history.commit();
+        // Waited for, so that the time is the whole work of a capture and the next one is made on its frame.
+        history.depth();
         captures.push(saved + t.elapsed());
     }
     let depth = history.depth();
     println!("history: {depth} of {} captures kept, one every {} frames, in {} MiB", captured.len(), spec.every_frames, spec.bytes_max >> 20);
     let mut steps = Vec::with_capacity(depth);
+    let card = core.save_ram().to_vec();
     let mut state = Vec::new();
     // Two ways to miss: the history giving back other bytes than it was given, or the core not landing on the
     // bytes it loads (a state loaded and saved again differs).
     let mut kept = true;
-    let mut landed = true;
+    let mut missed = None;
     for back in 1..=depth {
         let wanted = captured[captured.len() - 1 - back];
         let t = Instant::now();
         let past = history.step_back().ok_or("the history ended early")?;
         kept &= state_checksum(past) == wanted;
-        core.load_state(past).map_err(|e| e.to_string())?;
+        core.restore(past, &card).map_err(|e| e.to_string())?;
         steps.push(t.elapsed());
         core.save_state(&mut state).map_err(|e| e.to_string())?;
-        landed &= state_checksum(&state) == wanted;
+        if missed.is_none() && state != past {
+            missed = Some(differing_runs(past, &state));
+        }
     }
     report("history capture", captures);
     if !steps.is_empty() {
@@ -98,20 +126,20 @@ fn measure_history(console: &Console, core: &mut Core, pads: &mut Vec<Pad>, play
     if !kept {
         return Err("the history gave back other states than it captured".into());
     }
-    if !landed {
-        return Err("the core did not land on the states it loaded: a state loaded and saved again differs".into());
+    match &missed {
+        None => println!("rewind: every step back landed on the state it captured"),
+        Some(runs) => println!("rewind: a state loaded and saved again DIFFERS at bytes {runs}"),
     }
-    println!("rewind: every step back landed on the state it captured");
-    Ok(())
+    Ok(missed)
 }
 
 /// `dump`: where to write the state after the scripted run, to compare two machines byte by byte when they disagree.
-pub fn run(console: &'static Console, bios: &Path, disc: &Path, frames: usize, warmup: usize, players: usize, dump: Option<&Path>, solo: bool) -> Result<(), String> {
+pub fn run(console: &'static Console, bios: &Path, disc: &Path, frames: usize, warmup: usize, players: usize, dump: Option<&Path>, kind: Kind, settings: &Selection) -> Result<(), String> {
     let work_dir = std::env::temp_dir().join(format!("rewind-bench-{}", std::process::id()));
-    let mut machine = Machine::boot(Boot { console, bios, disc, players, clock: crate::machine::FIXED_CLOCK, solo, work_dir: &work_dir })?;
+    let mut machine = Machine::boot(Boot { console, bios, disc, players, clock: crate::machine::FIXED_CLOCK, kind, settings, work_dir: &work_dir })?;
     let core = &mut machine.core;
     let mut pads = Vec::with_capacity(players);
-    println!("{}: BIOS {}, {:.3} fps, {} Hz audio", console.id, machine.bios_label, core.fps, core.sample_rate);
+    println!("{}: BIOS {}, {:.3} fps, {} Hz audio", console.id, machine.bios_label, core.fps(), core.sample_rate());
 
     for frame in 0..warmup {
         scripted_pads(&mut pads, players, frame, 0);
@@ -146,10 +174,11 @@ pub fn run(console: &'static Console, bios: &Path, disc: &Path, frames: usize, w
     report("frame (replay)", replayed);
     report("save state", saves);
     report("load state", loads);
-    measure_history(console, core, &mut pads, players)?;
+    let missed = measure_history(console, core, &mut pads, players)?;
 
     core.save_state(&mut state).map_err(|e| e.to_string())?;
     let start = state.clone();
+    let card = core.save_ram().to_vec();
     // The way rollback uses a core: one machine runs straight through, another loads an older
     // state and replays the same inputs. Both save every frame, as GGRS asks; every checksum must match.
     // Run 0 goes straight on. Run 1 loads the state right where it was saved, like a rollback.
@@ -165,10 +194,10 @@ pub fn run(console: &'static Console, bios: &Path, disc: &Path, frames: usize, w
             }
         }
         if run > 0 {
-            core.load_state(&start).map_err(|e| e.to_string())?;
+            core.restore(&start, &card).map_err(|e| e.to_string())?;
         }
         for frame in 0..REPLAY_FRAMES {
-            scripted_pads(&mut pads, players, frame, 5);
+            scripted_pads(&mut pads, players, frame, REPLAY_SEED);
             core.set_pads(&pads);
             core.run_frame(true);
             core.save_state(&mut state).map_err(|e| e.to_string())?;
@@ -181,6 +210,20 @@ pub fn run(console: &'static Console, bios: &Path, disc: &Path, frames: usize, w
     }
     if let Some(path) = dump {
         std::fs::write(path, &state).map_err(|e| format!("writing {}: {e}", path.display()))?;
+    }
+    // A rollback replays frames the players have heard already.
+    {
+        let mut sound = Vec::new();
+        core.take_audio(&mut sound);
+        core.run_frame(true);
+        core.take_audio(&mut sound);
+        let heard = sound.len();
+        core.run_frame(false);
+        core.take_audio(&mut sound);
+        println!("sound of a frame: {heard} samples, of one replayed: {}", sound.len());
+        if heard == 0 || !sound.is_empty() {
+            return Err("a replayed frame is heard again".into());
+        }
     }
     // The pattern that broke 4-player matches: idle pads, then the first press arrives late, so
     // one machine runs the frame on a guess, loads, and runs it again; another runs it once.
@@ -196,11 +239,11 @@ pub fn run(console: &'static Console, bios: &Path, disc: &Path, frames: usize, w
         let before = state.clone();
         let mut endings = [0u128; 2];
         for (path, ending) in endings.iter_mut().enumerate() {
-            core.load_state(&before).map_err(|e| e.to_string())?;
+            core.restore(&before, &card).map_err(|e| e.to_string())?;
             if path == 1 {
                 core.set_pads(&guessed);
                 core.run_frame(true);
-                core.load_state(&before).map_err(|e| e.to_string())?;
+                core.restore(&before, &card).map_err(|e| e.to_string())?;
             }
             core.set_pads(&actual);
             core.run_frame(true);
@@ -215,6 +258,11 @@ pub fn run(console: &'static Console, bios: &Path, disc: &Path, frames: usize, w
         }
     }
 
+    if console.netcode == Netcode::Rollback {
+        guesses::check(core, players)?;
+        ahead::check(core)?;
+    }
+
     let mut deterministic = true;
     for (run, name) in [(1, "replay from the saving point"), (2, "load from elsewhere")] {
         match runs[0].iter().zip(&runs[run]).position(|(a, b)| a != b) {
@@ -225,10 +273,45 @@ pub fn run(console: &'static Console, bios: &Path, disc: &Path, frames: usize, w
             }
         }
     }
+    cheats::check(core, console.cheats)?;
     let _ = std::fs::remove_dir_all(&work_dir);
-    if deterministic {
-        Ok(())
-    } else {
-        Err("the core is not deterministic under replay".into())
+    if !deterministic {
+        return Err("the core is not deterministic under replay".into());
     }
+    drop(machine);
+    join_midway(Boot { console, bios, disc, players, clock: crate::machine::FIXED_CLOCK, kind, settings, work_dir: &work_dir }, &start, &card, &runs[0])?;
+    match missed {
+        None => Ok(()),
+        Some(runs) => Err(format!("the core did not land on the states it loaded: a state loaded and saved again differs at bytes {runs}")),
+    }
+}
+
+/// A console that just started takes the state `start` and must go on as the one that saved it did (`straight`, its
+/// state after each frame): somebody joins a match under way. What the state leaves out is at its power-on value here,
+/// where the runs above only ever load into a machine that has played.
+fn join_midway(boot: Boot<'_>, start: &[u8], card: &[u8], straight: &[u128]) -> Result<(), String> {
+    let (players, work_dir) = (boot.players, boot.work_dir);
+    let mut machine = Machine::boot(boot)?;
+    let core = &mut machine.core;
+    core.restore(start, card).map_err(|e| e.to_string())?;
+    let mut pads = Vec::with_capacity(players);
+    let mut state = Vec::new();
+    let mut parted = None;
+    for (frame, wanted) in straight.iter().enumerate() {
+        scripted_pads(&mut pads, players, frame, REPLAY_SEED);
+        core.set_pads(&pads);
+        core.run_frame(true);
+        core.save_state(&mut state).map_err(|e| e.to_string())?;
+        if state_checksum(&state) != *wanted {
+            parted = Some(frame);
+            break;
+        }
+    }
+    drop(machine);
+    let _ = std::fs::remove_dir_all(work_dir);
+    match parted {
+        None => println!("a console that just started, from the state, {} frames: same states", straight.len()),
+        Some(frame) => return Err(format!("a console that just started goes on from the state as another machine, at frame {frame}")),
+    }
+    Ok(())
 }

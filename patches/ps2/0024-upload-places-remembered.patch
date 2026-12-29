@@ -1,0 +1,76 @@
+GS texture cache: the place of an upload inside a target is remembered. An upload that starts in the middle of a
+target searched the target for its first block, address by address, every time; a fifth of the GS thread driving in
+GTA LCS (Vulkan, i9-14900K, solo). The answer depends on the two addresses, the format and the width alone, so 256 of
+them are kept. Only the hardware renderer has this cache.
+
+diff --git a/pcsx2/GS/Renderers/HW/GSTCTranslate.c b/pcsx2/GS/Renderers/HW/GSTCTranslate.c
+--- a/pcsx2/GS/Renderers/HW/GSTCTranslate.c
++++ b/pcsx2/GS/Renderers/HW/GSTCTranslate.c
+@@ -448,6 +448,46 @@
+ 	return true;
+ }
+ 
++/* Where block sbp is in a surface that starts at target_bp, in pixels: a
++ * search of its blocks, down each column in turn. */
++typedef struct tc_block_place
++{
++	u32 sbp, target_bp, psm;
++	int width;     /* the surface's, in pixels: 0 for an empty entry */
++	int at[2];
++	bool found;
++} tc_block_place;
++
++/* The places last searched for: a game uploads to the same ones frame after
++ * frame, and each search reads up to thousands of addresses. The answer
++ * depends on nothing but the key. The GS thread's alone. */
++#define TC_BLOCK_PLACES 256
++static tc_block_place tc_block_places[TC_BLOCK_PLACES];
++
++static const tc_block_place* tc_find_block(u32 sbp, u32 target_bp, u32 psm, int width, int pg_width)
++{
++	const gs_psm_attr* const info = &gs_psm[psm];
++	tc_block_place* const e = &tc_block_places[(sbp * 31u + target_bp * 7u + psm + (u32)(width >> 6)) % TC_BLOCK_PLACES];
++	int x, y;
++	if (e->sbp == sbp && e->target_bp == target_bp && e->psm == psm && e->width == width)
++		return e;
++	e->sbp       = sbp;
++	e->target_bp = target_bp;
++	e->psm       = psm;
++	e->width     = width;
++	e->found     = false;
++	for (x = 0; x < width; x += info->bs.x)
++		for (y = 0; y < 2048; y += info->bs.y)
++			if (sbp == gs_swizzle_bn(&info->info, x, y, target_bp, (u32)pg_width))
++			{
++				e->at[0] = x;
++				e->at[1] = y;
++				e->found = true;
++				return e;
++			}
++	return e;
++}
++
+ void gs_tc_dirty_rect_by_page(u32 sbp, u32 spsm, u32 sbw, gs_tc_target* t, const int src_r[4])
+ {
+ 	const gs_psm_attr* src_info = &gs_psm[spsm];
+@@ -597,17 +637,10 @@
+ 		 * two blocks there) */
+ 		if ((block_offset > 0 || req_depth_offset) && ((xblocks <= 4 && yblocks <= 2) || req_depth_offset))
+ 		{
+-			int b2a[2];
+-			bool offset_found = false;
+-			for (b2a[0] = 0; !offset_found && b2a[0] < src_width; b2a[0] += offset_found ? 0 : src_info->bs.x)
+-				for (b2a[1] = 0; b2a[1] < 2048; b2a[1] += src_info->bs.y)
+-					if (sbp == gs_swizzle_bn(&src_info->info, b2a[0], b2a[1], target_bp, (u32)src_pg_width))
+-					{
+-						offset_found = true;
+-						break;
+-					}
+-			if (offset_found)
++			const tc_block_place* const place = tc_find_block(sbp, target_bp, spsm, src_width, src_pg_width);
++			if (place->found)
+ 			{
++				int b2a[2] = {place->at[0], place->at[1]};
+ 				if (b2a[0] && b2a[0] + in_rect[2] > src_width)
+ 				{
+ 					if (b2a[0] + in_rect[2] <= dst_width)

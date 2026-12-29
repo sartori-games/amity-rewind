@@ -1,0 +1,17 @@
+GS transfers: a full list drops its oldest quarter at once. The hardware renderer keeps the last 4096 uploads to make
+targets from, and a game that uploads textures all the time (GTA LCS) holds the list full: each upload then moved all
+of it down one place, some 200 KB. Nearly half of the GS thread's time driving in GTA LCS (Vulkan, i9-14900K, solo).
+The software renderer records none (0018), so no online machine changes.
+
+diff --git a/pcsx2/GS/GSState.c b/pcsx2/GS/GSState.c
+--- a/pcsx2/GS/GSState.c
++++ b/pcsx2/GS/GSState.c
+@@ -432,7 +432,7 @@
+ void gs_state_push_draw_transfer(struct gs_state* s, const gs_upload_queue* transfer)
+ {
+ 	if (s->m_draw_transfers.count == GS_STATE_DRAW_TRANSFERS_MAX)
+-		gs_array_erase_front(&s->m_draw_transfers, 1);
++		gs_array_erase_front(&s->m_draw_transfers, GS_STATE_DRAW_TRANSFERS_MAX / 4);
+ 	*(gs_upload_queue*)gs_array_push(&s->m_draw_transfers) = *transfer;
+ }
+ 

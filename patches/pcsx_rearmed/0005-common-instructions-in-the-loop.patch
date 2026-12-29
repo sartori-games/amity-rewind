@@ -1,0 +1,147 @@
+The interpreter runs the commonest instructions in its loop instead of calling each through one table or two. The
+handlers are the same, so the machine is too: `scripts/parity.sh` compares the whole state every frame.
+
+diff --git a/libpcsxcore/psxinterpreter.c b/libpcsxcore/psxinterpreter.c
+index 900c0cd1..8849a939 100644
+--- a/libpcsxcore/psxinterpreter.c
++++ b/libpcsxcore/psxinterpreter.c
+@@ -43,6 +43,7 @@
+ // Subsets
+ static void (INT_ATTR *psxBSC[64])(psxRegisters *regs_, u32 code);
+ static void (INT_ATTR *psxSPC[64])(psxRegisters *regs_, u32 code);
++static force_inline inline void execPlain(psxRegisters *regs, u32 code);
+ 
+ // load delay
+ static void doLoad(psxRegisters *regs, u32 r, u32 val)
+@@ -73,9 +74,13 @@ static void dloadStep(psxRegisters *regs)
+ {
+ #ifdef HANDLE_LOAD_DELAY
+ 	int sel = regs->dloadSel;
+-	regs->GPR.r[regs->dloadReg[sel]] = regs->dloadVal[sel];
+-	regs->dloadVal[sel] = regs->dloadReg[sel] = 0;
+-	regs->dloadSel ^= 1;
++	u32 r = regs->dloadReg[sel];
++	// most instructions follow no load
++	if (r) {
++		regs->GPR.r[r] = regs->dloadVal[sel];
++		regs->dloadVal[sel] = regs->dloadReg[sel] = 0;
++	}
++	regs->dloadSel = sel ^ 1;
+ 	assert(regs->GPR.r[0] == 0);
+ #endif
+ }
+@@ -411,7 +416,11 @@ static void doBranch(psxRegisters *regs, u32 tar, enum R3000Abdt taken) {
+ 	// fetch the delay slot
+ 	pc = regs->pc;
+ 	regs->pc = pc + 4;
+-	regs->code = code = regs->ptrs.intFetch(regs, regs->ptrs.memRLUT, pc);
++	if (likely(regs->ptrs.intFetch == fetchNoCache))
++		code = fetchNoCache(regs, regs->ptrs.memRLUT, pc);
++	else
++		code = regs->ptrs.intFetch(regs, regs->ptrs.memRLUT, pc);
++	regs->code = code;
+ 
+ 	addCycle(regs);
+ 
+@@ -427,7 +436,10 @@ static void doBranch(psxRegisters *regs, u32 tar, enum R3000Abdt taken) {
+ 	}
+ 
+ 	dloadStep(regs);
+-	psxBSC[code >> 26](regs, code);
++	if (unlikely(Config.PreciseExceptions))
++		psxBSC[code >> 26](regs, code);
++	else
++		execPlain(regs, code);
+ 
+ 	if (likely(regs->branching != R3000A_BRANCH_NONE_OR_EXCEPTION))
+ 		regs->pc = pc_final;
+@@ -1152,6 +1164,51 @@ static void (INT_ATTR *psxSPC[64])(psxRegisters *regs_, u32 code) = {
+ 
+ ///////////////////////////////////////////
+ 
++// Runs an instruction of an interpreter without precise exceptions, as psxBSC would. The commonest run here, each its
++// table's own handler: reaching one through a table costs more than most of them do, above all in WebAssembly, whose
++// indirect calls check the callee's type. Whatever a setting may replace (intApplyConfig, setupCop) and branches, which
++// come back here for their delay slot, stay with the tables.
++static force_inline inline void execPlain(psxRegisters *regs, u32 code)
++{
++	switch (_Op_) {
++	case 0x00:
++		switch (_Funct_) {
++		case 0x00: psxSLL(regs, code);  return;
++		case 0x02: psxSRL(regs, code);  return;
++		case 0x03: psxSRA(regs, code);  return;
++		case 0x04: psxSLLV(regs, code); return;
++		case 0x06: psxSRLV(regs, code); return;
++		case 0x07: psxSRAV(regs, code); return;
++		case 0x21: psxADDU(regs, code); return;
++		case 0x23: psxSUBU(regs, code); return;
++		case 0x24: psxAND(regs, code);  return;
++		case 0x25: psxOR(regs, code);   return;
++		case 0x26: psxXOR(regs, code);  return;
++		case 0x27: psxNOR(regs, code);  return;
++		case 0x2a: psxSLT(regs, code);  return;
++		case 0x2b: psxSLTU(regs, code); return;
++		}
++		psxSPC[_Funct_](regs, code);
++		return;
++	case 0x09: psxADDIU(regs, code); return;
++	case 0x0a: psxSLTI(regs, code);  return;
++	case 0x0b: psxSLTIU(regs, code); return;
++	case 0x0c: psxANDI(regs, code);  return;
++	case 0x0d: psxORI(regs, code);   return;
++	case 0x0e: psxXORI(regs, code);  return;
++	case 0x0f: psxLUI(regs, code);   return;
++	case 0x20: psxLB(regs, code);    return;
++	case 0x21: psxLH(regs, code);    return;
++	case 0x23: psxLW(regs, code);    return;
++	case 0x24: psxLBU(regs, code);   return;
++	case 0x25: psxLHU(regs, code);   return;
++	case 0x28: psxSB(regs, code);    return;
++	case 0x29: psxSH(regs, code);    return;
++	case 0x2b: psxSW(regs, code);    return;
++	}
++	psxBSC[_Op_](regs, code);
++}
++
+ static int intInit() {
+ 	intApplyConfig();
+ 	return 0;
+@@ -1176,6 +1233,21 @@ static inline void execI_(
+ 	psxBSC[regs->code >> 26](regs, regs->code);
+ }
+ 
++// execI_ without precise exceptions, nor the emulated cache when `fetch` is fetchNoCache
++static force_inline inline void execIplain(
++	u32 (INT_ATTR *fetch)(struct psxRegisters *r, const uintptr_t *luts, u32 pc),
++	const uintptr_t *memRLUT, psxRegisters *regs)
++{
++	u32 code, pc = regs->pc;
++
++	addCycle(regs);
++	dloadStep(regs);
++
++	regs->pc = pc + 4;
++	regs->code = code = fetch(regs, memRLUT, pc);
++	execPlain(regs, code);
++}
++
+ static inline void execIbp(
+ 	u32 (INT_ATTR *fetch)(struct psxRegisters *r, const uintptr_t *luts, u32 pc),
+ 	const uintptr_t *memRLUT, psxRegisters *regs)
+@@ -1198,8 +1270,14 @@ static void intExecute(psxRegisters *regs) {
+ 		regs->ptrs.intFetch;
+ 	const uintptr_t *memRLUT = regs->ptrs.memRLUT;
+ 
++	// named, so that it's compiled into the loop
++	if (likely(fetch == fetchNoCache)) {
++		while (!regs->stop)
++			execIplain(fetchNoCache, memRLUT, regs);
++		return;
++	}
+ 	while (!regs->stop)
+-		execI_(fetch, memRLUT, regs);
++		execIplain(fetch, memRLUT, regs);
+ }
+ 
+ static void intExecuteBp(psxRegisters *regs) {
