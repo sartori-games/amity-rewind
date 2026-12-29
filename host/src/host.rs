@@ -82,6 +82,7 @@ struct Session {
     paused: bool,
     /// The host's memory card file; guests have none and never write one.
     card_path: Option<PathBuf>,
+    /// The card as it was last written there; a guest's, as it was last sent to its owner.
     card_written: Vec<u8>,
     /// A peer's machine state waiting for the next `play { fromState }`.
     pending_state: Option<wire::MachineState>,
@@ -325,6 +326,10 @@ impl<O: Outbox> Host<O> {
                 let file = store::card(&disc).and_then(|path| std::fs::read(path).map_err(|e| e.to_string()));
                 self.send_file(id, file);
             }
+            Command::LoanedCard { id } => match self.loaned_card() {
+                Ok(Some(card)) => self.send_file(id, Ok(card)),
+                unchanged => self.answer(Some(id), unchanged.map(|_| ())),
+            },
             Command::ImportSlot { id, disc, slot } => {
                 let file = self.pending_file.take();
                 let done = self.import_slot(file, &disc, slot);
@@ -555,6 +560,20 @@ impl<O: Outbox> Host<O> {
         }
         let message = wire::encode_state(&state, core.save_ram());
         self.out.binary(message);
+    }
+
+    /// The card a guest's console plays on, if it changed since this was last asked.
+    fn loaned_card(&mut self) -> Result<Option<Vec<u8>>, String> {
+        let session = self.session.as_mut().ok_or("no console booted")?;
+        if session.card_path.is_some() {
+            return Err("this console's card is its own player's".into());
+        }
+        let card = session.machine.core.save_ram();
+        if card == session.card_written.as_slice() {
+            return Ok(None);
+        }
+        session.card_written = card.to_vec();
+        Ok(Some(card.to_vec()))
     }
 
     pub fn flush_card(&mut self, force: bool) {

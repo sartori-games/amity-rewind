@@ -79,6 +79,9 @@ pub enum Command {
     /// Answers with a `TAG_FILE` of the slot's file, or of the memory card.
     ExportSlot { id: u32, disc: String, slot: u8 },
     ExportCard { id: u32, disc: String },
+    /// The running console's card, which came with the state it plays from and is another player's to keep: a
+    /// `TAG_FILE` when it changed since the last time asked, `saved` when it didn't.
+    LoanedCard { id: u32 },
     /// Takes the last `TAG_FILE` as the slot, or as the card (refused while that disc's console runs), once it checks out.
     ImportSlot { id: u32, disc: String, slot: u8 },
     ImportCard { id: u32, disc: String },
@@ -364,6 +367,8 @@ mod tests {
         assert!(matches!(slot, Command::LoadSlot { slot: 8, id: Some(4) }));
         let speed: Command = serde_json::from_str(r#"{"type":"set-speed","speed":0.5}"#).unwrap();
         assert!(matches!(speed, Command::SetSpeed { speed: 0.5 }));
+        let loaned: Command = serde_json::from_str(r#"{"type":"loaned-card","id":3}"#).unwrap();
+        assert!(matches!(loaned, Command::LoanedCard { id: 3 }));
         let import: Command = serde_json::from_str(r#"{"type":"import-card","id":2,"disc":"ab"}"#).unwrap();
         assert!(matches!(import, Command::ImportCard { id: 2, .. }));
         // Slots are numbers in the helper's own folder: a path is refused.
