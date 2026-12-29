@@ -10,9 +10,9 @@ fn main() {
     let archive = std::env::var("REWIND_CORE_ARCHIVE").expect("the web build needs REWIND_CORE_ARCHIVE: the core's static archive");
     println!("cargo:rerun-if-changed={archive}");
     println!("cargo:rustc-link-arg={archive}");
-    // The vector units' compiler (src/vu/wasm.rs) puts its functions in the module's table.
-    println!("cargo:rerun-if-changed=src/vu/wasm.js");
-    println!("cargo:rustc-link-arg=--js-library={}/src/vu/wasm.js", std::env::var("CARGO_MANIFEST_DIR").expect("cargo sets it"));
+    // The vector units' compiler (src/jit/wasm.rs) puts its functions in the module's table.
+    println!("cargo:rerun-if-changed=src/jit/wasm.js");
+    println!("cargo:rustc-link-arg=--js-library={}/src/jit/wasm.js", std::env::var("CARGO_MANIFEST_DIR").expect("cargo sets it"));
     println!("cargo:rustc-link-arg=-sALLOW_TABLE_GROWTH=1");
     // The archive is named for the core (`pcsx_rearmed_libretro.a`), which names the console it serves.
     let stem = std::path::Path::new(&archive).file_stem().and_then(|s| s.to_str()).expect("an archive file name");

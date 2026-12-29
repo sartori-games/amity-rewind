@@ -1,14 +1,15 @@
 //! `Emit` in the browser's code: a wasm module of one function for each region, compiled at once by the browser and put in
-//! the table of the thread that runs the units (wasm.js). wasm rounds to nearest and keeps denormals, so a float
-//! operation here is several, as in VUvec.h, whose results these are to the bit.
+//! the table of the thread that runs it (wasm.js). wasm rounds to nearest and keeps denormals, so a float
+//! operation here is several, as in the core's VUvec.h, whose results these are to the bit.
+
+use std::mem::offset_of;
 
 use wasm_encoder::{
     BlockType, CodeSection, EntityType, ExportKind, ExportSection, FunctionSection, ImportSection, InstructionSink, MemArg, MemArgTarget, MemoryType, Module, RefType, TableType, TypeSection, ValType,
 };
 
-use super::Code;
-use super::emit::{Emit, FloatOp, IntOp, POINTERS, Pointer, Target, VecOp};
-use super::pipes::Carry;
+use super::emit::{Emit, FloatOp, IntOp, LongOp, LongTest, POINTERS, Pointer, Start, Target, VecOp};
+use super::{Care, Slot};
 
 const SIGN: u32 = 0x8000_0000;
 const EXPONENT: u32 = 0x7f80_0000;
@@ -20,6 +21,11 @@ const MIN_NORMAL: u32 = 0x0080_0000;
 const BEYOND_FLOAT: i64 = (1 << 29) - 1;
 /// 64 KiB pages of the most memory a module can have, which the helper's build allows itself (scripts/build-web.sh).
 const MEMORY_PAGES_MAX: u64 = 65536;
+/// `log2` of the bytes of a page and of an entry of the map of pages.
+const PAGE_SHIFT: i32 = 12;
+const ENTRY_SHIFT: i32 = 2;
+/// `log2` of the alignment of the numbers in a `Slot`.
+const WORD_ALIGN: u32 = 2;
 /// The types of the written function and of what it calls.
 const TYPE_CODE: u32 = 0;
 const TYPE_CALLED: u32 = 1;
@@ -32,19 +38,41 @@ unsafe extern "C" {
     fn rewind_wasm_install(bytes: *const u8, length: usize) -> usize;
     /// Frees a place in the table.
     fn rewind_wasm_remove(place: usize);
+    /// Whether a function can go on with another in its stead: 1 or 0.
+    fn rewind_wasm_has_tail_calls() -> u32;
+}
+
+/// A function of the written code, with its `emit::Pointer`s and its number; answers with an `emit::Target::Exit`'s.
+#[repr(transparent)]
+#[derive(Clone, Copy)]
+pub struct Code(unsafe extern "C" fn(*mut u8, *mut u8, *mut u8, *mut u8, u64) -> u32);
+
+impl Code {
+    /// # Safety
+    /// The `Backend` that wrote it is alive, on this thread, and it takes these.
+    pub unsafe fn run(self, pointers: [*mut u8; POINTERS], number: u64) -> u32 {
+        let [a, b, c, d] = pointers;
+        // SAFETY: the caller's.
+        unsafe { (self.0)(a, b, c, d, number) }
+    }
 }
 
 /// Holds the functions written so far, which go with it.
 pub struct Backend {
     places: Vec<usize>,
+    tail_calls: bool,
 }
 
 impl Backend {
-    pub fn new() -> Option<Backend> { Some(Backend { places: Vec::new() }) }
+    /// The browser takes what care it wants, more with what runs often.
+    pub fn new(_care: Care) -> Option<Backend> {
+        // SAFETY: only asks.
+        Some(Backend { places: Vec::new(), tail_calls: unsafe { rewind_wasm_has_tail_calls() } != 0 })
+    }
 
     /// Writes a function of `blocks` blocks with `body`. None when the browser refuses it.
-    pub fn write(&mut self, blocks: usize, body: impl FnOnce(&mut Writer)) -> Option<Code> {
-        let mut writer = Writer::start(blocks);
+    pub fn write(&mut self, blocks: usize, start: Start, body: impl FnOnce(&mut Writer)) -> Option<Code> {
+        let mut writer = Writer::start(blocks, start, self.tail_calls);
         body(&mut writer);
         let module = writer.finish();
         // SAFETY: the bytes are read before it returns.
@@ -54,7 +82,7 @@ impl Backend {
         }
         self.places.push(place);
         // SAFETY: on wasm a function pointer is a place in the table, and this one was just filled with `Code`'s type.
-        Some(unsafe { std::mem::transmute::<usize, Code>(place) })
+        Some(Code(unsafe { std::mem::transmute::<usize, unsafe extern "C" fn(*mut u8, *mut u8, *mut u8, *mut u8, u64) -> u32>(place) }))
     }
 }
 
@@ -75,6 +103,19 @@ pub enum Int {
 }
 
 #[derive(Clone, Copy)]
+pub enum Long {
+    Known(u64),
+    Local(u32),
+}
+
+/// An address: known now, or in a local.
+#[derive(Clone, Copy)]
+pub enum Place {
+    Known(usize),
+    Local(u32),
+}
+
+#[derive(Clone, Copy)]
 pub enum Vector {
     Known([u32; 4]),
     /// `even` when all its lanes are one.
@@ -89,8 +130,9 @@ pub struct Writer {
     blocks: usize,
     /// The block being written.
     index: usize,
-    /// `Carry::cycle` where it started.
-    cycle: u32,
+    /// Of the arms being written, the local for what they give.
+    joins: Vec<u32>,
+    tail_calls: bool,
 }
 
 fn at(offset: usize, align: u32) -> MemArg { MemArg { offset: offset as u64, align, target: MemArgTarget::Memory(0), ordering: None } }
@@ -98,8 +140,11 @@ fn at(offset: usize, align: u32) -> MemArg { MemArg { offset: offset as u64, ali
 fn lanes_of(v: [u32; 4]) -> i128 { v.iter().rev().fold(0u128, |all, lane| all << 32 | u128::from(*lane)) as i128 }
 
 impl Writer {
-    fn start(blocks: usize) -> Writer {
-        let mut w = Writer { code: Vec::new(), locals: vec![ValType::I32], blocks, index: 0, cycle: 0 };
+    fn start(blocks: usize, start: Start, tail_calls: bool) -> Writer {
+        let mut w = Writer { code: Vec::new(), locals: vec![ValType::I32], blocks, index: 0, joins: Vec::new(), tail_calls };
+        if start == Start::Number {
+            w.op().local_get(POINTERS as u32).i32_wrap_i64().local_set(NEXT);
+        }
         w.op().loop_(BlockType::Empty);
         for _ in 0..blocks {
             w.op().block(BlockType::Empty);
@@ -169,6 +214,40 @@ impl Writer {
         self
     }
 
+    fn keep_long(&mut self) -> Long {
+        let index = self.local(ValType::I64);
+        self.op().local_set(index);
+        Long::Local(index)
+    }
+
+    fn push_long(&mut self, value: Long) -> &mut Self {
+        match value {
+            Long::Known(value) => self.op().i64_const(value as i64),
+            Long::Local(index) => self.op().local_get(index),
+        };
+        self
+    }
+
+    fn keep_place(&mut self) -> Place {
+        let index = self.local(ValType::I32);
+        self.op().local_set(index);
+        Place::Local(index)
+    }
+
+    /// Pushes what `at` bytes from `place` is reached with, and gives its offset.
+    fn push_place(&mut self, place: Place, offset: usize, align: u32) -> MemArg {
+        match place {
+            Place::Known(address) => {
+                self.op().i32_const(0);
+                at(address + offset, align)
+            }
+            Place::Local(index) => {
+                self.op().local_get(index);
+                at(offset, align)
+            }
+        }
+    }
+
     fn push(&mut self, value: Vector) -> &mut Self {
         match value {
             Vector::Known(lanes) => self.op().v128_const(lanes_of(lanes)),
@@ -181,6 +260,21 @@ impl Writer {
         match value {
             Vector::Known(lanes) => lanes.iter().all(|lane| *lane == lanes[0]),
             Vector::Local { even, .. } => even,
+        }
+    }
+
+    fn push_address(&mut self, place: Place) -> &mut Self {
+        match place {
+            Place::Known(address) => self.op().i32_const(address as i32),
+            Place::Local(index) => self.op().local_get(index),
+        };
+        self
+    }
+
+    /// What the arm being written gives.
+    fn give(&mut self, value: Option<Long>) {
+        if let (Some(value), Some(given)) = (value, self.joins.last().copied()) {
+            self.push_long(value).op().local_set(given);
         }
     }
 
@@ -305,8 +399,8 @@ impl Writer {
 impl Emit for Writer {
     type Vec = Vector;
     type Int = Int;
-    /// The local an address is in.
-    type Ptr = u32;
+    type Long = Long;
+    type Ptr = Place;
 
     fn start_block(&mut self, index: usize) {
         if index > 0 {
@@ -315,17 +409,47 @@ impl Emit for Writer {
         }
         self.index = index;
         self.op().loop_(BlockType::Empty);
-        self.cycle = self.local(ValType::I64);
-        let cycle = self.cycle;
-        self.op().local_get(Pointer::Carry as u32).i64_load(at(std::mem::offset_of!(Carry, cycle), 3)).local_set(cycle);
     }
 
-    fn leave_when_late(&mut self, cycles: u32, exit: u32) {
-        let cycle = self.cycle;
-        self.op().local_get(cycle).i64_const(cycles.into()).i64_add().local_get(POINTERS as u32).i64_ge_u().if_(BlockType::Empty).i32_const(exit as i32).return_().end();
+    fn leave_when(&mut self, when: Int, exit: u32) {
+        self.push_int(when).op().if_(BlockType::Empty).i32_const(exit as i32).return_().end();
     }
 
-    fn go(&mut self, to: Target) { self.go_from(to, 0) }
+    fn split(&mut self, rare: Int) {
+        let given = self.local(ValType::I64);
+        self.joins.push(given);
+        self.push_int(rare).op().if_(BlockType::Empty);
+    }
+
+    fn usually(&mut self, rare: Option<Long>) {
+        self.give(rare);
+        self.op().else_();
+    }
+
+    fn join(&mut self, usual: Option<Long>) -> Option<Long> {
+        self.give(usual);
+        self.op().end();
+        let given = self.joins.pop().expect("after a split");
+        usual.map(|_| Long::Local(given))
+    }
+
+    fn go(&mut self, to: Target) { self.go_from(to, self.joins.len() as u32) }
+
+    fn go_through(&mut self, slot: Place, key: Int, exit: u32) {
+        if !self.tail_calls {
+            return self.go(Target::Exit(exit));
+        }
+        let at = self.push_place(slot, offset_of!(Slot, key), WORD_ALIGN);
+        self.op().i32_load(at);
+        self.push_int(key).op().i32_ne().if_(BlockType::Empty).i32_const(exit as i32).return_().end();
+        for pointer in 0..POINTERS as u32 {
+            self.op().local_get(pointer);
+        }
+        let at = self.push_place(slot, offset_of!(Slot, number), WORD_ALIGN);
+        self.op().i64_load32_u(at);
+        let at = self.push_place(slot, offset_of!(Slot, code), WORD_ALIGN);
+        self.op().i32_load(at).return_call_indirect(0, TYPE_CODE);
+    }
 
     fn go_either(&mut self, when: Int, then: Target, otherwise: Target) {
         self.push_int(when).op().if_(BlockType::Empty);
@@ -342,57 +466,91 @@ impl Emit for Writer {
 
     fn call(&mut self, function: unsafe extern "C" fn()) { self.op().i32_const(function as usize as i32).call_indirect(0, TYPE_CALLED); }
 
-    fn pointer(&mut self, of: Pointer) -> u32 { of as u32 }
+    fn pointer(&mut self, of: Pointer) -> Place { Place::Local(of.0 as u32) }
+    fn number(&mut self) -> Long { Long::Local(POINTERS as u32) }
+    fn fixed(&mut self, address: usize) -> Place { Place::Known(address) }
+    fn near(&mut self, _of: Pointer, _base: usize, address: usize) -> Place { self.fixed(address) }
 
-    fn offset(&mut self, from: u32, bytes: Int) -> u32 {
-        self.op().local_get(from);
-        self.push_int(bytes).op().i32_add();
-        let to = self.local(ValType::I32);
-        self.op().local_set(to);
-        to
+    fn offset(&mut self, from: Place, bytes: Int) -> Place {
+        self.push_address(from).push_int(bytes).op().i32_add();
+        self.keep_place()
     }
 
-    fn choose(&mut self, when: Int, then: u32, otherwise: u32) -> u32 {
-        self.op().local_get(then).local_get(otherwise);
-        self.push_int(when).op().select();
-        let to = self.local(ValType::I32);
-        self.op().local_set(to);
-        to
+    fn choose(&mut self, when: Int, then: Place, otherwise: Place) -> Place {
+        self.push_address(then).push_address(otherwise).push_int(when).op().select();
+        self.keep_place()
     }
 
-    fn store_cycle(&mut self, to: u32, offset: usize, cycles: u32) {
-        let cycle = self.cycle;
-        self.op().local_get(to).local_get(cycle).i64_const(cycles.into()).i64_add().i64_store(at(offset, 3));
+    fn through(&mut self, map: Place, address: Int) -> Place {
+        self.push_address(map).push_int(address).op().i32_const(PAGE_SHIFT).i32_shr_u().i32_const(ENTRY_SHIFT).i32_shl().i32_add().i32_load(at(0, 2));
+        self.push_int(address).op().i32_add();
+        self.keep_place()
     }
 
-    fn load(&mut self, from: u32, offset: usize) -> Vector {
-        self.op().local_get(from).v128_load(at(offset, 4));
+    fn is_nowhere(&mut self, place: Place) -> Int {
+        self.push_address(place).op().i32_const(31).i32_shr_u();
+        self.keep_int()
+    }
+
+    fn load(&mut self, from: Place, offset: usize) -> Vector {
+        let at = self.push_place(from, offset, 4);
+        self.op().v128_load(at);
         self.keep(false)
     }
 
-    fn store(&mut self, to: u32, offset: usize, value: Vector) {
-        self.op().local_get(to);
-        self.push(value).op().v128_store(at(offset, 4));
+    fn store(&mut self, to: Place, offset: usize, value: Vector) {
+        let at = self.push_place(to, offset, 4);
+        self.push(value).op().v128_store(at);
     }
 
-    fn load_word(&mut self, from: u32, offset: usize) -> Int {
-        self.op().local_get(from).i32_load(at(offset, 2));
+    fn load_words(&mut self, from: Place, offset: usize) -> Vector {
+        let at = self.push_place(from, offset, 2);
+        self.op().v128_load(at);
+        self.keep(false)
+    }
+
+    fn load_long(&mut self, from: Place, offset: usize) -> Long {
+        let at = self.push_place(from, offset, 3);
+        self.op().i64_load(at);
+        self.keep_long()
+    }
+
+    fn store_long(&mut self, to: Place, offset: usize, value: Long) {
+        let at = self.push_place(to, offset, 3);
+        self.push_long(value).op().i64_store(at);
+    }
+
+    fn load_word(&mut self, from: Place, offset: usize) -> Int {
+        let at = self.push_place(from, offset, 2);
+        self.op().i32_load(at);
         self.keep_int()
     }
 
-    fn store_word(&mut self, to: u32, offset: usize, value: Int) {
-        self.op().local_get(to);
-        self.push_int(value).op().i32_store(at(offset, 2));
+    fn store_word(&mut self, to: Place, offset: usize, value: Int) {
+        let at = self.push_place(to, offset, 2);
+        self.push_int(value).op().i32_store(at);
     }
 
-    fn load_half(&mut self, from: u32, offset: usize) -> Int {
-        self.op().local_get(from).i32_load16_u(at(offset, 1));
+    fn load_half(&mut self, from: Place, offset: usize) -> Int {
+        let at = self.push_place(from, offset, 1);
+        self.op().i32_load16_u(at);
         self.keep_int()
     }
 
-    fn store_half(&mut self, to: u32, offset: usize, value: Int) {
-        self.op().local_get(to);
-        self.push_int(value).op().i32_store16(at(offset, 1));
+    fn store_half(&mut self, to: Place, offset: usize, value: Int) {
+        let at = self.push_place(to, offset, 1);
+        self.push_int(value).op().i32_store16(at);
+    }
+
+    fn load_byte(&mut self, from: Place, offset: usize) -> Int {
+        let at = self.push_place(from, offset, 0);
+        self.op().i32_load8_u(at);
+        self.keep_int()
+    }
+
+    fn store_byte(&mut self, to: Place, offset: usize, value: Int) {
+        let at = self.push_place(to, offset, 0);
+        self.push_int(value).op().i32_store8(at);
     }
 
     fn int(&mut self, value: u32) -> Int { Int::Known(value) }
@@ -405,11 +563,64 @@ impl Emit for Writer {
             IntOp::And => self.op().i32_and(),
             IntOp::Or => self.op().i32_or(),
             IntOp::Shl => self.op().i32_shl(),
+            IntOp::Shr => self.op().i32_shr_u(),
+            IntOp::Sar => self.op().i32_shr_s(),
             IntOp::Equal => self.op().i32_eq(),
             IntOp::NotEqual => self.op().i32_ne(),
             IntOp::Less => self.op().i32_lt_s(),
         };
         self.keep_int()
+    }
+
+    fn long(&mut self, value: u64) -> Long { Long::Known(value) }
+
+    fn long_op(&mut self, op: LongOp, a: Long, b: Long) -> Long {
+        self.push_long(a).push_long(b);
+        match op {
+            LongOp::Add => self.op().i64_add(),
+            LongOp::Sub => self.op().i64_sub(),
+            LongOp::And => self.op().i64_and(),
+            LongOp::Or => self.op().i64_or(),
+            LongOp::Xor => self.op().i64_xor(),
+            LongOp::Shl => self.op().i64_shl(),
+            LongOp::Shr => self.op().i64_shr_u(),
+            LongOp::Sar => self.op().i64_shr_s(),
+            LongOp::Mul => self.op().i64_mul(),
+        };
+        self.keep_long()
+    }
+
+    fn long_test(&mut self, test: LongTest, a: Long, b: Long) -> Int {
+        self.push_long(a).push_long(b);
+        match test {
+            LongTest::Equal => self.op().i64_eq(),
+            LongTest::NotEqual => self.op().i64_ne(),
+            LongTest::Less => self.op().i64_lt_s(),
+            LongTest::AtLeast => self.op().i64_ge_s(),
+            LongTest::LessUnsigned => self.op().i64_lt_u(),
+            LongTest::AtLeastUnsigned => self.op().i64_ge_u(),
+        };
+        self.keep_int()
+    }
+
+    fn long_pick(&mut self, when: Int, a: Long, b: Long) -> Long {
+        self.push_long(a).push_long(b).push_int(when).op().select();
+        self.keep_long()
+    }
+
+    fn low(&mut self, of: Long) -> Int {
+        self.push_long(of).op().i32_wrap_i64();
+        self.keep_int()
+    }
+
+    fn widen(&mut self, value: Int, signed: bool) -> Long {
+        self.push_int(value);
+        if signed {
+            self.op().i64_extend_i32_s();
+        } else {
+            self.op().i64_extend_i32_u();
+        }
+        self.keep_long()
     }
 
     fn vec(&mut self, lanes: [u32; 4]) -> Vector { Vector::Known(lanes) }
@@ -459,6 +670,11 @@ impl Emit for Writer {
     fn signs(&mut self, of: Vector) -> Vector {
         self.push(of).op().i32_const(31).i32x4_shr_s();
         self.keep(false)
+    }
+
+    fn any(&mut self, of: Vector) -> Int {
+        self.push(of).op().v128_any_true();
+        self.keep_int()
     }
 
     fn sign_bits(&mut self, of: Vector) -> Int {

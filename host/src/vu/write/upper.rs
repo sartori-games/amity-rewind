@@ -1,7 +1,7 @@
 //! The upper half of a pair: vector arithmetic and its flags.
 
 use crate::vu::decode::{Against, Fields, Sum, Upper};
-use crate::vu::emit::{Emit, FloatOp, IntOp, VecOp};
+use crate::jit::emit::{Emit, FloatOp, IntOp, VecOp};
 use crate::vu::pipes::NO_FLAG_LANE;
 
 use super::{Block, Pending, Written, XYZW};

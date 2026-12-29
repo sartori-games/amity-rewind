@@ -1,16 +1,13 @@
 //! Runs a vector unit's program: finds the code for where it is, writes it once it proves worth it, and goes from one
 //! stretch to the next until the cycles run out, the program ends or a pair is the interpreter's.
 
-use std::cell::RefCell;
-use std::collections::HashMap;
 use std::ffi::c_void;
-use std::hash::{BuildHasherDefault, Hasher};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicPtr, AtomicU32, Ordering};
 
-use super::Code;
 use super::abi::{self, HalfFacts, MICRO_BYTES, Offer};
-use super::backend::Backend;
-use super::emit::Target;
+use crate::jit::emit::{Start, Target};
+use crate::jit::{Backend, Care, Code, Home, PlaceMap, Queue};
 use super::pipes::{Carry, Pipes, capture, restore};
 use super::plan::{After, Key, Next, Plan, Program};
 use super::write::{Unit, WAYS, Way, block};
@@ -27,16 +24,16 @@ const REGIONS_MAX: usize = 6000;
 /// Pairs stepped from a state compiled code can't take up: it is over in a pair or two.
 const STEPS_FROM_ODD: u32 = 1;
 
+/// The places a unit's programs were entered at lately, found without a search: a power of two.
+const RECENT: usize = 256;
+
 const PAIR_BYTES: u32 = 8;
 
 static OFFER: AtomicPtr<Offer> = AtomicPtr::new(std::ptr::null_mut());
 /// Bumped when a unit's micro memory is written.
 static WRITES: [AtomicU32; 2] = [AtomicU32::new(0), AtomicU32::new(0)];
 
-thread_local! {
-    /// On the thread that runs the units.
-    static COMPILER: RefCell<Option<Compiler>> = const { RefCell::new(None) };
-}
+static COMPILER: Home<Compiler> = Home::new();
 
 /// `super::offer`.
 pub unsafe fn offer(data: *mut c_void) -> bool {
@@ -54,23 +51,22 @@ unsafe extern "C" fn forget(unit: i32) { written(unit as usize & 1) }
 pub fn written(unit: usize) { WRITES[unit].fetch_add(1, Ordering::Release); }
 
 unsafe extern "C" fn run(unit: i32, until: u64) -> u32 {
-    COMPILER.with_borrow_mut(|compiler| {
-        let compiler = compiler.get_or_insert_with(|| Compiler::new(OFFER.load(Ordering::Acquire)));
-        let unit = unit as usize & 1;
-        #[cfg(feature = "vu-check")]
-        {
-            // SAFETY: as in `Compiler::run`.
-            let offer = unsafe { &*compiler.offer };
-            let mut checked = |unit, until| super::check::checked(offer, unit, || compiler.run(unit, until));
-            if let Some(programs) = std::env::var("REWIND_VU_FUZZ").ok().and_then(|n| n.parse().ok()) {
-                // SAFETY: the core called for its offer's `run`.
-                unsafe { super::fuzz::fuzz(offer, programs, checked) }
-            }
-            checked(unit, until)
+    // SAFETY: the core calls from the thread that runs the units and waits.
+    let compiler = unsafe { COMPILER.get(|| Compiler::new(OFFER.load(Ordering::Acquire))) };
+    let unit = unit as usize & 1;
+    #[cfg(feature = "vu-check")]
+    {
+        // SAFETY: as in `Compiler::run`.
+        let offer = unsafe { &*compiler.offer };
+        let mut checked = |unit, until| super::check::checked(offer, unit, || compiler.run(unit, until));
+        if let Some(programs) = std::env::var("REWIND_VU_FUZZ").ok().and_then(|n| n.parse().ok()) {
+            // SAFETY: the core called for its offer's `run`.
+            unsafe { super::fuzz::fuzz(offer, programs, checked) }
         }
-        #[cfg(not(feature = "vu-check"))]
-        compiler.run(unit, until)
-    })
+        checked(unit, until)
+    }
+    #[cfg(not(feature = "vu-check"))]
+    compiler.run(unit, until)
 }
 
 /// What is known of a place in a program.
@@ -122,23 +118,23 @@ impl From<&Plan> for Left {
     fn from(plan: &Plan) -> Left { Left { entered: plan.key, out: plan.out, next: plan.next, after: plan.after, links: [None; WAYS] } }
 }
 
-/// Mixes words as they come (FxHash's step): nobody chooses keys to collide.
-#[derive(Default)]
-struct KeyHasher(u64);
+/// A key, `WRITES` then, and the region.
+type Recent = Option<(Key, u32, usize)>;
 
-impl Hasher for KeyHasher {
-    fn finish(&self) -> u64 { self.0 }
-    fn write(&mut self, bytes: &[u8]) { bytes.iter().for_each(|b| self.write_u64((*b).into())) }
-    fn write_u64(&mut self, i: u64) { self.0 = (self.0.rotate_left(5) ^ i).wrapping_mul(0x51_7c_c1_b7_27_22_0a_95) }
-}
+/// Where among `RECENT` a key is.
+fn recent_of(key: &Key) -> usize { (key.pc / PAIR_BYTES) as usize % RECENT ^ usize::from(key.cut) % RECENT }
 
-type Places = HashMap<Key, Vec<Known>, BuildHasherDefault<KeyHasher>>;
+type Places = PlaceMap<Key, Vec<Known>>;
 
 struct Compiler {
     offer: *const Offer,
     /// None when this computer has none: everything is interpreted.
     backend: Option<Backend>,
+    /// The regions being written again, better, by their index. Not in a browser, which does that by itself.
+    careful: Option<Queue<usize>>,
     places: [Places; 2],
+    /// By `recent_of` a key: the region it was, while `WRITES` was this.
+    recent: [Box<[Recent]>; 2],
     regions: Vec<Region>,
     carry: Carry,
 }
@@ -153,7 +149,7 @@ struct Place {
 
 impl Compiler {
     fn new(offer: *const Offer) -> Compiler {
-        Compiler { offer, backend: Backend::new(), places: Default::default(), regions: Vec::new(), carry: Carry::default() }
+        Compiler { offer, backend: Backend::new(Care::Quick), careful: (!cfg!(target_os = "emscripten")).then(Queue::new), places: Default::default(), recent: [(); 2].map(|()| vec![None; RECENT].into()), regions: Vec::new(), carry: Carry::default() }
     }
 
     /// `VuCompiler::run`.
@@ -187,7 +183,7 @@ impl Compiler {
             };
             let region = &self.regions[index];
             // SAFETY: the code was written for this unit in this state.
-            let exit = unsafe { (region.code)(unit, &mut self.carry, vu.mem, other, until) };
+            let exit = unsafe { region.code.run([unit.cast(), (&raw mut self.carry).cast(), vu.mem, other.cast()], until) };
             let (at, way) = Way::of(exit);
             let left = &region.blocks[at];
             place.from = Some((index, at, way));
@@ -243,6 +239,18 @@ impl Compiler {
     }
 
     fn look_up(&mut self, offer: &Offer, number: usize, micro: &[u8], key: &Key, writes: u32) -> Result<usize, u32> {
+        let recent = &mut self.recent[number][recent_of(key)];
+        if let Some((seen, at, region)) = recent
+            && *at == writes
+            && *seen == *key
+        {
+            return Ok(*region);
+        }
+        while let Some((code, region)) = self.careful.as_mut().and_then(Queue::take) {
+            if let Some(code) = code {
+                self.regions[region].code = code;
+            }
+        }
         let program = Program { unit: number, micro, describe: &|upper, code| describe(offer, number, upper, code) };
         let programs = self.places[number].entry(*key).or_default();
         let same = |known: &Known| known.writes == writes || known.words.iter().all(|(at, words)| micro[*at as usize..][..words.len()] == **words);
@@ -259,7 +267,10 @@ impl Compiler {
         let known = &mut programs[0];
         known.writes = writes;
         match &mut known.how {
-            How::Written(region) => return Ok(*region),
+            How::Written(region) => {
+                *recent = Some((*key, writes, *region));
+                return Ok(*region);
+            }
             How::Interpreted(pairs) => return Err(*pairs),
             How::Cold { visits, pairs } if *visits < COLD_VISITS => {
                 *visits += 1;
@@ -284,23 +295,30 @@ impl Compiler {
 
     /// Writes the code of the stretch at `key` and of those it leads to.
     fn write(&mut self, offer: &Offer, program: &Program, key: &Key, writes: u32) -> Known {
-        let plans = region(program, key);
+        let plans: Arc<[Plan]> = region(program, key).into();
         let unit = Unit { number: program.unit, move_transfer: offer.move_transfer };
         let at = |key: &Key| plans.iter().position(|plan| plan.key == *key);
-        let code = self.backend.as_mut().and_then(|backend| {
-            backend.write(plans.len(), |e| {
-                for (index, plan) in plans.iter().enumerate() {
-                    block(e, &unit, plan, index, |way| {
-                        let within = following(program, plan, way).and_then(|key| at(&key));
-                        within.map_or(Target::Exit(way.exit(index)), Target::Block)
-                    });
+        let target = |index: usize, way: Way| {
+            let within = following(program, &plans[index], way).and_then(|key| at(&key));
+            within.map_or(Target::Exit(way.exit(index)), Target::Block)
+        };
+        let targets: Vec<[Target; WAYS]> = (0..plans.len()).map(|index| Way::ALL.map(|way| target(index, way))).collect();
+        let written = plans.clone();
+        let write = move |backend: &mut Backend| {
+            backend.write(written.len(), Start::First, |e| {
+                for (index, (plan, targets)) in written.iter().zip(&targets).enumerate() {
+                    block(e, &unit, plan, index, |way| targets[way as usize]);
                 }
             })
-        });
+        };
+        let code = self.backend.as_mut().and_then(&write);
         let words = plans.iter().map(|plan| words(program.micro, plan)).collect();
         let how = match code {
             Some(code) => {
                 self.regions.push(Region { code, blocks: plans.iter().map(Left::from).collect() });
+                if let Some(careful) = &mut self.careful {
+                    careful.ask(self.regions.len() - 1, Box::new(write));
+                }
                 How::Written(self.regions.len() - 1)
             }
             None => How::Interpreted(plans[0].steps.len() as u32),

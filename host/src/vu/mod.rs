@@ -6,10 +6,6 @@
 
 mod abi;
 mod decode;
-mod emit;
-#[cfg_attr(target_os = "emscripten", path = "wasm.rs")]
-#[cfg_attr(not(target_os = "emscripten"), path = "native.rs")]
-mod backend;
 #[cfg(feature = "vu-check")]
 mod check;
 #[cfg(feature = "vu-check")]
@@ -25,12 +21,15 @@ mod write;
 
 use std::ffi::c_void;
 
-use abi::VuRegs;
-use pipes::Carry;
+use crate::jit::emit::Pointer;
+pub use abi::VuRegs;
 
-/// A function of the compiled code (`emit::Pointer`): the unit, its carry, its data memory, the other unit, the cycle
-/// to stop before; which way it left.
-type Code = unsafe extern "C" fn(*mut VuRegs, *mut Carry, *mut u8, *mut VuRegs, u64) -> u32;
+/// What the units' code is called with: the unit's `VuRegs`, its `Carry`, its data memory, and the other unit's
+/// `VuRegs`, whose registers VU0 sees above its memory. The number is the cycle to stop before.
+const UNIT: Pointer = Pointer(0);
+const CARRY: Pointer = Pointer(1);
+const DATA: Pointer = Pointer(2);
+const OTHER: Pointer = Pointer(3);
 
 /// Takes the core's offer: false when this computer has no compiler or the core's is another version's.
 ///

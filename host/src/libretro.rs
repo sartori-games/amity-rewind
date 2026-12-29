@@ -30,6 +30,8 @@ pub const ENV_GET_INPUT_BITMASKS: c_uint = 51 | ENV_EXPERIMENTAL;
 
 /// Ours alone, `RETRO_ENVIRONMENT_PRIVATE`: LRPS2 offers its vector units to a compiler (vu/, pcsx2/VUcompiled.h).
 pub const ENV_VU_COMPILER: c_uint = 0x20000 | 0x5655;
+/// The same of its EE (ee/, pcsx2/EEcompiled.h).
+pub const ENV_EE_COMPILER: c_uint = 0x20000 | 0x4545;
 
 /// Bits of `GET_AUDIO_VIDEO_ENABLE`: a frame replayed during a rollback asks for neither.
 pub const AV_ENABLE_VIDEO: i32 = 1;

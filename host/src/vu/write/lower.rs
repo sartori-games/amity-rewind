@@ -4,7 +4,8 @@ use std::mem::offset_of;
 
 use crate::vu::abi::{self, DATA_BYTES, FdivEntry, MICRO_BYTES, VuRegs};
 use crate::vu::decode::{Condition, Fields, FlagTest, Lower, Place};
-use crate::vu::emit::{Emit, IntOp, Pointer};
+use crate::jit::emit::{Emit, IntOp, LongOp};
+use crate::vu::{DATA, OTHER, UNIT};
 use crate::vu::plan::{Step, backed_up};
 
 use super::{Block, Decided, Held, VIS, XYZW, vi_at};
@@ -173,7 +174,7 @@ impl<E: Emit> Block<'_, E> {
         if let Some(value) = self.clip_landed {
             return value;
         }
-        let unit = self.e.pointer(Pointer::Unit);
+        let unit = self.e.pointer(UNIT);
         let value = self.e.load_word(unit, vi_at(abi::VI_CLIP));
         self.clip_landed = Some(value);
         value
@@ -237,14 +238,14 @@ impl<E: Emit> Block<'_, E> {
         }
         let at = self.shl(at, QUADWORD_SHIFT);
         let within = self.and(at, DATA_BYTES[self.unit.number] - 16);
-        let data = self.e.pointer(Pointer::Data);
+        let data = self.e.pointer(DATA);
         let in_data = self.e.offset(data, within);
         if self.unit.number == 1 {
             return in_data;
         }
         let is_register = self.and(at, VU1_REGISTERS);
         let within = self.and(at, VU1_REGISTERS_BYTES - 16);
-        let registers = self.e.pointer(Pointer::Other);
+        let registers = self.e.pointer(OTHER);
         let in_registers = self.e.offset(registers, within);
         self.e.choose(is_register, in_registers, in_data)
     }
@@ -254,10 +255,17 @@ impl<E: Emit> Block<'_, E> {
         if self.unit.number == 0 {
             return;
         }
-        let unit = self.e.pointer(Pointer::Unit);
-        self.e.store_cycle(unit, offset_of!(VuRegs, cycle), step.cycle);
+        let unit = self.e.pointer(UNIT);
+        self.store_cycle(unit, offset_of!(VuRegs, cycle), step.cycle);
         let kicking = self.e.load_word(unit, offset_of!(VuRegs, kicking));
         self.e.call_when(kicking, self.unit.move_transfer);
+    }
+
+    /// Stores the cycle that is so many after the block's start.
+    pub(super) fn store_cycle(&mut self, to: E::Ptr, at: usize, cycles: u32) {
+        let cycles = self.e.long(cycles.into());
+        let cycle = self.e.long_op(LongOp::Add, self.cycle, cycles);
+        self.e.store_long(to, at, cycle);
     }
 
     /// Has the core's function run the instruction, on the registers in memory.
@@ -270,7 +278,7 @@ impl<E: Emit> Block<'_, E> {
         for reg in (0..VIS).filter(|reg| (facts.vi_read | facts.vi_write) >> reg & 1 != 0) {
             self.put_back_vi(reg);
         }
-        let unit = self.e.pointer(Pointer::Unit);
+        let unit = self.e.pointer(UNIT);
         let code = self.e.int(step.lower_code);
         self.e.store_word(unit, offset_of!(VuRegs, code), code);
         self.e.call(run);
@@ -296,12 +304,12 @@ impl<E: Emit> Block<'_, E> {
 
     /// Sends a result on its way in the divider's or the EFU's entry, whose first fields are the same.
     pub(super) fn issue(&mut self, step: &Step, entry: usize, result: usize) {
-        let unit = self.e.pointer(Pointer::Unit);
+        let unit = self.e.pointer(UNIT);
         let (enable, cycles) = (self.e.int(1), self.e.int(step.lower_facts.cycles));
         let result = self.e.load_word(unit, result);
         self.e.store_word(unit, entry + offset_of!(FdivEntry, enable), enable);
         self.e.store_word(unit, entry + offset_of!(FdivEntry, result), result);
-        self.e.store_cycle(unit, entry + offset_of!(FdivEntry, issued), step.cycle);
+        self.store_cycle(unit, entry + offset_of!(FdivEntry, issued), step.cycle);
         self.e.store_word(unit, entry + offset_of!(FdivEntry, cycles), cycles);
     }
 }

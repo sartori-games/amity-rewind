@@ -1,0 +1,45 @@
+VU0's interpreter goes on for 64 cycles past where the EE is once it runs, as the recompiler goes on to the end of its
+block. It stopped after 16 at a program's start and then caught up with every instruction of the EE's that waits for it,
+thousands of times a frame, most of them in programs a few cycles from their end.
+
+diff --git a/pcsx2/VU0.c b/pcsx2/VU0.c
+index 6f9204c66..dd8cf680e 100644
+--- a/pcsx2/VU0.c
++++ b/pcsx2/VU0.c
+@@ -69,6 +69,8 @@ static __fi void _vu0run(bool breakOnMbit, bool addCycles, bool sync_only) {
+ 
+ 		if (runCycles < 0)
+ 			return;
++		if (CpuVU0 == &vucpu_interp_vu0)
++			runCycles += VU0_CYCLES_AHEAD;
+ 	}
+ 
+ 	do { /* Run VU until it finishes or M-Bit */
+diff --git a/pcsx2/VUmicro.c b/pcsx2/VUmicro.c
+index 73b6fb9f5..9139d4ffe 100644
+--- a/pcsx2/VUmicro.c
++++ b/pcsx2/VUmicro.c
+@@ -53,7 +53,7 @@ void vucpu_execute_block(const struct VUmicroCpu* cpu, int startUp)
+ 
+ 	if (startUp)
+ 	{
+-		cpu->Execute(16U);
++		cpu->Execute(cpu == &vucpu_interp_vu0 ? VU0_CYCLES_AHEAD : 16U);
+ 	}
+ 	else /* Continue Executing */
+ 	{
+diff --git a/pcsx2/VUmicro.h b/pcsx2/VUmicro.h
+index 8db4e6a58..877e97cd2 100644
+--- a/pcsx2/VUmicro.h
++++ b/pcsx2/VUmicro.h
+@@ -69,6 +69,10 @@ struct VUmicroCpu
+ extern "C" {
+ #endif
+ 
++/* How far the VU0 interpreter goes on once it runs, in cycles past where the EE is, as a recompiler goes on
++ * to the end of its block: most of its programs are shorter, and stopping in one costs more than its rest. */
++#define VU0_CYCLES_AHEAD 64
++
+ /* Executes a block based on EE delta time (see VUmicro.c); SPR.c
+  * catches the VUs up through it. */
+ void vucpu_execute_block(const struct VUmicroCpu* cpu, int startUp);

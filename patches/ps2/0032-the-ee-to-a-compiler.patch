@@ -1,0 +1,388 @@
+The EE's interpreter offers its work to a compiler of the frontend's (pcsx2/EEcompiled.h), as the vector units' do: when
+the frontend answers the private environment call at a game's loading with a `run`, the interpreter asks it to go on
+from pc, and does what it leaves to it: exceptions, events, the instructions it doesn't write and code met for the first
+time. Without one nothing changes. The two compute the same, cycles included, so computers with and without one play one
+match.
+
+For that the interpreter has two things settled that depended on how it got somewhere: a loop that only waits is told by
+its instructions alone, before it is by its registers, and a doubleword loaded into register 0 is dropped.
+
+diff --git a/libretro/main.c b/libretro/main.c
+index eb0cf4a3d..5a5c114eb 100644
+--- a/libretro/main.c
++++ b/libretro/main.c
+@@ -52,6 +52,7 @@
+ #include "../pcsx2/R5900.h"
+ #include "../pcsx2/VUmicro.h"
+ #include "../pcsx2/VUcompiled.h"
++#include "../pcsx2/EEcompiled.h"
+ #include "../pcsx2/vtlb.h"
+ #include "../pcsx2/Host.h"
+ 
+@@ -2856,6 +2857,7 @@ bool retro_load_game(const struct retro_game_info* game)
+ 	int format;
+ 
+ 	environ_cb(REWIND_ENVIRONMENT_VU_COMPILER, &vu_compiler);
++	environ_cb(REWIND_ENVIRONMENT_EE_COMPILER, &ee_compiler);
+ 
+ 	/* No game yet: its patches' options are hidden until it is named. */
+ 	retro_atomic_store_release_int(&patch_game_found, 0);
+diff --git a/pcsx2/EEcompiled.h b/pcsx2/EEcompiled.h
+new file mode 100644
+index 000000000..c56f9b82f
+--- /dev/null
++++ b/pcsx2/EEcompiled.h
+@@ -0,0 +1,65 @@
++/* A frontend's compiler for the EE of the machine every computer shares, in place of interpreting it.
++ *
++ * As VUcompiled.h does for the vector units: the core offers it the EE's state, the frontend fills in
++ * `run`, and what it compiles computes exactly what Interpreter.c does, cycles included, so the two take
++ * turns. Its code never raises an exception and never runs an event: it comes back for those.
++ * Everything here is called on the EE's thread. */
++
++#ifndef PCSX2_EECOMPILED_H
++#define PCSX2_EECOMPILED_H
++
++#include "R5900.h"
++#include "VU.h"
++#include "vtlb.h"
++
++/* The frontend's environment call this is offered through: RETRO_ENVIRONMENT_PRIVATE and a number of ours. */
++#define REWIND_ENVIRONMENT_EE_COMPILER (0x20000 | 0x4545)
++
++/* Changes with anything below, and with the structs it points to. */
++#define EE_COMPILER_VERSION 1
++
++/* `run`'s answers: what the interpreter does before asking again. */
++enum
++{
++	EE_STEP = 0,       /* the instruction at pc */
++	EE_TEST_EVENTS,    /* events are due */
++	EE_TO_NEXT_BRANCH  /* instructions until a branch is taken */
++};
++
++typedef struct EeCompiler
++{
++	u32 version;
++	u32 regs_bytes;     /* sizeof(cpuRegisters) */
++	u32 cycle_at;       /* offsetof(cpuRegisters, cycle) */
++	u32 next_event_at;  /* offsetof(cpuRegisters, nextEventCycle) */
++	cpuRegisters* regs;
++	fpuRegisters* fpu;
++	VURegs* vu0;
++	const vtlb_virt_t* const* pages; /* by a virtual address's page, what to add to it; negative: no memory */
++	u32* block_cycles;               /* cycles not in regs->cycle yet, times 8 */
++	u32* last_branch_to;
++	const s32* cycle_rate;           /* 0 when a cycle is block_cycles / 8, at least one a branch */
++
++	/* An instruction's cycles, times 8 and before the Config register's say, and the function that
++	 * interprets it, on regs->code. */
++	u32 (*describe)(u32 code, void (**interpret)(void));
++	/* Moves regs->cycle on, for a cycle_rate other than 0. */
++	void (*update_cycles)(void);
++	/* Whether a loop of such instructions alone can be waiting for an event. */
++	int (*is_idle)(u32 code);
++	/* A short loop of those closes a round again: its last instruction before regs->pc, its first at
++	 * *last_branch_to. */
++	void (*idle_round)(void);
++	/* Interprets the load or store regs->code, unless it would raise an exception: `refused` says. */
++	void (*access)(void);
++	u32 refused;
++	/* Interprets the instruction at regs->pc, for checking compiled code against it. */
++	void (*step)(void);
++
++	/* The frontend's. Goes on from regs->pc. */
++	u32 (*run)(void);
++} EeCompiler;
++
++extern EeCompiler ee_compiler;
++
++#endif
+diff --git a/pcsx2/Interpreter.c b/pcsx2/Interpreter.c
+index e0c811795..606252c1d 100644
+--- a/pcsx2/Interpreter.c
++++ b/pcsx2/Interpreter.c
+@@ -17,6 +17,7 @@
+ #include <fastjmp.h>
+ #include "R5900OpcodeTables.h"
+ #include "Elfheader.h"
++#include "EEcompiled.h"
+ 
+ 
+ #include <float.h>
+@@ -103,7 +104,8 @@ void intUpdateCPUCycles(void)
+ typedef struct EeDecoded
+ {
+ 	u32 word;
+-	u32 cycles;
++	u8 cycles;
++	u8 idles;                /* a loop of these alone can be waiting for an event */
+ 	void (*interpret)(void); /* NULL: an entry never filled */
+ } EeDecoded;
+ 
+@@ -113,11 +115,14 @@ typedef struct EeDecoded
+ #define EE_DECODED_ENTRIES 0x10000u
+ static EeDecoded ee_decoded[EE_DECODED_ENTRIES];
+ 
++static bool ee_idles(u32 word);
++
+ static const EeDecoded* ee_decode(EeDecoded* entry, u32 word)
+ {
+ 	const OPCODE* const opcode = R5900_GetInstruction(word);
+ 	entry->word      = word;
+ 	entry->cycles    = opcode->cycles;
++	entry->idles     = ee_idles(word);
+ 	entry->interpret = opcode->interpret;
+ 	return entry;
+ }
+@@ -157,43 +162,47 @@ static __fi void execI(void)
+ 	decoded->interpret();
+ }
+ 
+-/* Whether every instruction in [head, end) only reads memory or computes registers: no stores, no
+- * jumps, no coprocessors, nothing that traps. */
++/* Whether an instruction only reads memory or computes registers: no store, no jump, no coprocessor,
++ * nothing that traps. */
++static bool ee_idles(u32 w)
++{
++	switch (w >> 26)
++	{
++		case 0x00: /* SPECIAL */
++			switch (w & 0x3f)
++			{
++				case 0x00: case 0x02: case 0x03: case 0x04: case 0x06: case 0x07: /* shifts */
++				case 0x0a: case 0x0b:                                           /* MOVZ MOVN */
++				case 0x21: case 0x23: case 0x24: case 0x25: case 0x26: case 0x27: /* ADDU SUBU AND OR XOR NOR */
++				case 0x2a: case 0x2b: case 0x2d:                                /* SLT SLTU DADDU */
++				case 0x38: case 0x3a: case 0x3b: case 0x3c: case 0x3e: case 0x3f: /* DSLL DSRL DSRA DSLL32 DSRL32 DSRA32 */
++					return true;
++				default:
++					return false;
++			}
++		case 0x01: /* REGIMM: BLTZ BGEZ BLTZL BGEZL only */
++			return ((w >> 16) & 0x1f) <= 3;
++		case 0x04: case 0x05: case 0x06: case 0x07: /* BEQ BNE BLEZ BGTZ */
++		case 0x14: case 0x15: case 0x16: case 0x17: /* their likely forms */
++		case 0x09: case 0x0a: case 0x0b: case 0x0c: case 0x0d: case 0x0e: case 0x0f: /* ADDIU SLTI SLTIU ANDI ORI XORI LUI */
++		case 0x19:                                  /* DADDIU */
++		case 0x20: case 0x21: case 0x23: case 0x24: case 0x25: case 0x27: /* LB LH LW LBU LHU LWU */
++		case 0x1e: case 0x37:                       /* LQ LD */
++			return true;
++		default:
++			return false;
++	}
++}
++
+ static bool idle_body_is_pure(u32 head, u32 end)
+ {
+ 	u32 a;
+ 	for (a = head; a < end; a += 4)
+ 	{
+-		const u32 w = memRead32(a);
+-		switch (w >> 26)
+-		{
+-			case 0x00: /* SPECIAL */
+-				switch (w & 0x3f)
+-				{
+-					case 0x00: case 0x02: case 0x03: case 0x04: case 0x06: case 0x07: /* shifts */
+-					case 0x0a: case 0x0b:                                           /* MOVZ MOVN */
+-					case 0x21: case 0x23: case 0x24: case 0x25: case 0x26: case 0x27: /* ADDU SUBU AND OR XOR NOR */
+-					case 0x2a: case 0x2b: case 0x2d:                                /* SLT SLTU DADDU */
+-					case 0x38: case 0x3a: case 0x3b: case 0x3c: case 0x3e: case 0x3f: /* DSLL DSRL DSRA DSLL32 DSRL32 DSRA32 */
+-						break;
+-					default:
+-						return false;
+-				}
+-				break;
+-			case 0x01: /* REGIMM: BLTZ BGEZ BLTZL BGEZL only */
+-				if (((w >> 16) & 0x1f) > 3)
+-					return false;
+-				break;
+-			case 0x04: case 0x05: case 0x06: case 0x07: /* BEQ BNE BLEZ BGTZ */
+-			case 0x14: case 0x15: case 0x16: case 0x17: /* their likely forms */
+-			case 0x09: case 0x0a: case 0x0b: case 0x0c: case 0x0d: case 0x0e: case 0x0f: /* ADDIU SLTI SLTIU ANDI ORI XORI LUI */
+-			case 0x19:                                  /* DADDIU */
+-			case 0x20: case 0x21: case 0x23: case 0x24: case 0x25: case 0x27: /* LB LH LW LBU LHU LWU */
+-			case 0x1e: case 0x37:                       /* LQ LD */
+-				break;
+-			default:
+-				return false;
+-		}
++		const EeDecoded* const entry = &ee_decoded[(a >> 2) & (EE_DECODED_ENTRIES - 1)];
++		const u32 word = memRead32(a);
++		if (!(entry->word == word && entry->interpret ? entry->idles : ee_idles(word)))
++			return false;
+ 	}
+ 	return true;
+ }
+@@ -216,11 +225,11 @@ static bool idle_same_registers(void)
+ 	return true;
+ }
+ 
+-/* At the taken branch that closes a loop round: skips to the next event when this round was idle. */
++/* At the taken branch that closes another round of a loop that can be waiting: skips to the next event
++ * when this round was idle. */
+ static void idle_check(u32 tar)
+ {
+-	const bool round_again = intIdle.head == tar && intIdle.io_reads == vtlb_io_reads && idle_same_registers();
+-	if (round_again && idle_body_is_pure(tar, cpuRegs.pc))
++	if (intIdle.head == tar && intIdle.io_reads == vtlb_io_reads && idle_same_registers())
+ 	{
+ 		intUpdateCPUCycles();
+ 		if ((s64)(cpuRegs.nextEventCycle - cpuRegs.cycle) > 0)
+@@ -241,7 +250,14 @@ static __fi void _doBranch_shared(u32 tar)
+ 
+ 	if( cpuRegs.branch != 0 )
+ 	{
+-		if (Cpu == &intCpu)
++		if (Cpu == &intCpu && intIdleSkip)
++		{
++			/* The kernel's loop of nops is one of these too. */
++			if (intLastBranchTo == tar && tar < cpuRegs.pc && cpuRegs.pc - tar <= IDLE_LOOP_MAX_BYTES
++				&& idle_body_is_pure(tar, cpuRegs.pc))
++				idle_check(tar);
++		}
++		else if (Cpu == &intCpu)
+ 		{
+ 			if (intLastBranchTo == tar && (emu_hot & EMU_HOT_WAITLOOP))
+ 			{
+@@ -274,9 +290,6 @@ static __fi void _doBranch_shared(u32 tar)
+ 				}
+ 			}
+ 		}
+-		if (intIdleSkip && Cpu == &intCpu && tar < cpuRegs.pc && cpuRegs.pc - tar <= IDLE_LOOP_MAX_BYTES
+-			&& intLastBranchTo == tar)
+-			idle_check(tar);
+ 		intLastBranchTo = tar;
+ 		cpuRegs.pc = tar;
+ 		cpuRegs.branch = 0;
+@@ -608,6 +621,41 @@ static bool pc_in_user_memory(u32 pc)
+ 	return paddr >= EE_USER_MEMORY_START && paddr < PS2MEM_TOTAL_RAM;
+ }
+ 
++/* Only the machine every computer shares is a compiler's (EEcompiled.h): no data cache, no game's fix
++ * hidden in a jump. */
++static __fi bool ee_can_run_compiled(void)
++{
++	return intIdleSkip && Cpu == &intCpu && !(emu_hot & (EMU_HOT_EEREC | EMU_HOT_EECACHE | EMU_HOT_GOEMON_TLB));
++}
++
++static void eeRunCompiled(void)
++{
++	for (;;)
++	{
++		if (!ee_can_run_compiled())
++		{
++			execI();
++			continue;
++		}
++		switch (ee_compiler.run())
++		{
++			case EE_TEST_EVENTS:
++				intEventTest();
++				break;
++			case EE_TO_NEXT_BRANCH:
++				branch2 = 0;
++				do
++				{
++					execI();
++				} while (!branch2);
++				break;
++			default:
++				execI();
++				break;
++		}
++	}
++}
++
+ static void eeExecuteLoop(void)
+ {
+ 	enum ExecuteState {
+@@ -722,6 +770,9 @@ static void eeExecuteLoop(void)
+ 				for (;;) g_ee_block_runner();
+ 			else
+ #endif
++			if (ee_compiler.run)
++				eeRunCompiled();
++			else
+ 				for (;;) execI();
+ 			break;
+ 		}
+@@ -1091,3 +1142,64 @@ void ps2_audit_ee_stepn(unsigned n)
+ 	while (n--)
+ 		execI();
+ }
++
++static u32 ee_describe(u32 code, void (**interpret)(void))
++{
++	const OPCODE* const opcode = R5900_GetInstruction(code);
++	*interpret = opcode->interpret;
++	return opcode->cycles;
++}
++
++static int ee_is_idle(u32 code) { return ee_idles(code); }
++
++static void ee_idle_round(void) { idle_check(intLastBranchTo); }
++
++/* What an address must be a multiple of, less one, for a load or store not to raise an exception. */
++static u32 ee_alignment(u32 code)
++{
++	switch (code >> 26)
++	{
++		case 0x21: case 0x25: case 0x29: /* LH LHU SH */
++			return 1;
++		case 0x23: case 0x27: case 0x2b: /* LW LWU SW */
++			return 3;
++		case 0x37: case 0x3f:            /* LD SD */
++			return 7;
++		default:
++			return 0;
++	}
++}
++
++static void ee_access(void)
++{
++	const u32 addr        = cpuRegs.GPR.r[_Rs_].UL[0] + _Imm_;
++	const vtlb_virt_t vmv = vtlbdata.vmap[addr >> VTLB_PAGE_BITS];
++
++	ee_compiler.refused = (addr & ee_alignment(cpuRegs.code)) != 0
++		|| vtlb_virt_is_unmapped(vmv, addr) || vtlb_virt_is_read_only(vmv, addr);
++	if (!ee_compiler.refused)
++		R5900_GetInstruction(cpuRegs.code)->interpret();
++}
++
++EeCompiler ee_compiler =
++{
++	EE_COMPILER_VERSION,
++	sizeof(cpuRegisters),
++	offsetof(cpuRegisters, cycle),
++	offsetof(cpuRegisters, nextEventCycle),
++	&cpuRegs,
++	&fpuRegs,
++	&vuRegs[0],
++	(const vtlb_virt_t* const*)&vtlbdata.vmap,
++	&cpuBlockCycles,
++	&intLastBranchTo,
++	&emu_hot_ee_cycle_rate,
++	ee_describe,
++	intUpdateCPUCycles,
++	ee_is_idle,
++	ee_idle_round,
++	ee_access,
++	0,
++	execI,
++	NULL
++};
+diff --git a/pcsx2/R5900OpcodeImpl.c b/pcsx2/R5900OpcodeImpl.c
+index dcabd6453..d343ae81c 100644
+--- a/pcsx2/R5900OpcodeImpl.c
++++ b/pcsx2/R5900OpcodeImpl.c
+@@ -591,7 +591,7 @@ void intLD(void)
+ 		Cpu->CancelInstruction();
+ 
+ 	temp = memRead64(addr);
+-
++	if (!_Rt_) return;
+ 	cpuRegs.GPR.r[_Rt_].UD[0] = temp;
+ }
+ 

@@ -1,0 +1,87 @@
+# PS2: the EE and the vector units, compiled the same everywhere
+
+## Why
+
+In a match between a Mac, a PC and a browser every processor of the PS2 runs on an interpreter, since LRPS2's recompilers
+compute different machines on arm64 and x86-64. The vector units (VU0, VU1) were most of that machine's time: GTA Liberty
+City Stories runs some 1,200 VU1 programs a frame, about 1.35 million pairs of instructions, most of them in three vertex
+loops of 5, 5 and 14 pairs. With those compiled it was the EE, at some two million instructions a frame. So both have a
+compiler of our own, whose code computes what the interpreter computes, bit for bit, on whatever it runs. The IOP, a
+tenth of the EE's work, stays interpreted.
+
+## The rule
+
+Compiled or interpreted, a processor ends with the same registers, memory, flags, pipelines and clock. That is what lets
+computers with a compiler play with one without (a processor Cranelift doesn't write for, a system that refuses new
+executable memory), and what lets the two take turns within one program.
+
+## How it fits together
+
+- **The core offers, the helper compiles** (`pcsx2/VUcompiled.h`, patches/ps2/0031; `pcsx2/EEcompiled.h`, 0032). The core
+  stays C and knows nothing of code generation: at a game's loading it hands the frontend its registers, a description of
+  any instruction and a few functions, by a private environment call. Its interpreter then asks the frontend to go on
+  with the program, and does what is left to it.
+- **One front end for each** (`host/src/vu`, `host/src/ee`), generic over what writes the operations
+  (`host/src/jit/emit.rs`): Cranelift for x86-64 and arm64 (`native.rs`), a WebAssembly module put in the page's function
+  table in a browser (`wasm.rs`).
+- **Regions**: blocks that lead to one another become one function, which goes round a loop without leaving.
+- **On a computer the code is written by a thread of its own** (`queue.rs`), with care, while the interpreter goes on: a
+  game never waits for it. When it comes doesn't matter to a match. A vector unit's is first written at once and quickly,
+  since interpreting costs it far more. A browser's threads share no code, so there the thread that needs it writes it.
+- **Memory for code** (`arena.rs`) comes in pieces of a few megabytes, so that functions share pages and stay near each
+  other. A Mac's arm64 gives it as `MAP_JIT`, which an app under the hardened runtime needs the entitlement
+  `com.apple.security.cs.allow-jit` for; without it the interpreters run everything.
+- **States** hold nothing of it. Saving one first puts the vector units' pipelines in the only order that says what is in
+  flight.
+
+## The vector units
+
+- **Floats** are IEEE single, rounded toward zero, denormals read and written as zero, never a fused multiply-add. The PS2
+  has no infinity and no NaN: an operand with exponent 255 counts as the largest finite float of its sign. Of the MAC
+  flags only zero and sign are kept. It is the same rule for the interpreter (`pcsx2/VUvec.h`, patches/ps2/0030) and the
+  compiler; wasm, which only rounds to nearest and keeps denormals, gets there with a few more operations.
+- **A plan before any code** (`vu/plan.rs`). A block's stalls and the moments its results land depend only on its
+  instructions and on what was in flight when it started. The plan settles both, so that the written code has no
+  pipelines: just constants. A block is known by its address, what was in flight, and the program's own words.
+- Left to the interpreter: code met for the first time, programs that write themselves, the last cycles before the unit
+  must stop.
+- **VU0 runs 64 cycles ahead** of the EE (patches/ps2/0033): its programs are short and the EE looks at it all the time.
+
+## The EE
+
+- **A block checks its own words** as it starts, and leaves when they are no longer the ones it was made from: programs
+  load over each other and nothing tells. The versions of an address are kept, so that going back to one costs a look.
+- **Memory** is reached through the core's map of pages, as the interpreter does. Hardware, and an address that isn't
+  aligned, go through the core's function; what raises an exception is left to the interpreter, at that instruction.
+- **The clock** is moved where the interpreter moves it: at a branch taken. There the code leaves when events are due.
+- **Functions go on with each other** by a table of slots, by address, without coming back (a tail call; a browser
+  without them comes back).
+- **A loop that only waits** for an event is told by its instructions, once, when it is written; the core then compares its
+  registers round by round.
+- Only what runs often is written: a place is interpreted 200 times first.
+- Left to the interpreter: exceptions, events, the instructions that change how memory looks, and the first runs. Most of
+  the FPU's arithmetic and of the 128-bit instructions are calls to the interpreter's functions.
+
+## Checking it
+
+- `cargo test` runs random programs' code against the same operations carried out one by one, on the processor of the
+  machine that tests.
+- With the feature `vu-check` every stretch and every block of a real game runs both ways, and the first difference stops
+  the helper with the program's listing; `REWIND_VU_FUZZ=<programs>` does that with random vector programs instead
+  (`check.rs`, `fuzz.rs`). In a browser's build too.
+- `scripts/parity.sh` compares two builds, as for any core patch.
+
+## What it gave
+
+GTA LCS on an i9-14900K, the portable machine's mean frame over the game's heaviest scene and a light one, on 2026-12-29.
+The console's own frame is 16.7 ms. The last two rows were measured on a busier computer than the others, whose 12 and
+30 ms were 18.6 and 36 there.
+
+| | Heavy | Light |
+|---|---|---|
+| patches up to 0028 | 106 ms | 4.7 ms |
+| 0029, 0030: the interpreters, by lanes | 24 ms | |
+| 0031: the vector units compiled | 12 ms | 1.9 ms |
+| the same in Node's wasm | 30 ms | 5.0 ms |
+| 0032, 0033: the EE too | 13.1 ms | |
+| the same in Node's wasm | 30.0 ms | |

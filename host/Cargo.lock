@@ -1109,12 +1109,14 @@ dependencies = [
  "libloading 0.9.1",
  "lz4_flex",
  "md-5",
+ "region",
  "ringbuf",
  "serde",
  "serde_json",
  "sha2",
  "tungstenite",
  "wasm-encoder",
+ "wasmtime-internal-jit-icache-coherence",
  "xxhash-rust",
 ]
 

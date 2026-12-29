@@ -5,7 +5,8 @@ use std::mem::offset_of;
 
 use super::abi::{self, FdivEntry, VuRegs};
 use super::decode::Fields;
-use super::emit::{Emit, IntOp, Pointer, Target, VecOp};
+use super::{CARRY, UNIT};
+use crate::jit::emit::{Emit, IntOp, LongOp, LongTest, Target, VecOp};
 use super::pipes::{CLIP_SLOTS, Carry, FLAG_SLOTS};
 use super::plan::{Landing, Plan, Step};
 
@@ -45,7 +46,7 @@ pub enum Way {
 pub const WAYS: usize = 3;
 
 impl Way {
-    const ALL: [Way; WAYS] = [Way::Late, Way::Next, Way::Fallen];
+    pub const ALL: [Way; WAYS] = [Way::Late, Way::Next, Way::Fallen];
     pub fn exit(self, block: usize) -> u32 { (block * WAYS) as u32 + self as u32 }
     pub fn of(exit: u32) -> (usize, Way) {
         let exit = exit as usize;
@@ -65,6 +66,8 @@ struct Held<T> {
 struct Block<'a, E: Emit> {
     e: &'a mut E,
     unit: &'a Unit,
+    /// `Carry::cycle` where it started.
+    cycle: E::Long,
     vf: [Option<Held<E::Vec>>; VFS],
     /// The registers as `Emit::float` takes them, once one was.
     operands: [Option<E::Vec>; VFS],
@@ -113,11 +116,17 @@ enum Written {
 /// Writes `plan` as block `index`, each of its ways out going to `target(way)`.
 pub fn block<E: Emit>(e: &mut E, unit: &Unit, plan: &Plan, index: usize, target: impl Fn(Way) -> Target) {
     e.start_block(index);
-    e.leave_when_late(plan.last_start, Way::Late.exit(index));
+    let carry = e.pointer(CARRY);
+    let cycle = e.load_long(carry, offset_of!(Carry, cycle));
+    let (until, last_start) = (e.number(), e.long(plan.last_start.into()));
+    let last = e.long_op(LongOp::Add, cycle, last_start);
+    let late = e.long_test(LongTest::AtLeastUnsigned, last, until);
+    e.leave_when(late, Way::Late.exit(index));
     let p = &plan.key.pipes;
     let mut b = Block {
         e,
         unit,
+        cycle,
         vf: [None; VFS],
         operands: [None; VFS],
         acc: None,
@@ -144,7 +153,7 @@ pub fn block<E: Emit>(e: &mut E, unit: &Unit, plan: &Plan, index: usize, target:
         None => b.e.go(target(Way::Next)),
         Some(Decided::When(taken)) => b.e.go_either(taken, target(Way::Next), target(Way::Fallen)),
         Some(Decided::To(pc)) => {
-            let carry = b.e.pointer(Pointer::Carry);
+            let carry = b.e.pointer(CARRY);
             b.e.store_word(carry, offset_of!(Carry, pc), pc);
             b.e.go(target(Way::Next));
         }
@@ -165,14 +174,14 @@ impl<E: Emit> Block<'_, E> {
         }
         if let Some(word) = step.immediate {
             let value = self.e.int(word);
-            let unit = self.e.pointer(Pointer::Unit);
+            let unit = self.e.pointer(UNIT);
             self.e.store_word(unit, vi_at(abi::VI_I), value);
             self.i = Some(self.e.vec([word; 4]));
         }
     }
 
     fn land(&mut self, landing: Landing) {
-        let unit = self.e.pointer(Pointer::Unit);
+        let unit = self.e.pointer(UNIT);
         match landing {
             Landing::Fmac { flag, clip } => {
                 // The one that landed last is among the sticky ones already.
@@ -215,7 +224,7 @@ impl<E: Emit> Block<'_, E> {
     fn finish(&mut self, plan: &Plan) {
         (0..VFS).for_each(|reg| self.put_back_vf(reg));
         (0..VIS).for_each(|reg| self.put_back_vi(reg));
-        let (unit, carry) = (self.e.pointer(Pointer::Unit), self.e.pointer(Pointer::Carry));
+        let (unit, carry) = (self.e.pointer(UNIT), self.e.pointer(CARRY));
         if let Some(Held { value, dirty: true }) = self.acc {
             self.e.store(unit, offset_of!(VuRegs, acc), value);
         }
@@ -243,6 +252,6 @@ impl<E: Emit> Block<'_, E> {
         if let Some(divider) = self.divider {
             self.e.store_word(carry, offset_of!(Carry, divider), divider);
         }
-        self.e.store_cycle(carry, offset_of!(Carry, cycle), plan.cycles);
+        self.store_cycle(carry, offset_of!(Carry, cycle), plan.cycles);
     }
 }

@@ -15,6 +15,7 @@ mod bench;
 mod cheats;
 mod consoles;
 mod core;
+mod ee;
 #[cfg(not(target_os = "emscripten"))]
 mod gpu;
 mod guesses;
@@ -38,6 +39,7 @@ mod store;
 #[cfg(not(target_os = "emscripten"))]
 mod stretch;
 mod trace;
+mod jit;
 mod vu;
 #[cfg(target_os = "emscripten")]
 mod web;

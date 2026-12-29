@@ -23,7 +23,7 @@ xxhash-rust = { version = "0.8.21", features = ["xxh3"] }
 # The web build links the core in and leaves sound and transport to the browser (src/web.rs).
 [target.'cfg(not(target_os = "emscripten"))'.dependencies]
 ash = "0.38.0"
-# The PS2's vector units, compiled (src/vu).
+# The PS2's processors, compiled (src/jit).
 cranelift-codegen = "0.139.1"
 cranelift-frontend = "0.139.1"
 cranelift-jit = "0.139.1"
@@ -31,11 +31,13 @@ cranelift-module = "0.139.1"
 cranelift-native = "0.139.1"
 cpal = "0.18.2"
 libloading = "0.9.1"
+region = "3.0.2"
 ringbuf = "0.6.0"
 tungstenite = "0.30.0"
+wasmtime-internal-jit-icache-coherence = "52.0.1"
 
 [target.'cfg(target_os = "emscripten")'.dependencies]
-# The PS2's vector units, compiled (src/vu).
+# The PS2's processors, compiled (src/jit).
 wasm-encoder = "0.264.0"
 
 # GGRS 0.13.0 as published, except that emscripten counts as a platform with `std` time: upstream

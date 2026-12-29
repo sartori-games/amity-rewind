@@ -721,6 +721,10 @@ unsafe fn shared_setting(cmd: c_uint, data: *mut c_void) -> Option<bool> {
         // SAFETY: the core passes its `VuCompiler`.
         return Some(unsafe { crate::vu::offer(data) });
     }
+    if cmd == lr::ENV_EE_COMPILER {
+        // SAFETY: the core passes its `EeCompiler`.
+        return Some(unsafe { crate::ee::offer(data) });
+    }
     if cmd == lr::ENV_GET_VARIABLE_UPDATE {
         // Taken only when there is a change: the core asks every frame, and its threads read the options meanwhile.
         let changed = SETTINGS.read().ok()?.as_ref()?.changed && std::mem::take(&mut SETTINGS.write().ok()?.as_mut()?.changed);

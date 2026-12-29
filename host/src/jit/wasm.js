@@ -1,4 +1,4 @@
-// What vu/wasm.rs needs of the browser, linked into the helper by build.rs.
+// What jit/wasm.rs needs of the browser, linked into the helper by build.rs.
 addToLibrary({
   $rewindWasmFree: [],
   rewind_wasm_install__deps: ['$rewindWasmFree'],
@@ -11,10 +11,13 @@ addToLibrary({
       wasmTable.set(place, f);
       return place;
     } catch (error) {
-      err(`the vector units' code: ${error}`);
+      err(`written code: ${error}`);
       return 0;
     }
   },
+  // A module of one function that only calls itself in its stead (return_call, opcode 0x12).
+  rewind_wasm_has_tail_calls: () =>
+    WebAssembly.validate(new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0, 1, 4, 1, 96, 0, 0, 3, 2, 1, 0, 10, 6, 1, 4, 0, 18, 0, 11])),
   rewind_wasm_remove__deps: ['$rewindWasmFree'],
   rewind_wasm_remove: (place) => {
     wasmTable.set(place, null);

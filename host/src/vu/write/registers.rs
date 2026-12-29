@@ -3,9 +3,10 @@
 use std::mem::offset_of;
 
 use crate::vu::abi::{self, VuRegs};
-use crate::vu::emit::{Emit, IntOp, Pointer, VecOp};
+use crate::jit::emit::{Emit, IntOp, VecOp};
 use crate::vu::pipes::{Carry, STATUS_KEPT};
 use crate::vu::plan::Step;
+use crate::vu::{CARRY, UNIT};
 
 use super::{Block, Held, Pending, Written, XYZW, clip_at, flag_at, vf_at, vi_at};
 
@@ -14,7 +15,7 @@ impl<E: Emit> Block<'_, E> {
         if let Some(held) = self.vf[reg] {
             return held.value;
         }
-        let unit = self.e.pointer(Pointer::Unit);
+        let unit = self.e.pointer(UNIT);
         let value = self.e.load(unit, vf_at(reg));
         self.vf[reg] = Some(Held { value, dirty: false });
         value
@@ -34,7 +35,7 @@ impl<E: Emit> Block<'_, E> {
         if let Some(held) = self.acc {
             return held.value;
         }
-        let unit = self.e.pointer(Pointer::Unit);
+        let unit = self.e.pointer(UNIT);
         let value = self.e.load(unit, offset_of!(VuRegs, acc));
         self.acc = Some(Held { value, dirty: false });
         value
@@ -93,7 +94,7 @@ impl<E: Emit> Block<'_, E> {
         if let Some(held) = self.vi[reg] {
             return held.value;
         }
-        let unit = self.e.pointer(Pointer::Unit);
+        let unit = self.e.pointer(UNIT);
         let value = self.e.load_half(unit, vi_at(reg));
         self.vi[reg] = Some(Held { value, dirty: false });
         value
@@ -118,7 +119,7 @@ impl<E: Emit> Block<'_, E> {
         if let Some(held) = self.old {
             return held.value;
         }
-        let unit = self.e.pointer(Pointer::Unit);
+        let unit = self.e.pointer(UNIT);
         let value = self.e.load_word(unit, offset_of!(VuRegs, vi_old));
         self.old = Some(Held { value, dirty: false });
         value
@@ -143,7 +144,7 @@ impl<E: Emit> Block<'_, E> {
     }
 
     pub(super) fn splat_vi(&mut self, reg: usize) -> E::Vec {
-        let unit = self.e.pointer(Pointer::Unit);
+        let unit = self.e.pointer(UNIT);
         let word = self.e.load_word(unit, vi_at(reg));
         self.e.splat(word)
     }
@@ -154,7 +155,7 @@ impl<E: Emit> Block<'_, E> {
         if let Some(value) = self.flags[id] {
             return value;
         }
-        let carry = self.e.pointer(Pointer::Carry);
+        let carry = self.e.pointer(CARRY);
         let value = self.e.load(carry, flag_at(id));
         self.flags[id] = Some(value);
         value
@@ -164,7 +165,7 @@ impl<E: Emit> Block<'_, E> {
         if let Some(value) = self.clips[id] {
             return value;
         }
-        let carry = self.e.pointer(Pointer::Carry);
+        let carry = self.e.pointer(CARRY);
         let value = self.e.load_word(carry, clip_at(id));
         self.clips[id] = Some(value);
         value
@@ -175,7 +176,7 @@ impl<E: Emit> Block<'_, E> {
         if let Some(both) = self.sticky {
             return both;
         }
-        let carry = self.e.pointer(Pointer::Carry);
+        let carry = self.e.pointer(CARRY);
         let both = (self.e.load(carry, offset_of!(Carry, signs)), self.e.load(carry, offset_of!(Carry, least)));
         self.sticky = Some(both);
         both
@@ -183,7 +184,7 @@ impl<E: Emit> Block<'_, E> {
 
     /// Clears a unit's `enable`, its first word.
     pub(super) fn disable(&mut self, entry: usize) {
-        let unit = self.e.pointer(Pointer::Unit);
+        let unit = self.e.pointer(UNIT);
         let zero = self.e.int(0);
         self.e.store_word(unit, entry, zero);
     }
@@ -230,7 +231,7 @@ impl<E: Emit> Block<'_, E> {
         let (signs, least) = self.sticky();
         let doubled = self.e.vec_op(VecOp::Add, flag, flag);
         let bits = [(self.any_zero(doubled), 0), (self.any_sign(flag), 1), (self.any_zero(least), 6), (self.any_sign(signs), 7)];
-        let unit = self.e.pointer(Pointer::Unit);
+        let unit = self.e.pointer(UNIT);
         let kept = self.e.load_word(unit, vi_at(abi::VI_STATUS));
         let mut status = self.and(kept, STATUS_KEPT);
         for (bit, at) in bits {
@@ -242,7 +243,7 @@ impl<E: Emit> Block<'_, E> {
 
     pub(super) fn put_back_vf(&mut self, reg: usize) {
         if let Some(Held { value, dirty: true }) = self.vf[reg] {
-            let unit = self.e.pointer(Pointer::Unit);
+            let unit = self.e.pointer(UNIT);
             self.e.store(unit, vf_at(reg), value);
             self.vf[reg] = Some(Held { value, dirty: false });
         }
@@ -250,7 +251,7 @@ impl<E: Emit> Block<'_, E> {
 
     pub(super) fn put_back_vi(&mut self, reg: usize) {
         if let Some(Held { value, dirty: true }) = self.vi[reg] {
-            let unit = self.e.pointer(Pointer::Unit);
+            let unit = self.e.pointer(UNIT);
             self.e.store_half(unit, vi_at(reg), value);
             self.vi[reg] = Some(Held { value, dirty: false });
         }
