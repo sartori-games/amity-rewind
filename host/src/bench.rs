@@ -76,8 +76,9 @@ pub fn differing_runs(a: &[u8], b: &[u8]) -> String {
 }
 
 /// What rewinding costs, a capture into the history and a step back through it, and whether every step back lands
-/// exactly on the state it captured. A console without a history is measured with MEASURED_REWIND.
-fn measure_history(console: &Console, core: &mut Core, pads: &mut Vec<Pad>, players: usize) -> Result<(), String> {
+/// exactly on the state it captured: where the core missed, if it did, which the caller weighs with its other checks.
+/// A console without a history is measured with MEASURED_REWIND.
+fn measure_history(console: &Console, core: &mut Core, pads: &mut Vec<Pad>, players: usize) -> Result<Option<String>, String> {
     let spec = console.rewind.as_ref().unwrap_or(&MEASURED_REWIND);
     let mut history = History::new(spec, core.state_size());
     let mut captures = Vec::new();
@@ -125,11 +126,11 @@ fn measure_history(console: &Console, core: &mut Core, pads: &mut Vec<Pad>, play
     if !kept {
         return Err("the history gave back other states than it captured".into());
     }
-    if let Some(runs) = missed {
-        return Err(format!("the core did not land on the states it loaded: a state loaded and saved again differs at bytes {runs}"));
+    match &missed {
+        None => println!("rewind: every step back landed on the state it captured"),
+        Some(runs) => println!("rewind: a state loaded and saved again DIFFERS at bytes {runs}"),
     }
-    println!("rewind: every step back landed on the state it captured");
-    Ok(())
+    Ok(missed)
 }
 
 /// `dump`: where to write the state after the scripted run, to compare two machines byte by byte when they disagree.
@@ -173,7 +174,7 @@ pub fn run(console: &'static Console, bios: &Path, disc: &Path, frames: usize, w
     report("frame (replay)", replayed);
     report("save state", saves);
     report("load state", loads);
-    measure_history(console, core, &mut pads, players)?;
+    let missed = measure_history(console, core, &mut pads, players)?;
 
     core.save_state(&mut state).map_err(|e| e.to_string())?;
     let start = state.clone();
@@ -278,7 +279,11 @@ pub fn run(console: &'static Console, bios: &Path, disc: &Path, frames: usize, w
         return Err("the core is not deterministic under replay".into());
     }
     drop(machine);
-    join_midway(Boot { console, bios, disc, players, clock: crate::machine::FIXED_CLOCK, kind, settings, work_dir: &work_dir }, &start, &card, &runs[0])
+    join_midway(Boot { console, bios, disc, players, clock: crate::machine::FIXED_CLOCK, kind, settings, work_dir: &work_dir }, &start, &card, &runs[0])?;
+    match missed {
+        None => Ok(()),
+        Some(runs) => Err(format!("the core did not land on the states it loaded: a state loaded and saved again differs at bytes {runs}")),
+    }
 }
 
 /// A console that just started takes the state `start` and must go on as the one that saved it did (`straight`, its
