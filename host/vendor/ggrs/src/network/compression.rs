@@ -1,5 +1,9 @@
 // special thanks to james7132
 
+/// The most a packet's inputs may decode to: 128 pending frames of any input a game sends take a fraction of it, while
+/// a few bytes from a peer could otherwise ask for more than the computer has.
+const DECODED_BYTES_MAX: usize = 64 * 1024;
+
 pub(crate) fn encode<'a>(
     reference: &[u8],
     pending_input: impl Iterator<Item = &'a Vec<u8>>,
@@ -36,10 +40,46 @@ pub(crate) fn decode(
     data: &[u8],
 ) -> Result<Vec<Vec<u8>>, Box<dyn std::error::Error + Send + Sync>> {
     // decode the RLE encoding first
-    let buf = bitfield_rle::decode(data)?;
+    let buf = rle_decode(data)?;
 
     // decode the delta-encoding
     delta_decode(reference, &buf)
+}
+
+/// Undoes `bitfield_rle::encode`, whose own decoder trusts every length it reads: runs of a varint each, whose lowest
+/// bit says whether it is a repeated byte (the next bit which: 0 or 255) or that many literal ones.
+fn rle_decode(mut data: &[u8]) -> Result<Vec<u8>, Box<dyn std::error::Error + Send + Sync>> {
+    let mut out = Vec::new();
+    while !data.is_empty() {
+        let run = read_varint(&mut data).ok_or("bad run length")?;
+        let repeats = run & 1 != 0;
+        let len = usize::try_from(if repeats { run >> 2 } else { run >> 1 })?;
+        if len > DECODED_BYTES_MAX - out.len() {
+            return Err("inputs too long".into());
+        }
+        if repeats {
+            out.resize(out.len() + len, if run & 2 != 0 { u8::MAX } else { 0 });
+        } else {
+            let (literal, rest) = data.split_at_checked(len).ok_or("truncated run")?;
+            out.extend_from_slice(literal);
+            data = rest;
+        }
+    }
+    Ok(out)
+}
+
+/// Takes a little-endian base-128 number off the front of `data`; None when it is cut short or doesn't fit.
+fn read_varint(data: &mut &[u8]) -> Option<u64> {
+    let mut value = 0;
+    for shift in (0..u64::BITS).step_by(7) {
+        let (&byte, rest) = data.split_first()?;
+        *data = rest;
+        value |= u64::from(byte & 0x7f) << shift;
+        if byte & 0x80 == 0 {
+            return Some(value);
+        }
+    }
+    None
 }
 
 fn delta_decode(
@@ -194,6 +234,24 @@ mod compression_tests {
         for &garbage in cases {
             let rle_encoded = bitfield_rle::encode(garbage);
             let _ = decode(&reference, &rle_encoded);
+        }
+    }
+
+    #[test]
+    fn decodes_what_the_crate_encodes() {
+        let mixed: Vec<u8> = (0..600u32).map(|i| match i % 7 { 0..=2 => 0, 3 | 4 => 255, n => n as u8 }).collect();
+        for bytes in [vec![], vec![0; 300], vec![255; 300], mixed] {
+            assert_eq!(rle_decode(&bitfield_rle::encode(&bytes)).unwrap(), bytes);
+        }
+    }
+
+    #[test]
+    fn a_packet_asking_for_more_than_any_input_is_refused() {
+        // Repeated zeros, 2^60 of them; then the same as literal bytes that aren't there; then a number without an end.
+        let huge_repeat = [0x81, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x40];
+        let huge_literal = [0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x40];
+        for packet in [&huge_repeat[..], &huge_literal[..], &[0xff; 12][..], &[0x80][..], &[0x08, 1][..]] {
+            assert!(decode(&[0; 4], packet).is_err(), "{packet:x?}");
         }
     }
 

@@ -138,7 +138,7 @@ pub fn run(console: &'static Console, bios: &Path, disc: &Path, frames: usize, w
     let mut machine = Machine::boot(Boot { console, bios, disc, players, clock: crate::machine::FIXED_CLOCK, kind, settings, work_dir: &work_dir })?;
     let core = &mut machine.core;
     let mut pads = Vec::with_capacity(players);
-    println!("{}: BIOS {}, {:.3} fps, {} Hz audio", console.id, machine.bios_label, core.fps, core.sample_rate);
+    println!("{}: BIOS {}, {:.3} fps, {} Hz audio", console.id, machine.bios_label, core.fps(), core.sample_rate());
 
     for frame in 0..warmup {
         scripted_pads(&mut pads, players, frame, 0);

@@ -110,6 +110,10 @@ impl Machine {
         let mut core = Core::open(CoreSetup { library: &library, system_dir: &system_dir, save_dir: &save_dir, options, pad_device: console.pad_device })
             .map_err(|e| e.to_string())?;
         core.load_game(boot.disc).map_err(|e| e.to_string())?;
+        // Said now rather than when the player looks for the save a game told them it made.
+        if core.save_ram().len() != console.card_bytes {
+            return Err(format!("the core gave a memory card of {} bytes, not {}", core.save_ram().len(), console.card_bytes));
+        }
         // Every peer runs the same idle frames before play: the machine powers on inside the first
         // one and the BIOS has polled the pads (configuring the multitap) by the end. A state saved
         // before either can't be replayed identically, so rollback must never reach back there.

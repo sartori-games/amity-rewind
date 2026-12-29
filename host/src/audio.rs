@@ -5,7 +5,7 @@
 //! is `stretch.rs`'s to cover, on the card's side of the queue.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use ringbuf::traits::{Consumer, Observer, Producer, Split};
@@ -26,6 +26,8 @@ pub struct AudioOut {
     producer: HeapProd<f32>,
     /// Frames the stretcher has taken from the queue and not played: part of the queue still.
     held: Arc<AtomicUsize>,
+    /// The device went away, or the stream on it broke for good.
+    lost: Arc<AtomicBool>,
     device_rate: f64,
     queue_s: f64,
     volume: f32,
@@ -63,6 +65,12 @@ fn play(stretcher: &mut Stretcher, queue: &mut Queue, out: &mut [f32], device_ch
     }
 }
 
+/// Whether a stream that reported this plays nothing more: a late block, or a thread the system gave no priority, passes.
+fn ends_stream(err: &cpal::Error) -> bool {
+    use cpal::ErrorKind::{DeviceChanged, RealtimeDenied, Xrun};
+    !matches!(err.kind(), Xrun | DeviceChanged | RealtimeDenied)
+}
+
 impl AudioOut {
     /// Opens the default output device; `None` when the machine has none it can drive in f32.
     /// Keeps `queue_s` of sound ahead of the card.
@@ -77,6 +85,8 @@ impl AudioOut {
         let mut stretcher = Stretcher::new(device_rate, queue_s);
         let held = Arc::new(AtomicUsize::new(0));
         let still_held = Arc::clone(&held);
+        let lost = Arc::new(AtomicBool::new(false));
+        let now_lost = Arc::clone(&lost);
         let stream = device
             .build_output_stream(
                 config,
@@ -85,17 +95,23 @@ impl AudioOut {
                     // Only a level for the resampler to steer by: no other memory hangs on it.
                     still_held.store(stretcher.held(), Ordering::Relaxed);
                 },
-                |err| eprintln!("rewind-host: audio: {err}"),
+                move |err| {
+                    eprintln!("rewind-host: audio: {err}");
+                    if ends_stream(&err) {
+                        now_lost.store(true, Ordering::Relaxed);
+                    }
+                },
                 None,
             )
             .map_err(|e| eprintln!("rewind-host: no audio output: {e}"))
             .ok()?;
         stream.play().ok()?;
-        Some(AudioOut { producer, held, device_rate, queue_s, volume: 1.0, phase: 0.0, last: [0.0; CHANNELS], _stream: stream })
+        Some(AudioOut { producer, held, lost, device_rate, queue_s, volume: 1.0, phase: 0.0, last: [0.0; CHANNELS], _stream: stream })
     }
 
-    pub fn queue_s(&self) -> f64 {
-        self.queue_s
+    /// Nothing is heard on it any more: open another.
+    pub fn lost(&self) -> bool {
+        self.lost.load(Ordering::Relaxed)
     }
 
     /// `volume` is what a slider says, 0 to 1; loudness goes by its square.

@@ -79,10 +79,30 @@ struct Frontend {
     gpu: Option<gpu::Gpu>,
     /// The shape the picture is shown at, width over height, which its pixels alone don't say.
     aspect: f32,
+    timing: Timing,
     /// Interleaved stereo samples produced since the last `take_audio`.
     audio: Vec<i16>,
     /// Inside `save_for_rollback` or `restore`: the core is told the state is a rollback's.
     rolling_back: bool,
+}
+
+/// How fast the console runs. A PS2 says so only once its game has chosen a video mode: a European one starts at the
+/// American rate and goes to 50 frames a second.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Timing {
+    fps: f64,
+    /// Of its sound, in Hz.
+    sample_rate: f64,
+}
+
+impl Timing {
+    /// Before a core names its own, and in place of numbers no console has.
+    const DEFAULT: Timing = Timing { fps: 60.0, sample_rate: 44_100.0 };
+
+    fn of(timing: &lr::SystemTiming) -> Timing {
+        let usable = |v: f64| v.is_finite() && v >= 1.0;
+        if usable(timing.fps) && usable(timing.sample_rate) { Timing { fps: timing.fps, sample_rate: timing.sample_rate } } else { Timing::DEFAULT }
+    }
 }
 
 thread_local! {
@@ -272,8 +292,6 @@ fn link(_library: &Path) -> Result<(Api, Linkage), CoreError> {
 pub struct Core {
     api: Api,
     game_loaded: bool,
-    pub fps: f64,
-    pub sample_rate: f64,
     pad_device: c_uint,
     /// It runs cheat codes (`set_cheats`).
     cheating: bool,
@@ -329,6 +347,7 @@ impl Core {
                 #[cfg(not(target_os = "emscripten"))]
                 gpu: None,
                 aspect: DEFAULT_ASPECT,
+                timing: Timing::DEFAULT,
                 audio: Vec::new(),
                 rolling_back: false,
             })
@@ -349,7 +368,7 @@ impl Core {
             (api.set_input_state)(input_state);
             (api.init)();
         }
-        Ok(Core { api, game_loaded: false, fps: 0.0, sample_rate: 0.0, pad_device, cheating: false, _linkage: linkage })
+        Ok(Core { api, game_loaded: false, pad_device, cheating: false, _linkage: linkage })
     }
 
     /// Loads a disc by path (the core streams it from disk; it is never read whole into memory).
@@ -366,9 +385,7 @@ impl Core {
         let mut av = lr::SystemAvInfo::default();
         // SAFETY: a loaded core fills the struct it is handed.
         unsafe { (self.api.get_system_av_info)(&mut av) };
-        self.fps = av.timing.fps;
-        self.sample_rate = av.timing.sample_rate;
-        with_frontend(|f| f.aspect = shown_aspect(av.geometry.aspect_ratio));
+        with_frontend(|f| f.take_av_info(&av));
         for port in 0..MAX_PORTS as c_uint {
             // SAFETY: plain call into the loaded core.
             unsafe { (self.api.set_controller_port_device)(port, self.pad_device) };
@@ -539,6 +556,24 @@ impl Core {
         }
     }
 
+    /// Frames the console makes in a second, now: a game may change it.
+    pub fn fps(&self) -> f64 {
+        with_frontend(|f| f.timing.fps)
+    }
+
+    /// Of the console's sound, in Hz.
+    pub fn sample_rate(&self) -> f64 {
+        with_frontend(|f| f.timing.sample_rate)
+    }
+
+    /// The GPU it draws with stopped answering: no picture comes any more.
+    pub fn lost_gpu(&self) -> bool {
+        #[cfg(not(target_os = "emscripten"))]
+        return with_frontend(|f| f.gpu.as_ref().is_some_and(gpu::Gpu::lost));
+        #[cfg(target_os = "emscripten")]
+        false
+    }
+
     /// The shape the picture is shown at, width over height.
     pub fn aspect(&self) -> f32 {
         with_frontend(|f| f.aspect)
@@ -631,6 +666,10 @@ unsafe extern "C" fn environment(cmd: c_uint, data: *mut c_void) -> bool {
         }
         lr::ENV_SET_GEOMETRY => {
             f.aspect = shown_aspect(unsafe { &*data.cast::<lr::GameGeometry>() }.aspect_ratio);
+            true
+        }
+        lr::ENV_SET_SYSTEM_AV_INFO => {
+            f.take_av_info(unsafe { &*data.cast::<lr::SystemAvInfo>() });
             true
         }
         #[cfg(not(target_os = "emscripten"))]
@@ -758,6 +797,11 @@ unsafe extern "C" fn video_refresh(data: *const c_void, width: c_uint, height: c
 }
 
 impl Frontend {
+    fn take_av_info(&mut self, av: &lr::SystemAvInfo) {
+        self.timing = Timing::of(&av.timing);
+        self.aspect = shown_aspect(av.geometry.aspect_ratio);
+    }
+
     /// Queues what the frame running now sounds like. Not every core asks whether it is heard (PCSX-ReARMed doesn't).
     fn hear(&mut self, samples: &[i16]) {
         if self.av_enable & lr::AV_ENABLE_AUDIO != 0 {

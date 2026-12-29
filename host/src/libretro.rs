@@ -13,6 +13,8 @@ pub const ENV_GET_VARIABLE: c_uint = 15;
 pub const ENV_GET_VARIABLE_UPDATE: c_uint = 17;
 pub const ENV_GET_RUMBLE_INTERFACE: c_uint = 23;
 pub const ENV_GET_SAVE_DIRECTORY: c_uint = 31;
+/// How fast the console runs, and its picture's shape, changed.
+pub const ENV_SET_SYSTEM_AV_INFO: c_uint = 32;
 pub const ENV_SET_GEOMETRY: c_uint = 37;
 pub const ENV_GET_CORE_OPTIONS_VERSION: c_uint = 52;
 /// `RETRO_ENVIRONMENT_EXPERIMENTAL` is or'ed into the experimental commands.

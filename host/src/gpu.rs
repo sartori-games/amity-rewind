@@ -364,6 +364,11 @@ impl Gpu {
         }
     }
 
+    /// It stopped answering: `capture` brings nothing back any more.
+    pub fn lost(&self) -> bool {
+        self.shared.lost.get()
+    }
+
     /// Hands `f` the oldest picture that is back, once; with `wait`, waits for one still on its way. False when
     /// there is none.
     pub fn collect(&self, wait: bool, f: impl FnOnce(u32, u32, PixelFormat, &[u8])) -> bool {

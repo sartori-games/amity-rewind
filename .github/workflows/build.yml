@@ -39,6 +39,9 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y libasound2-dev
       - uses: dtolnay/rust-toolchain@stable
       - run: cargo test --release --manifest-path host/Cargo.toml
+      # The one part of the vendored GGRS that reads a peer's bytes our way (host/vendor/ggrs/REWIND.md).
+      - if: runner.os == 'Linux'
+        run: cargo test --release --manifest-path host/vendor/ggrs/Cargo.toml --lib compression
       - run: cargo build --release --manifest-path host/Cargo.toml
       - run: scripts/build-core.sh ps1
       - run: scripts/build-core.sh ps2

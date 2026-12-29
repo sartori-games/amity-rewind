@@ -1,0 +1,79 @@
+A state loaded for a match or a rollback brings its memory card: the frontend copies the card's bytes in right after, and
+the checksum they are compared by now comes with the state. Without it a guest's card counted as swapped for another and
+was out for the game's next 60 commands, while the host's stayed in: the two consoles parted at the next save.
+
+diff --git a/pcsx2/MemoryCardFile.c b/pcsx2/MemoryCardFile.c
+index fb72f2c15..ba5435a5c 100644
+--- a/pcsx2/MemoryCardFile.c
++++ b/pcsx2/MemoryCardFile.c
+@@ -485,6 +485,15 @@ u64 FileMcd_GetCRC(uint port, uint slot)
+ 	return c->chksum;
+ }
+ 
++/* The checksum a PS2 card counts on from: its bytes are the frontend's to put
++ * back. A PS1 card's is worked out from them. */
++void FileMcd_SetCRC(uint port, uint slot, u64 crc)
++{
++	mcd_card* c = card(port, slot);
++	if (c && c->file && !c->ispsx)
++		c->chksum = crc;
++}
++
+ bool FileMcd_ReIndex(uint port, uint slot, const char* filter)
+ {
+ 	(void)port;
+diff --git a/pcsx2/MemoryCardFile.h b/pcsx2/MemoryCardFile.h
+index c88ed5d10..4c48200f7 100644
+--- a/pcsx2/MemoryCardFile.h
++++ b/pcsx2/MemoryCardFile.h
+@@ -55,6 +55,7 @@ s32 FileMcd_Read(uint port, uint slot, u8* dest, u32 adr, int size);
+ s32 FileMcd_Save(uint port, uint slot, const u8* src, u32 adr, int size);
+ s32 FileMcd_EraseBlock(uint port, uint slot, u32 adr);
+ u64 FileMcd_GetCRC(uint port, uint slot);
++void FileMcd_SetCRC(uint port, uint slot, u64 crc);
+ u8* FileMcd_SlotData(uint slot, size_t* size);
+ bool FileMcd_ReIndex(uint port, uint slot, const char* filter);
+ 
+diff --git a/pcsx2/Sio.c b/pcsx2/Sio.c
+index 3660936da..a80e250d6 100644
+--- a/pcsx2/Sio.c
++++ b/pcsx2/Sio.c
+@@ -28,6 +28,7 @@
+ #include "PAD/PADsio.h"
+ 
+ extern retro_log_printf_t log_cb;
++extern retro_environment_t environ_cb;
+ extern s64 PSXCLK;
+ 
+ SioFifo fifoIn;
+@@ -598,6 +599,14 @@ static bool FreezeMcds(SaveStateBase* s)
+ 	return SaveState_IsOkay(s);
+ }
+ 
++/* A rollback, or a match started from another peer's machine. */
++static bool card_comes_with_state(void)
++{
++	enum retro_savestate_context ctx = RETRO_SAVESTATE_CONTEXT_NORMAL;
++
++	return environ_cb(RETRO_ENVIRONMENT_GET_SAVESTATE_CONTEXT, &ctx) && ctx == RETRO_SAVESTATE_CONTEXT_ROLLBACK_NETPLAY;
++}
++
+ bool sio2Freeze(SaveStateBase* s)
+ {
+ 	/* The cards' CRCs: a card that has not changed since the state was
+@@ -637,6 +646,15 @@ bool sio2Freeze(SaveStateBase* s)
+ 
+ 	if (SaveState_IsLoading(s))
+ 	{
++		/* Rewind: the frontend puts back the card this state was saved with,
++		 * right after it: nothing was swapped for the game to see. */
++		if (card_comes_with_state())
++		{
++			for (port = 0; port < SIO_PORTS; port++)
++				for (slot = 0; slot < SIO_SLOTS; slot++)
++					FileMcd_SetCRC(port, slot, crcs[port][slot]);
++			return true;
++		}
+ 		for (port = 0; port < SIO_PORTS; port++)
+ 			for (slot = 0; slot < SIO_SLOTS; slot++)
+ 				if (crcs[port][slot] != FileMcd_GetCRC(port, slot))

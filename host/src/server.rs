@@ -30,6 +30,8 @@ const MAX_LAG_FRAMES: u32 = 3;
 const STALL_RETRY: Duration = Duration::from_millis(1);
 /// The longest this process stays on after its last frame to be heard.
 const LAST_WORDS_WAIT: Duration = Duration::from_secs(1);
+/// How often a device to play the sound on is looked for while there is none: looking may take longer than a frame.
+const AUDIO_RETRY: Duration = Duration::from_secs(2);
 /// How often a picture still being drawn on the GPU is asked for.
 const PICTURE_POLL: Duration = Duration::from_micros(300);
 
@@ -62,7 +64,13 @@ fn check_token(token: &str) -> impl FnOnce(&Request, Response) -> Result<Respons
 /// The window's socket, and the sound card the helper plays to itself so sound never queues behind the window.
 struct SocketOut {
     socket: WebSocket<TcpStream>,
+    /// None while the computer has nothing to play on.
     audio: Option<AudioOut>,
+    /// How the player wants it, for the next device: 0 to 1, and the seconds kept queued.
+    volume: f32,
+    queue_s: f64,
+    /// When a device to play on was last looked for.
+    sought_audio_at: Instant,
     /// Cleared when the socket fails: the window is gone.
     alive: bool,
     /// Some of what was sent is still here: the window reads slower than the console draws.
@@ -71,7 +79,17 @@ struct SocketOut {
 
 impl SocketOut {
     fn new(socket: WebSocket<TcpStream>, audio: Option<AudioOut>) -> Self {
-        SocketOut { socket, audio, alive: true, behind: false }
+        SocketOut { socket, audio, volume: 1.0, queue_s: DEFAULT_QUEUE_S, sought_audio_at: Instant::now(), alive: true, behind: false }
+    }
+
+    fn open_audio(&mut self) {
+        // The old device closes first: some let only one stream in.
+        self.audio = None;
+        self.sought_audio_at = Instant::now();
+        self.audio = AudioOut::open(self.queue_s);
+        if let Some(audio) = &mut self.audio {
+            audio.set_volume(self.volume);
+        }
     }
 
     fn send(&mut self, message: Message) {
@@ -127,18 +145,22 @@ impl Outbox for SocketOut {
     }
 
     fn sound(&mut self, samples: &[i16], rate: f64) {
+        // Headphones pulled out: the sound goes to whatever the system plays on now.
+        if self.audio.as_ref().is_none_or(AudioOut::lost) && self.sought_audio_at.elapsed() >= AUDIO_RETRY {
+            self.open_audio();
+        }
         if let Some(audio) = &mut self.audio {
             audio.push(samples, rate);
         }
     }
 
     fn set_sound(&mut self, volume: f32, queue_s: f64) {
+        self.volume = volume;
         // The queue is the stream's from its start; another length takes another stream.
-        if self.audio.as_ref().is_some_and(|a| a.queue_s() != queue_s) {
-            self.audio = None;
-            self.audio = AudioOut::open(queue_s);
-        }
-        if let Some(audio) = &mut self.audio {
+        if self.queue_s != queue_s {
+            self.queue_s = queue_s;
+            self.open_audio();
+        } else if let Some(audio) = &mut self.audio {
             audio.set_volume(volume);
         }
     }
@@ -192,6 +214,10 @@ fn serve(mut host: Host<SocketOut>) {
         }
         wait_for_frame(&mut host, deadline);
     }
+    // A window that closes sends its last commands, the automatic save among them, and then ends stdin.
+    if host.open && host.out.alive {
+        drain_socket(&mut host);
+    }
     host.flush_card(true);
     host.out.say_the_last();
 }
@@ -217,11 +243,17 @@ pub fn wait_until(deadline: Instant) {
 
 /// Set when stdin ends: the desktop closes it to stop us (its window closed), and we save the card before exiting.
 static WINDOW_GONE: AtomicBool = AtomicBool::new(false);
+/// A window has connected: there may be a card to save.
+static WINDOW_HERE: AtomicBool = AtomicBool::new(false);
 
-/// Watches stdin until it ends. Its bytes mean nothing; only the end does.
+/// Watches stdin until it ends. Its bytes mean nothing; only the end does. Before a window connects it ends this
+/// process itself, which is waiting for one that won't come.
 fn watch_stdin() {
     std::thread::spawn(|| {
         let _ = std::io::copy(&mut std::io::stdin().lock(), &mut std::io::sink());
+        if !WINDOW_HERE.load(Ordering::Relaxed) {
+            std::process::exit(0);
+        }
         WINDOW_GONE.store(true, Ordering::Relaxed);
     });
 }
@@ -239,6 +271,7 @@ pub fn run(console: &'static Console, token: &str) -> Result<(), String> {
     stream.set_nodelay(true).map_err(|e| e.to_string())?;
     let socket = tungstenite::accept_hdr(stream, check_token(token)).map_err(|e| format!("handshake: {e}"))?;
     socket.get_ref().set_nonblocking(true).map_err(|e| e.to_string())?;
+    WINDOW_HERE.store(true, Ordering::Relaxed);
 
     let work_dir = std::env::temp_dir().join(format!("rewind-host-{}", std::process::id()));
     let out = SocketOut::new(socket, AudioOut::open(DEFAULT_QUEUE_S));

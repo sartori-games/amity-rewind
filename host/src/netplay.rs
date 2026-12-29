@@ -390,6 +390,7 @@ impl Netplay {
             // Only fails for a handle that isn't local, and `local` is exactly the local handles.
             self.session.add_local_input(usize::from(*seat), pad).expect("local seat");
         }
+        let frame_before = self.session.current_frame();
         let requests = match self.session.advance_frame() {
             Ok(requests) => requests,
             Err(GgrsError::PredictionThreshold) | Err(GgrsError::NotSynchronized) => return Err(Stall::WaitingForPeers),
@@ -400,7 +401,9 @@ impl Netplay {
             return Err(Stall::WaitingForPeers);
         }
         let advances = requests.iter().filter(|r| matches!(r, GgrsRequest::AdvanceFrame { .. })).count();
-        self.rollback_frames_last = advances.saturating_sub(1);
+        // As far ahead of its peers as it may guess, a rollback session only corrects the frames already played.
+        let moved = self.session.current_frame() != frame_before;
+        self.rollback_frames_last = advances - usize::from(moved);
         let mut advanced = 0;
         for request in requests {
             match request {
@@ -421,7 +424,7 @@ impl Netplay {
                     self.pads.clear();
                     self.pads.extend(inputs.iter().map(|(pad, _)| *pad));
                     core.set_pads(&self.pads);
-                    core.run_frame(advanced == advances);
+                    core.run_frame(moved && advanced == advances);
                     if self.netcode == Netcode::Lockstep {
                         self.frame += 1;
                         self.check_ram(core);
@@ -432,7 +435,7 @@ impl Netplay {
         // GGRS queues the pads this frame added and sends them on its next poll: poll now, so they
         // leave this tick rather than the next, a frame earlier for every peer waiting on them.
         self.session.poll_remote_clients();
-        Ok(())
+        if moved { Ok(()) } else { Err(Stall::WaitingForPeers) }
     }
 }
 

@@ -3,7 +3,7 @@
 //! (`web.rs`). Both feed `Host` the window's messages, call `tick` once per frame of real time, and
 //! deliver what it puts in its `Outbox`. Pacing belongs to them: `frame_time` says how long a frame is.
 
-use std::io::Read;
+use std::io::{Read, Write};
 use std::panic::AssertUnwindSafe;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -94,8 +94,8 @@ struct Session {
     ahead: RunAhead,
     /// The recent past, on consoles that keep one.
     history: Option<History>,
-    /// Running backwards through `history`, silent.
-    rewinding: bool,
+    /// Running backwards through `history`, silent: the memory card as it was when that began.
+    rewinding: Option<Vec<u8>>,
     /// The console as it was before the last slot loaded over it.
     before_load: Option<Vec<u8>>,
 }
@@ -133,10 +133,17 @@ struct Stats {
     rollback_max: usize,
 }
 
-/// Writes through a temporary file, so a crash never leaves a half-written memory card.
+/// What a memory card of the wrong size is kept as, beside the new one.
+const DAMAGED_CARD_EXTENSION: &str = "damaged";
+
+/// Writes through a temporary file, on the disk before it takes the old one's name: neither a crash nor a power cut
+/// leaves a half-written memory card.
 fn write_atomically(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     let temp = path.with_extension("tmp");
-    std::fs::write(&temp, bytes)?;
+    let mut file = std::fs::File::create(&temp)?;
+    file.write_all(bytes)?;
+    file.sync_all()?;
+    drop(file);
     std::fs::rename(temp, path)
 }
 
@@ -235,7 +242,10 @@ impl<O: Outbox> Host<O> {
                 self.play(Roster { match_id, players, local, machines, input_delay, fps: 0, netcode }, online, from_state, kind)
             }
             Command::Snapshot => self.snapshot(),
-            Command::Pause => self.with_session(|s| s.paused = true),
+            Command::Pause => {
+                self.with_session(|s| s.paused = true);
+                self.tell_motors();
+            }
             Command::Resume => self.with_session(|s| s.paused = false),
             Command::Reset => {
                 let done = self.offline(|_, s| {
@@ -273,7 +283,7 @@ impl<O: Outbox> Host<O> {
                     if on && s.history.is_none() {
                         return Err("this console can't rewind".into());
                     }
-                    s.rewinding = on;
+                    s.rewinding = on.then(|| s.machine.core.save_ram().to_vec());
                     Ok(())
                 });
                 if let Err(e) = done {
@@ -310,12 +320,18 @@ impl<O: Outbox> Host<O> {
                 self.answer(Some(id), done);
             }
             Command::Cheats { id, codes } => self.set_cheats(id, &codes),
-            Command::Stop => {
-                self.flush_card(true);
-                self.send_event(&Event::Stopped);
-                self.open = false;
+            Command::Redraw => {
+                self.last_picture = SentPicture::default();
+                self.deliver_picture();
             }
+            Command::Stop => self.stop(),
         }
+    }
+
+    fn stop(&mut self) {
+        self.flush_card(true);
+        self.send_event(&Event::Stopped);
+        self.open = false;
     }
 
     fn with_session(&mut self, f: impl FnOnce(&mut Session)) {
@@ -434,14 +450,20 @@ impl<O: Outbox> Host<O> {
             let ram = machine.core.save_ram();
             match std::fs::read(path) {
                 Ok(saved) if saved.len() == ram.len() => ram.copy_from_slice(&saved),
-                // A card of another size isn't this console's: leave it alone and start blank.
-                Ok(_) => {}
+                // What helpers up to 0.4.0 left for a PS1 game.
+                Ok(saved) if saved.is_empty() => {}
+                // A cut-short card may still be mended, and this file is about to be written over: it moves aside.
+                Ok(_) => {
+                    if let Err(e) = std::fs::rename(path, path.with_extension(DAMAGED_CARD_EXTENSION)) {
+                        return self.error(None, format!("setting a damaged memory card aside: {e}"));
+                    }
+                }
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
                 Err(e) => return self.error(None, format!("reading the memory card: {e}")),
             }
             card_written = ram.to_vec();
         }
-        let fps = machine.core.fps;
+        let fps = machine.core.fps();
         let booted = Event::Booted { bios: &machine.bios_label, fps, rewind: self.console.rewind.is_some(), gpu: machine.gpu.as_deref() };
         self.send_event(&booted);
         self.session = Some(Session {
@@ -457,7 +479,7 @@ impl<O: Outbox> Host<O> {
             speed: Speed::NORMAL,
             ahead: RunAhead::by(settings::run_ahead(self.console, kind, settings)),
             history: None,
-            rewinding: false,
+            rewinding: None,
             before_load: None,
         });
     }
@@ -485,7 +507,7 @@ impl<O: Outbox> Host<O> {
         if online {
             // Every peer runs the same machine, and a code only its owner has would part them.
             session.machine.core.set_cheats(&[]);
-            roster.fps = session.machine.core.fps.round() as usize;
+            roster.fps = session.machine.core.fps().round() as usize;
             match Netplay::start(&roster) {
                 Ok(net) => session.mode = Some(Mode::Online(net)),
                 Err(e) => return self.error(None, format!("starting netplay: {e}")),
@@ -494,7 +516,7 @@ impl<O: Outbox> Host<O> {
             session.mode = Some(Mode::Offline);
         }
         session.speed = Speed::NORMAL;
-        session.rewinding = false;
+        session.rewinding = None;
         session.before_load = None;
         // Only an offline console rewinds; its history starts with each play, so a match's past never carries over.
         session.history = match (&self.console.rewind, online) {
@@ -587,13 +609,19 @@ impl<O: Outbox> Host<O> {
             self.tell_motors();
             self.present();
         }
+        if self.session.as_ref().is_some_and(|s| s.machine.core.lost_gpu()) {
+            // The game would go on unseen: better to say so, with its card saved.
+            self.error(None, "the GPU stopped answering");
+            self.stop();
+        }
         ran
     }
 
-    /// Tells the window of each of its pads whose motors the last frame changed. Time running backwards shakes nothing.
+    /// Tells the window of each of its pads whose motors the last frame changed. Nothing shakes while the game
+    /// stands still or runs backwards.
     fn tell_motors(&mut self) {
         let Some(session) = &mut self.session else { return };
-        let ports = if session.rewinding { [Motors::default(); MAX_PORTS] } else { session.machine.core.motors() };
+        let ports = if session.paused || session.rewinding.is_some() { [Motors::default(); MAX_PORTS] } else { session.machine.core.motors() };
         let mut changed = Vec::new();
         for (pad, heard) in session.motors.iter_mut().enumerate() {
             let port = match &session.mode {
@@ -613,9 +641,9 @@ impl<O: Outbox> Host<O> {
     fn present(&mut self) {
         let Some(session) = &mut self.session else { return };
         let core = &mut session.machine.core;
-        let rate = core.sample_rate / session.speed.pace;
+        let rate = core.sample_rate() / session.speed.pace;
         core.take_audio(&mut self.audio_buf);
-        if !self.audio_buf.is_empty() && !session.rewinding {
+        if !self.audio_buf.is_empty() && session.rewinding.is_none() {
             self.out.sound(&self.audio_buf, rate);
         }
         self.deliver_picture();
@@ -686,7 +714,7 @@ impl<O: Outbox> Host<O> {
             Some(Mode::Offline) => session.speed.pace,
             Some(Mode::Online(net)) => net.pace(),
         };
-        (!session.paused).then(|| Duration::from_secs_f64(pace / session.machine.core.fps))
+        (!session.paused).then(|| Duration::from_secs_f64(pace / session.machine.core.fps()))
     }
 
 }
@@ -695,18 +723,20 @@ impl<O: Outbox> Host<O> {
 /// frame's time was spent, even holding still at the start of the history.
 fn play_offline(session: &mut Session, pads: &[Pad]) -> bool {
     let core = &mut session.machine.core;
-    if session.rewinding {
+    if let Some(card) = &session.rewinding {
         let Some(state) = session.history.as_mut().and_then(History::step_back) else { return true };
         // The history holds states this core saved a moment ago; one it refuses leaves the console where it was.
         if core.load_state(state).is_ok() {
             // Draws the moment it went back to.
             core.run_frame(true);
+            // The card stays as the player left it, whatever that frame wrote on it the first time.
+            core.save_ram().copy_from_slice(card);
         }
         return true;
     }
     core.set_pads(pads);
     let frames = session.speed.frames;
-    let frame_time = Duration::from_secs_f64(1.0 / core.fps);
+    let frame_time = Duration::from_secs_f64(1.0 / core.fps());
     for frame in 1..=frames {
         let started = Instant::now();
         // Fast forward shows one frame in several: there is no answer to bring forward.

@@ -84,6 +84,8 @@ pub enum Command {
     /// Offline only: the cheat codes to run from here on, all of them, each as the player typed it (cheats.rs); going
     /// online ends them. Answered by `cheats`.
     Cheats { id: u32, codes: Vec<String> },
+    /// The window no longer has the last picture: it goes out again, though nothing in it changed.
+    Redraw,
     Stop,
 }
 

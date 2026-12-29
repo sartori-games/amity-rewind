@@ -104,7 +104,7 @@ pub fn run(run: Run<'_>) -> Result<(), String> {
     let core = &mut machine.core;
     let saved = std::fs::read(run.from).map_err(|e| format!("reading {}: {e}", run.from.display()))?;
     core.load_state(&saved).map_err(|e| e.to_string())?;
-    let frame_time = Duration::from_secs_f64(1.0 / core.fps);
+    let frame_time = Duration::from_secs_f64(1.0 / core.fps());
     let mut times = Vec::with_capacity(run.frames);
     let mut captures = Vec::new();
     let mut audio = Vec::new();

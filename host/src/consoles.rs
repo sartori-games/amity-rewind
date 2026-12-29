@@ -162,6 +162,9 @@ const PS1_OPTIONS: &[(&str, &str)] = &[
     ("pcsx_rearmed_psxclock", "auto"),
     ("pcsx_rearmed_region", "auto"),
     ("pcsx_rearmed_vibration", "enabled"),
+    // Unanswered, the core plugs no card in at all.
+    ("pcsx_rearmed_memcard1", "libretro"),
+    ("pcsx_rearmed_memcard2", "none"),
     ("pcsx_rearmed_fractional_framerate", "auto"),
     ("pcsx_rearmed_show_overscan", "disabled"),
 ];
