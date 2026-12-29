@@ -119,6 +119,11 @@ impl<E: Emit> Block<'_, E> {
                     self.e.store_word(fpu, FLAGS, flags);
                 }
             }
+            Op::IntToFloat { to, from } => self.convert(to, from, |e, word| e.int_to_float(word)),
+            Op::FloatToInt { to, from } => self.convert(to, from, |e, word| {
+                let word = e.operand(word);
+                e.float_to_int(word)
+            }),
             Op::FromFloat { to, from } => {
                 let fpu = self.e.pointer(FPU);
                 let value = self.e.load_word(fpu, from);
@@ -132,6 +137,16 @@ impl<E: Emit> Block<'_, E> {
             _ => return false,
         }
         true
+    }
+
+    /// Between words of `FpuRegs`.
+    fn convert(&mut self, to: usize, from: usize, of: impl FnOnce(&mut E, E::Vec) -> E::Vec) {
+        let fpu = self.e.pointer(FPU);
+        let word = self.e.load_word(fpu, from);
+        let word = self.e.splat(word);
+        let value = of(self.e, word);
+        let value = self.e.lane(value, 0);
+        self.e.store_word(fpu, to, value);
     }
 
     /// ADD, ADDI and SUB: the sum, or the interpreter's exception when it overflows.

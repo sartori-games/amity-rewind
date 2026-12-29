@@ -3,7 +3,7 @@
 use std::mem::offset_of;
 
 use crate::vu::abi::{self, VuRegs};
-use crate::jit::emit::{Emit, IntOp, VecOp};
+use crate::jit::emit::{Emit, IntOp, LaneOp, Lanes};
 use crate::vu::pipes::{Carry, STATUS_KEPT};
 use crate::vu::plan::Step;
 use crate::vu::{CARRY, UNIT};
@@ -202,7 +202,7 @@ impl<E: Emit> Block<'_, E> {
     /// 1 when any of the lanes, doubled, is zero.
     pub(super) fn any_zero(&mut self, doubled: E::Vec) -> E::Int {
         let zero = self.e.vec([0; 4]);
-        let zeros = self.e.vec_op(VecOp::Equal, doubled, zero);
+        let zeros = self.e.lane_op(LaneOp::Equal, Lanes::Words, doubled, zero);
         self.any_sign(zeros)
     }
 
@@ -216,9 +216,9 @@ impl<E: Emit> Block<'_, E> {
     pub(super) fn mac(&mut self) -> E::Int {
         let flag = self.flag(self.landed);
         let backwards = self.e.lanes(flag, [3, 2, 1, 0]);
-        let doubled = self.e.vec_op(VecOp::Add, backwards, backwards);
+        let doubled = self.e.lane_op(LaneOp::Add, Lanes::Words, backwards, backwards);
         let zero = self.e.vec([0; 4]);
-        let zeros = self.e.vec_op(VecOp::Equal, doubled, zero);
+        let zeros = self.e.lane_op(LaneOp::Equal, Lanes::Words, doubled, zero);
         let zeros = self.e.sign_bits(zeros);
         let signs = self.e.sign_bits(backwards);
         let signs = self.shl(signs, 4);
@@ -229,7 +229,7 @@ impl<E: Emit> Block<'_, E> {
     pub(super) fn status(&mut self) -> E::Int {
         let flag = self.flag(self.landed);
         let (signs, least) = self.sticky();
-        let doubled = self.e.vec_op(VecOp::Add, flag, flag);
+        let doubled = self.e.lane_op(LaneOp::Add, Lanes::Words, flag, flag);
         let bits = [(self.any_zero(doubled), 0), (self.any_sign(flag), 1), (self.any_zero(least), 6), (self.any_sign(signs), 7)];
         let unit = self.e.pointer(UNIT);
         let kept = self.e.load_word(unit, vi_at(abi::VI_STATUS));

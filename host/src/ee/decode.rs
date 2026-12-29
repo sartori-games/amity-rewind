@@ -3,8 +3,10 @@
 
 use std::mem::offset_of;
 
-use super::abi::{EeRegs, FpuRegs};
+use super::abi::{CP0_CONFIG, CP0_ENTRY_HI, EeRegs, FpuRegs};
+use super::quad::{QuadOp, quad};
 use crate::jit::emit::{IntOp, LongOp, LongTest};
+use crate::vu::abi;
 
 /// An instruction's fields.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -60,6 +62,13 @@ pub enum Compare {
 }
 
 #[derive(Clone, Copy, Debug)]
+pub enum VuReg {
+    Vector(usize),
+    /// Its number among `VuRegs::vi`.
+    Word(usize),
+}
+
+#[derive(Clone, Copy, Debug)]
 pub enum Op {
     Nothing,
     /// On the low words, the result sign-extended. One that `traps` raises an exception where it overflows.
@@ -77,6 +86,8 @@ pub enum Op {
     /// To a register from 64 bits elsewhere in `EeRegs`, and the other way.
     MoveFrom { to: usize, at: usize },
     MoveTo { at: usize, from: usize },
+    /// All 128 bits.
+    Quad(QuadOp),
     Load { bytes: u32, signed: bool },
     Store { bytes: u32 },
     LoadQuad,
@@ -86,6 +97,9 @@ pub enum Op {
     /// VU0's vectors.
     LoadVector,
     StoreVector,
+    /// Between a register and VU0's: QMFC2 and QMTC2 with a vector, CFC2 and CTC2 with an integer or control register.
+    FromVu(VuReg),
+    ToVu(VuReg),
     /// A load or store the core does, checked first.
     Access,
     /// Words of `FpuRegs`: `to` the bits of `from` that `keep` has, `flip` of them inverted.
@@ -93,6 +107,9 @@ pub enum Op {
     /// Where in `FpuRegs` they are.
     Float { op: FloatOp, to: usize, a: usize, b: usize },
     CompareFloats { compare: Compare, a: usize, b: usize },
+    /// From an integer and to one, cut and at its ends.
+    IntToFloat { to: usize, from: usize },
+    FloatToInt { to: usize, from: usize },
     FromFloat { to: usize, from: usize },
     ToFloat { to: usize, from: usize },
     /// The core's function, which raises no exception and leaves pc alone. One that `moves_clock` may let VU0 catch up,
@@ -101,6 +118,8 @@ pub enum Op {
     Branch { condition: Condition, likely: bool, links: bool },
     Jump { links: bool },
     JumpToReg { link: usize },
+    /// The core's function, which says in pc where the program goes on.
+    Leaves,
     /// The interpreter's.
     Stepped,
 }
@@ -132,8 +151,7 @@ pub fn decode(word: u32) -> Op {
         0x0f => Op::Long { op: LongOp::Or, to: w.rt(), a: 0, b: Operand::Const((word << 16) as i32 as i64 as u64) },
         0x10 => system(w),
         0x11 => float(w),
-        0x12 if w.rs() == 8 => Op::Stepped,
-        0x12 => Op::Called { moves_clock: true },
+        0x12 => vector_unit(w),
         0x14 => branch(Condition::Equal, true),
         0x15 => branch(Condition::NotEqual, true),
         0x16 => branch(Condition::LessOrEqual, true),
@@ -153,13 +171,15 @@ pub fn decode(word: u32) -> Op {
         0x29 => Op::Store { bytes: 2 },
         0x2b => Op::Store { bytes: 4 },
         0x31 => Op::LoadFloat,
+        // CACHE, all of whose effects are the core's, in COP0's TagLo at most.
+        0x2f => Op::Called { moves_clock: false },
         0x33 => Op::Nothing,
         0x36 => Op::LoadVector,
         0x37 => Op::Load { bytes: 8, signed: false },
         0x39 => Op::StoreFloat,
         0x3e => Op::StoreVector,
         0x3f => Op::Store { bytes: 8 },
-        // DADDI, which traps and nothing uses; CACHE; what doesn't exist.
+        // DADDI, which traps and nothing uses; what doesn't exist.
         _ => Op::Stepped,
     }
 }
@@ -185,6 +205,8 @@ fn special(w: Word) -> Op {
         0x09 => Op::JumpToReg { link: to },
         0x0a => Op::MoveIf { to, from: a, when: b, zero: true },
         0x0b => Op::MoveIf { to, from: a, when: b, zero: false },
+        // SYSCALL.
+        0x0c => Op::Leaves,
         0x0f => Op::Nothing,
         0x10 => Op::MoveFrom { to, at: low(hi) },
         0x11 => Op::MoveTo { at: low(hi), from: a },
@@ -215,7 +237,7 @@ fn special(w: Word) -> Op {
         0x3c => long_by(LongOp::Shl, amount_and_32),
         0x3e => long_by(LongOp::Shr, amount_and_32),
         0x3f => long_by(LongOp::Sar, amount_and_32),
-        // SYSCALL, BREAK, the traps, DADD and DSUB, which trap and nothing uses.
+        // BREAK, the traps, DADD and DSUB, which trap and nothing uses.
         _ => Op::Stepped,
     }
 }
@@ -239,8 +261,12 @@ fn register_immediate(w: Word) -> Op {
 
 fn system(w: Word) -> Op {
     match (w.rs(), w.funct()) {
-        // MFC0, EI, DI.
-        (0x00, _) | (0x10, 0x38 | 0x39) => Op::Called { moves_clock: false },
+        // MTC0 to what changes how memory looks, or the clock.
+        (0x04, _) if matches!(w.rd(), CP0_ENTRY_HI | CP0_CONFIG) => Op::Stepped,
+        // MFC0, MTC0, EI, DI.
+        (0x00 | 0x04, _) | (0x10, 0x38 | 0x39) => Op::Called { moves_clock: false },
+        // ERET.
+        (0x10, 0x18) => Op::Leaves,
         _ => Op::Stepped,
     }
 }
@@ -278,9 +304,26 @@ fn float(w: Word) -> Op {
         (0x10, 0x05) => Op::FloatBits { to, from, keep: !sign, flip: 0, clears_flags: true },
         (0x10, 0x06) => Op::FloatBits { to, from, keep: !0, flip: 0, clears_flags: false },
         (0x10, 0x07) => Op::FloatBits { to, from, keep: !0, flip: sign, clears_flags: true },
+        (0x10, 0x24) => Op::FloatToInt { to, from },
+        (0x14, 0x20) => Op::IntToFloat { to, from },
         // CFC1, CTC1 and the rest of the arithmetic.
         (0x02 | 0x06 | 0x10 | 0x14, _) => Op::Called { moves_clock: false },
         _ => Op::Stepped,
+    }
+}
+
+/// Those of VU0's registers that are more than a word, or not to be written: R, those the hardware sets, and those that
+/// reset or start a unit.
+fn vector_unit(w: Word) -> Op {
+    const RANDOM: usize = 20;
+    match (w.rs(), w.rd()) {
+        (0x01, reg) => Op::FromVu(VuReg::Vector(reg)),
+        (0x02, reg) if reg != RANDOM => Op::FromVu(VuReg::Word(reg)),
+        (0x05, reg) => Op::ToVu(VuReg::Vector(reg)),
+        (0x06, reg) if reg < abi::VI_MAC || matches!(reg, abi::VI_I | abi::VI_Q) => Op::ToVu(VuReg::Word(reg)),
+        // BC2.
+        (0x08, _) => Op::Stepped,
+        _ => Op::Called { moves_clock: true },
     }
 }
 
@@ -294,6 +337,6 @@ fn multimedia(w: Word) -> Op {
         0x13 => Op::MoveTo { at: high(lo), from: a },
         0x18 => Op::Multiply { to, a, b, signed: true, second: true },
         0x19 => Op::Multiply { to, a, b, signed: false, second: true },
-        _ => Op::Called { moves_clock: false },
+        _ => quad(w).map_or(Op::Called { moves_clock: false }, Op::Quad),
     }
 }

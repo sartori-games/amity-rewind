@@ -1,7 +1,7 @@
 //! The upper half of a pair: vector arithmetic and its flags.
 
 use crate::vu::decode::{Against, Fields, Sum, Upper};
-use crate::jit::emit::{Emit, FloatOp, IntOp, VecOp};
+use crate::jit::emit::{Emit, FloatOp, IntOp, LaneOp, Lanes, VecOp};
 use crate::vu::pipes::NO_FLAG_LANE;
 
 use super::{Block, Pending, Written, XYZW};
@@ -33,8 +33,8 @@ impl<E: Emit> Block<'_, E> {
                 self.raise(flag);
                 Some(Pending { to: Some(if to_acc { Written::Acc } else { Written::Vf(f.fd()) }), value, lanes: XYZ, is_operand: true })
             }
-            Upper::Larger(against) => self.ordered(against, f, VecOp::Max, VecOp::Min),
-            Upper::Smaller(against) => self.ordered(against, f, VecOp::Min, VecOp::Max),
+            Upper::Larger(against) => self.ordered(against, f, LaneOp::Max, LaneOp::Min),
+            Upper::Smaller(against) => self.ordered(against, f, LaneOp::Min, LaneOp::Max),
             Upper::Abs => {
                 let fs = self.vf(f.fs());
                 let magnitude = self.e.vec([!SIGN; 4]);
@@ -104,7 +104,7 @@ impl<E: Emit> Block<'_, E> {
     }
 
     /// Floats order as the integers their words are, two negative ones the other way round.
-    pub(super) fn ordered(&mut self, against: Against, f: Fields, op: VecOp, of_negatives: VecOp) -> Option<Pending<E>> {
+    pub(super) fn ordered(&mut self, against: Against, f: Fields, op: LaneOp, of_negatives: LaneOp) -> Option<Pending<E>> {
         let a = self.vf(f.fs());
         let b = match against {
             Against::Ft => self.vf(f.ft()),
@@ -117,7 +117,7 @@ impl<E: Emit> Block<'_, E> {
         };
         let both = self.e.vec_op(VecOp::And, a, b);
         let negative = self.e.signs(both);
-        let (value, negatives) = (self.e.vec_op(op, a, b), self.e.vec_op(of_negatives, a, b));
+        let (value, negatives) = (self.e.lane_op(op, Lanes::Words, a, b), self.e.lane_op(of_negatives, Lanes::Words, a, b));
         let value = self.e.pick(negative, negatives, value);
         Some(Pending { to: Some(Written::Vf(f.fd())), value, lanes: f.lanes(), is_operand: false })
     }
@@ -129,12 +129,12 @@ impl<E: Emit> Block<'_, E> {
         let magnitude = self.e.vec([!SIGN; 4]);
         let w = self.e.vec_op(VecOp::And, w, magnitude);
         let largest_denormal = self.e.vec([0x007f_ffff; 4]);
-        let bound = self.e.vec_op(VecOp::Max, w, largest_denormal);
+        let bound = self.e.lane_op(LaneOp::Max, Lanes::Words, w, largest_denormal);
         let fs = self.vf(f.fs());
-        let above = self.e.vec_op(VecOp::Greater, fs, bound);
+        let above = self.e.lane_op(LaneOp::Greater, Lanes::Words, fs, bound);
         let sign = self.e.vec([SIGN; 4]);
         let opposite = self.e.vec_op(VecOp::Xor, fs, sign);
-        let below = self.e.vec_op(VecOp::Greater, opposite, bound);
+        let below = self.e.lane_op(LaneOp::Greater, Lanes::Words, opposite, bound);
         // Bits +x, -x, +y, -y, +z, -z: each lane's own two, gathered by adding the lanes up.
         let above_bits = self.e.vec([0x01, 0x04, 0x10, 0]);
         let below_bits = self.e.vec([0x02, 0x08, 0x20, 0]);

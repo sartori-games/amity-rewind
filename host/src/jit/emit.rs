@@ -1,19 +1,50 @@
 //! The machine code is written for: 32 and 64-bit integers and 128-bit vectors of four 32-bit lanes, in as many values
 //! as wanted. A back end turns it into the computer's own code (native.rs) or the browser's (wasm.rs).
 
-/// Lane by lane; comparisons set all of a lane's bits or none.
 #[derive(Clone, Copy, Debug)]
 pub enum VecOp {
     And,
     Or,
     Xor,
+}
+
+/// What a vector is taken for.
+#[derive(Clone, Copy, Debug)]
+pub enum Lanes {
+    Bytes,
+    Halves,
+    Words,
+}
+
+/// Lane by lane; comparisons set all of a lane's bits or none.
+#[derive(Clone, Copy, Debug)]
+pub enum LaneOp {
     Add,
+    Sub,
     Equal,
-    /// Signed.
+    /// Signed, as the next two.
     Greater,
     Min,
     Max,
     MinUnsigned,
+}
+
+/// Sums that stop at the end of what a lane holds.
+#[derive(Clone, Copy, Debug)]
+pub enum ClampedOp {
+    Add,
+    Sub,
+    AddUnsigned,
+    SubUnsigned,
+}
+
+/// By less than a lane's bits.
+#[derive(Clone, Copy, Debug)]
+pub enum ShiftOp {
+    Left,
+    Right,
+    /// Copies of the sign come in.
+    RightSigned,
 }
 
 /// Lane by lane, as the core's VUvec.h defines them: toward zero, denormals as zero, no infinity.
@@ -173,6 +204,13 @@ pub trait Emit {
     /// `a`'s bits where `mask`'s are set, `b`'s elsewhere.
     fn pick(&mut self, mask: Self::Vec, a: Self::Vec, b: Self::Vec) -> Self::Vec;
     fn vec_op(&mut self, op: VecOp, a: Self::Vec, b: Self::Vec) -> Self::Vec;
+    fn lane_op(&mut self, op: LaneOp, lanes: Lanes, a: Self::Vec, b: Self::Vec) -> Self::Vec;
+    /// On halves, or on bytes when `bytes`.
+    fn clamped(&mut self, op: ClampedOp, bytes: bool, a: Self::Vec, b: Self::Vec) -> Self::Vec;
+    /// On words, or on halves when `halves`.
+    fn shifted(&mut self, op: ShiftOp, halves: bool, a: Self::Vec, by: u32) -> Self::Vec;
+    /// The bytes of `a`, 0 to 15, and of `b`, from 16, in this order.
+    fn bytes(&mut self, a: Self::Vec, b: Self::Vec, order: [u8; 16]) -> Self::Vec;
     /// All of a lane's bits set where its sign is.
     fn signs(&mut self, of: Self::Vec) -> Self::Vec;
     /// 1 when any bit is set.

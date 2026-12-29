@@ -8,7 +8,7 @@ use wasm_encoder::{
     BlockType, CodeSection, EntityType, ExportKind, ExportSection, FunctionSection, ImportSection, InstructionSink, MemArg, MemArgTarget, MemoryType, Module, RefType, TableType, TypeSection, ValType,
 };
 
-use super::emit::{Emit, FloatOp, IntOp, LongOp, LongTest, POINTERS, Pointer, Start, Target, VecOp};
+use super::emit::{ClampedOp, Emit, FloatOp, IntOp, LaneOp, Lanes, LongOp, LongTest, Pointer, POINTERS, ShiftOp, Start, Target, VecOp};
 use super::{Care, Slot};
 
 const SIGN: u32 = 0x8000_0000;
@@ -291,9 +291,7 @@ impl Writer {
     }
 
     fn shuffle(&mut self, a: Vector, b: Vector, words: [u8; 4]) -> Vector {
-        let bytes = std::array::from_fn(|i| words[i / 4] * 4 + (i % 4) as u8);
-        self.push(a).push(b).op().i8x16_shuffle(bytes);
-        self.keep(false)
+        self.bytes(a, b, std::array::from_fn(|i| words[i / 4] * 4 + (i % 4) as u8))
     }
 
     /// Denormals of the stack's value as zero, their sign kept.
@@ -669,13 +667,68 @@ impl Emit for Writer {
             VecOp::And => self.op().v128_and(),
             VecOp::Or => self.op().v128_or(),
             VecOp::Xor => self.op().v128_xor(),
-            VecOp::Add => self.op().i32x4_add(),
-            VecOp::Equal => self.op().i32x4_eq(),
-            VecOp::Greater => self.op().i32x4_gt_s(),
-            VecOp::Min => self.op().i32x4_min_s(),
-            VecOp::Max => self.op().i32x4_max_s(),
-            VecOp::MinUnsigned => self.op().i32x4_min_u(),
         };
+        self.keep(false)
+    }
+
+    fn lane_op(&mut self, op: LaneOp, lanes: Lanes, a: Vector, b: Vector) -> Vector {
+        self.push(a).push(b);
+        match (op, lanes) {
+            (LaneOp::Add, Lanes::Bytes) => self.op().i8x16_add(),
+            (LaneOp::Add, Lanes::Halves) => self.op().i16x8_add(),
+            (LaneOp::Add, Lanes::Words) => self.op().i32x4_add(),
+            (LaneOp::Sub, Lanes::Bytes) => self.op().i8x16_sub(),
+            (LaneOp::Sub, Lanes::Halves) => self.op().i16x8_sub(),
+            (LaneOp::Sub, Lanes::Words) => self.op().i32x4_sub(),
+            (LaneOp::Equal, Lanes::Bytes) => self.op().i8x16_eq(),
+            (LaneOp::Equal, Lanes::Halves) => self.op().i16x8_eq(),
+            (LaneOp::Equal, Lanes::Words) => self.op().i32x4_eq(),
+            (LaneOp::Greater, Lanes::Bytes) => self.op().i8x16_gt_s(),
+            (LaneOp::Greater, Lanes::Halves) => self.op().i16x8_gt_s(),
+            (LaneOp::Greater, Lanes::Words) => self.op().i32x4_gt_s(),
+            (LaneOp::Min, Lanes::Bytes) => self.op().i8x16_min_s(),
+            (LaneOp::Min, Lanes::Halves) => self.op().i16x8_min_s(),
+            (LaneOp::Min, Lanes::Words) => self.op().i32x4_min_s(),
+            (LaneOp::Max, Lanes::Bytes) => self.op().i8x16_max_s(),
+            (LaneOp::Max, Lanes::Halves) => self.op().i16x8_max_s(),
+            (LaneOp::Max, Lanes::Words) => self.op().i32x4_max_s(),
+            (LaneOp::MinUnsigned, Lanes::Bytes) => self.op().i8x16_min_u(),
+            (LaneOp::MinUnsigned, Lanes::Halves) => self.op().i16x8_min_u(),
+            (LaneOp::MinUnsigned, Lanes::Words) => self.op().i32x4_min_u(),
+        };
+        self.keep(false)
+    }
+
+    fn clamped(&mut self, op: ClampedOp, bytes: bool, a: Vector, b: Vector) -> Vector {
+        self.push(a).push(b);
+        match (op, bytes) {
+            (ClampedOp::Add, true) => self.op().i8x16_add_sat_s(),
+            (ClampedOp::Add, false) => self.op().i16x8_add_sat_s(),
+            (ClampedOp::Sub, true) => self.op().i8x16_sub_sat_s(),
+            (ClampedOp::Sub, false) => self.op().i16x8_sub_sat_s(),
+            (ClampedOp::AddUnsigned, true) => self.op().i8x16_add_sat_u(),
+            (ClampedOp::AddUnsigned, false) => self.op().i16x8_add_sat_u(),
+            (ClampedOp::SubUnsigned, true) => self.op().i8x16_sub_sat_u(),
+            (ClampedOp::SubUnsigned, false) => self.op().i16x8_sub_sat_u(),
+        };
+        self.keep(false)
+    }
+
+    fn shifted(&mut self, op: ShiftOp, halves: bool, a: Vector, by: u32) -> Vector {
+        self.push(a).op().i32_const(by as i32);
+        match (op, halves) {
+            (ShiftOp::Left, true) => self.op().i16x8_shl(),
+            (ShiftOp::Left, false) => self.op().i32x4_shl(),
+            (ShiftOp::Right, true) => self.op().i16x8_shr_u(),
+            (ShiftOp::Right, false) => self.op().i32x4_shr_u(),
+            (ShiftOp::RightSigned, true) => self.op().i16x8_shr_s(),
+            (ShiftOp::RightSigned, false) => self.op().i32x4_shr_s(),
+        };
+        self.keep(false)
+    }
+
+    fn bytes(&mut self, a: Vector, b: Vector, order: [u8; 16]) -> Vector {
+        self.push(a).push(b).op().i8x16_shuffle(order);
         self.keep(false)
     }
 

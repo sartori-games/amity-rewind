@@ -8,8 +8,8 @@ use std::ptr::NonNull;
 use cranelift_codegen::Context;
 use cranelift_codegen::ir::condcodes::IntCC;
 use cranelift_codegen::ir::immediates::V128Imm;
-use cranelift_codegen::ir::types::{F32, F32X4, F64, I16, I32, I32X4, I64, I8, I8X16};
-use cranelift_codegen::ir::{AbiParam, Block, ConstantData, Endianness, InstBuilder, JumpTableData, MemFlagsData, SigRef, Signature, Value};
+use cranelift_codegen::ir::types::{F32, F32X4, F64, I16, I16X8, I32, I32X4, I64, I8, I8X16};
+use cranelift_codegen::ir::{AbiParam, Block, ConstantData, Endianness, InstBuilder, JumpTableData, MemFlagsData, SigRef, Signature, Type, Value};
 use cranelift_codegen::isa::CallConv;
 use cranelift_codegen::settings::{self, Configurable};
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext};
@@ -17,7 +17,7 @@ use cranelift_jit::{JITBuilder, JITModule};
 use cranelift_module::{Module, default_libcall_names};
 
 use super::arena::Arena;
-use super::emit::{Emit, FloatOp, IntOp, LongOp, LongTest, POINTERS, Pointer, Start, Target, VecOp};
+use super::emit::{ClampedOp, Emit, FloatOp, IntOp, LaneOp, Lanes, LongOp, LongTest, POINTERS, Pointer, ShiftOp, Start, Target, VecOp};
 use super::{Care, Slot};
 
 const SIGN: u32 = 0x8000_0000;
@@ -228,12 +228,12 @@ impl<'a> Writer<'a> {
     fn word_of(&mut self, v: Value) -> Value { self.b.ins().bitcast(I32X4, same_bits(), v) }
 
     fn shuffle(&mut self, a: Value, b: Value, words: [u8; 4]) -> Value {
-        let bytes: Vec<u8> = words.iter().flat_map(|w| (0..4).map(move |i| w * 4 + i)).collect();
-        let order = self.b.func.dfg.immediates.push(ConstantData::from(bytes.as_slice()));
-        let a = self.b.ins().bitcast(I8X16, same_bits(), a);
-        let b = self.b.ins().bitcast(I8X16, same_bits(), b);
-        let shuffled = self.b.ins().shuffle(a, b, order);
-        self.word_of(shuffled)
+        self.bytes(a, b, std::array::from_fn(|i| words[i / 4] * 4 + (i % 4) as u8))
+    }
+
+    /// Both as lanes of this type.
+    fn lanes_of(&mut self, a: Value, b: Value, lanes: Type) -> (Value, Value) {
+        (self.b.ins().bitcast(lanes, same_bits(), a), self.b.ins().bitcast(lanes, same_bits(), b))
     }
 
     fn compare(&mut self, code: IntCC, a: Value, b: Value) -> Value {
@@ -482,13 +482,54 @@ impl Emit for Writer<'_> {
             VecOp::And => self.b.ins().band(a, b),
             VecOp::Or => self.b.ins().bor(a, b),
             VecOp::Xor => self.b.ins().bxor(a, b),
-            VecOp::Add => self.b.ins().iadd(a, b),
-            VecOp::Equal => self.b.ins().icmp(IntCC::Equal, a, b),
-            VecOp::Greater => self.b.ins().icmp(IntCC::SignedGreaterThan, a, b),
-            VecOp::Min => self.b.ins().smin(a, b),
-            VecOp::Max => self.b.ins().smax(a, b),
-            VecOp::MinUnsigned => self.b.ins().umin(a, b),
         }
+    }
+
+    fn lane_op(&mut self, op: LaneOp, lanes: Lanes, a: Value, b: Value) -> Value {
+        let (a, b) = match lanes {
+            Lanes::Bytes => self.lanes_of(a, b, I8X16),
+            Lanes::Halves => self.lanes_of(a, b, I16X8),
+            Lanes::Words => (a, b),
+        };
+        let value = match op {
+            LaneOp::Add => self.b.ins().iadd(a, b),
+            LaneOp::Sub => self.b.ins().isub(a, b),
+            LaneOp::Equal => self.b.ins().icmp(IntCC::Equal, a, b),
+            LaneOp::Greater => self.b.ins().icmp(IntCC::SignedGreaterThan, a, b),
+            LaneOp::Min => self.b.ins().smin(a, b),
+            LaneOp::Max => self.b.ins().smax(a, b),
+            LaneOp::MinUnsigned => self.b.ins().umin(a, b),
+        };
+        if matches!(lanes, Lanes::Words) { value } else { self.word_of(value) }
+    }
+
+    fn clamped(&mut self, op: ClampedOp, bytes: bool, a: Value, b: Value) -> Value {
+        let (a, b) = self.lanes_of(a, b, if bytes { I8X16 } else { I16X8 });
+        let value = match op {
+            ClampedOp::Add => self.b.ins().sadd_sat(a, b),
+            ClampedOp::Sub => self.b.ins().ssub_sat(a, b),
+            ClampedOp::AddUnsigned => self.b.ins().uadd_sat(a, b),
+            ClampedOp::SubUnsigned => self.b.ins().usub_sat(a, b),
+        };
+        self.word_of(value)
+    }
+
+    fn shifted(&mut self, op: ShiftOp, halves: bool, a: Value, by: u32) -> Value {
+        let a = self.b.ins().bitcast(if halves { I16X8 } else { I32X4 }, same_bits(), a);
+        let by = self.b.ins().iconst(I32, i64::from(by));
+        let value = match op {
+            ShiftOp::Left => self.b.ins().ishl(a, by),
+            ShiftOp::Right => self.b.ins().ushr(a, by),
+            ShiftOp::RightSigned => self.b.ins().sshr(a, by),
+        };
+        self.word_of(value)
+    }
+
+    fn bytes(&mut self, a: Value, b: Value, order: [u8; 16]) -> Value {
+        let order = self.b.func.dfg.immediates.push(ConstantData::from(order.as_slice()));
+        let (a, b) = self.lanes_of(a, b, I8X16);
+        let shuffled = self.b.ins().shuffle(a, b, order);
+        self.word_of(shuffled)
     }
 
     fn signs(&mut self, of: Value) -> Value { self.b.ins().sshr_imm_u(of, 31) }

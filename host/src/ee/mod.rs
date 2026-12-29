@@ -8,7 +8,10 @@ mod abi;
 #[cfg(feature = "vu-check")]
 mod check;
 mod decode;
+#[cfg(feature = "vu-check")]
+mod fuzz;
 mod plan;
+mod quad;
 mod run;
 #[cfg(test)]
 mod tests;

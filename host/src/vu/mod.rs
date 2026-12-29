@@ -4,7 +4,7 @@
 //! and flags included, for the stretches of a program worth writing (pcsx2/VUcompiled.h). Whatever it doesn't write,
 //! the interpreter steps: computers with and without it, and with different ones, play one match.
 
-mod abi;
+pub mod abi;
 mod decode;
 #[cfg(feature = "vu-check")]
 mod check;

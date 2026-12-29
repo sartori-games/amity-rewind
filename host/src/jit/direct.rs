@@ -1,7 +1,7 @@
 //! `Emit` that carries the operations out as they come, one by one: what the back ends' code is tested against, on
 //! whatever processor the tests run on.
 
-use super::emit::{Emit, FloatOp, IntOp, LongOp, LongTest, POINTERS, Pointer, Target, VecOp};
+use super::emit::{ClampedOp, Emit, FloatOp, IntOp, LaneOp, Lanes, LongOp, LongTest, POINTERS, Pointer, ShiftOp, Target, VecOp};
 
 const SIGN: u32 = 0x8000_0000;
 const EXPONENT: u32 = 0x7f80_0000;
@@ -46,6 +46,13 @@ fn chop(value: f64) -> u32 {
         magnitude if magnitude & EXPONENT == 0 => sign,
         _ => bits,
     }
+}
+
+/// `op` on each pair of lanes of so many bits, sign-extended; its low bits are the result's.
+fn by_lanes(bits: u32, a: [u32; 4], b: [u32; 4], op: impl Fn(i64, i64) -> i64) -> [u32; 4] {
+    let lane = |word: u32, at: u32| i64::from((word << (32 - bits - at)) as i32 >> (32 - bits));
+    let kept = (1u64 << bits) - 1;
+    std::array::from_fn(|i| (0..32 / bits).map(|n| n * bits).fold(0, |word, at| word | ((op(lane(a[i], at), lane(b[i], at)) as u64 & kept) as u32) << at))
 }
 
 fn flushed(word: u32) -> f64 { f64::from(f32::from_bits(if word & EXPONENT == 0 { word & SIGN } else { word })) }
@@ -175,21 +182,53 @@ impl Emit for Direct {
     fn blend(&mut self, lanes: u8, a: [u32; 4], b: [u32; 4]) -> [u32; 4] { std::array::from_fn(|i| if lanes >> (3 - i) & 1 != 0 { a[i] } else { b[i] }) }
     fn pick(&mut self, mask: [u32; 4], a: [u32; 4], b: [u32; 4]) -> [u32; 4] { std::array::from_fn(|i| mask[i] & a[i] | !mask[i] & b[i]) }
     fn vec_op(&mut self, op: VecOp, a: [u32; 4], b: [u32; 4]) -> [u32; 4] {
-        std::array::from_fn(|i| {
-            let (a, b) = (a[i], b[i]);
-            let all = |set: bool| if set { u32::MAX } else { 0 };
-            match op {
-                VecOp::And => a & b,
-                VecOp::Or => a | b,
-                VecOp::Xor => a ^ b,
-                VecOp::Add => a.wrapping_add(b),
-                VecOp::Equal => all(a == b),
-                VecOp::Greater => all(a as i32 > b as i32),
-                VecOp::Min => (a as i32).min(b as i32) as u32,
-                VecOp::Max => (a as i32).max(b as i32) as u32,
-                VecOp::MinUnsigned => a.min(b),
-            }
+        std::array::from_fn(|i| match op {
+            VecOp::And => a[i] & b[i],
+            VecOp::Or => a[i] | b[i],
+            VecOp::Xor => a[i] ^ b[i],
         })
+    }
+    fn lane_op(&mut self, op: LaneOp, lanes: Lanes, a: [u32; 4], b: [u32; 4]) -> [u32; 4] {
+        let bits = match lanes {
+            Lanes::Bytes => 8,
+            Lanes::Halves => 16,
+            Lanes::Words => 32,
+        };
+        let all = (1 << bits) - 1;
+        by_lanes(bits, a, b, |a, b| match op {
+            LaneOp::Add => a + b,
+            LaneOp::Sub => a - b,
+            LaneOp::Equal => -i64::from(a == b),
+            LaneOp::Greater => -i64::from(a > b),
+            LaneOp::Min => a.min(b),
+            LaneOp::Max => a.max(b),
+            LaneOp::MinUnsigned => (a & all).min(b & all),
+        })
+    }
+    fn clamped(&mut self, op: ClampedOp, bytes: bool, a: [u32; 4], b: [u32; 4]) -> [u32; 4] {
+        let bits = if bytes { 8 } else { 16 };
+        let (end, all) = (1 << (bits - 1), (1 << bits) - 1);
+        by_lanes(bits, a, b, |a, b| match op {
+            ClampedOp::Add => (a + b).clamp(-end, end - 1),
+            ClampedOp::Sub => (a - b).clamp(-end, end - 1),
+            ClampedOp::AddUnsigned => ((a & all) + (b & all)).min(all),
+            ClampedOp::SubUnsigned => ((a & all) - (b & all)).max(0),
+        })
+    }
+    fn shifted(&mut self, op: ShiftOp, halves: bool, a: [u32; 4], by: u32) -> [u32; 4] {
+        let bits = if halves { 16 } else { 32 };
+        by_lanes(bits, a, a, |a, _| match op {
+            ShiftOp::Left => a << by,
+            ShiftOp::Right => (a & ((1 << bits) - 1)) >> by,
+            ShiftOp::RightSigned => a >> by,
+        })
+    }
+    fn bytes(&mut self, a: [u32; 4], b: [u32; 4], order: [u8; 16]) -> [u32; 4] {
+        let byte = |at: u8| {
+            let from = if at < 16 { a } else { b };
+            from[(at % 16 / 4) as usize] >> (at % 4 * 8) & 0xff
+        };
+        std::array::from_fn(|i| (0..4).fold(0, |word, k| word | byte(order[i * 4 + k]) << (k * 8)))
     }
     fn signs(&mut self, of: [u32; 4]) -> [u32; 4] { of.map(|w| (w as i32 >> 31) as u32) }
     fn any(&mut self, of: [u32; 4]) -> u32 { of.iter().any(|w| *w != 0).into() }

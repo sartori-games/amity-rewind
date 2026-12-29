@@ -38,6 +38,14 @@ pub unsafe fn offer(data: *mut c_void) -> bool {
 }
 
 unsafe extern "C" fn run() -> u32 {
+    #[cfg(feature = "vu-check")]
+    if let Some(rounds) = super::fuzz::rounds_asked() {
+        // SAFETY: the core called for its offer's `run`.
+        unsafe {
+            let offer = &*OFFER.load(Ordering::Acquire);
+            super::fuzz::fuzz(offer, &core(offer, true), rounds)
+        }
+    }
     // SAFETY: the core made the offer before running anything and keeps it; it calls from the thread that runs the EE
     // and waits.
     unsafe { COMPILER.get(|| Compiler::new(OFFER.load(Ordering::Acquire))).run() }
@@ -241,16 +249,7 @@ impl Compiler {
         self.visits.extend(plans.iter().map(|plan| (plan.pc, ASKED)));
         let first = self.left.len();
         self.left.extend(plans.iter().map(Left::from));
-        let core = Core {
-            regs: offer.regs as usize,
-            vu0: offer.vu0 as usize,
-            block_cycles: offer.block_cycles as usize,
-            last_branch_to: offer.last_branch_to as usize,
-            refused: &raw const offer.refused as usize,
-            access: offer.access,
-            idle_round: offer.idle_round,
-            update_cycles: (!plain).then_some(offer.update_cycles),
-        };
+        let core = core(offer, plain);
         self.queue.ask(plans.clone(), Box::new(move |backend| {
             // Checked one round at a time.
             let within = |pc: u32| plans.iter().position(|plan| plan.pc == pc && !cfg!(feature = "vu-check"));
@@ -272,6 +271,19 @@ impl Compiler {
             versions.truncate(PROGRAMS_KEPT - 1);
             versions.insert(0, Version { from: plan.from, words: plan.words.clone().into(), slot: Slot { key: plan.pc, number: index as u32, code }, answer });
         }
+    }
+}
+
+fn core(offer: &Offer, plain: bool) -> Core {
+    Core {
+        regs: offer.regs as usize,
+        vu0: offer.vu0 as usize,
+        block_cycles: offer.block_cycles as usize,
+        last_branch_to: offer.last_branch_to as usize,
+        refused: &raw const offer.refused as usize,
+        access: offer.access,
+        idle_round: offer.idle_round,
+        update_cycles: (!plain).then_some(offer.update_cycles),
     }
 }
 

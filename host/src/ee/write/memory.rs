@@ -5,19 +5,12 @@ use std::mem::offset_of;
 use super::{Block, Retry, gpr_at};
 use crate::ee::abi::EeRegs;
 use crate::ee::decode::{Op, Operand, Word};
-use crate::ee::plan::Step;
+use crate::ee::plan::{INSTRUCTION_BYTES, Step};
 use crate::ee::{PAGES, REGS};
 use crate::jit::emit::{Emit, IntOp};
-use crate::vu::VuRegs;
 
 /// What an address must be a multiple of for a load or store of a vector.
-const QUAD_BYTES: u32 = 16;
-/// VU0's status, among its integer registers.
-const VPU_STAT: usize = 29;
-/// In it: a program is running.
-const VU0_RUNS: u32 = 1;
-
-fn vf_at(reg: usize) -> usize { offset_of!(VuRegs, vf) + reg * 16 }
+pub(super) const QUAD_BYTES: u32 = 16;
 
 impl<E: Emit> Block<'_, E> {
     /// The instructions `Block::compute` doesn't do.
@@ -72,11 +65,10 @@ impl<E: Emit> Block<'_, E> {
             }
             Op::StoreQuad => {
                 let (at, odd) = self.place(word, QUAD_BYTES);
+                let value = self.quad_of(word.rt());
                 self.e.split(odd);
                 self.through_core(step, retry);
                 self.e.usually(None);
-                let regs = self.e.pointer(REGS);
-                let value = self.e.load(regs, gpr_at(word.rt()));
                 self.e.store(at, 0, value);
                 self.e.join(None);
             }
@@ -95,28 +87,9 @@ impl<E: Emit> Block<'_, E> {
                 }
                 self.e.join(None);
             }
-            Op::LoadVector | Op::StoreVector => {
-                let (at, odd) = self.place(word, 1);
-                let vu = self.core_at(self.core.vu0);
-                // Not while VU0 runs, which has to come this far first, and only in the one piece they always are.
-                let status = self.e.load_word(vu, offset_of!(VuRegs, vi) + VPU_STAT * 16);
-                let runs = self.and(status, VU0_RUNS);
-                let address = self.address(word);
-                let within = self.and(address, QUAD_BYTES - 1);
-                let odd = self.e.int_op(IntOp::Or, odd, runs);
-                let odd = self.e.int_op(IntOp::Or, odd, within);
-                self.e.split(odd);
-                self.through_core(step, retry);
-                self.e.usually(None);
-                if matches!(step.op, Op::StoreVector) {
-                    let value = self.e.load(vu, vf_at(word.rt()));
-                    self.e.store(at, 0, value);
-                } else if word.rt() != 0 {
-                    let value = self.e.load(at, 0);
-                    self.e.store(vu, vf_at(word.rt()), value);
-                }
-                self.e.join(None);
-            }
+            Op::LoadVector | Op::StoreVector => self.vector_memory(step, retry),
+            Op::FromVu(reg) => self.from_vu(step, reg),
+            Op::ToVu(reg) => self.to_vu(step, reg),
             Op::Access => {
                 self.through_core(step, retry);
                 self.forget(word.rt());
@@ -130,6 +103,12 @@ impl<E: Emit> Block<'_, E> {
                 self.forget(word.rt());
                 self.forget(word.rd());
             }
+            Op::Leaves => {
+                self.pay();
+                self.store_pc(step.pc.wrapping_add(INSTRUCTION_BYTES));
+                self.call_core(step);
+            }
+            Op::Quad(op) => self.quad(op, word),
             Op::Float { op, to, a, b } => self.float(step, op, to, a, b),
             Op::CompareFloats { compare, a, b } => self.compare_floats(compare, a, b),
             _ => unreachable!("computed, or a branch, or not in a block"),
@@ -147,7 +126,7 @@ impl<E: Emit> Block<'_, E> {
     }
 
     /// The address of a load or store.
-    fn address(&mut self, word: Word) -> E::Int {
+    pub(super) fn address(&mut self, word: Word) -> E::Int {
         let offset = word.signed() as u32;
         if let Some(base) = self.constant(word.rs()) {
             return self.e.int((base as u32).wrapping_add(offset));
@@ -162,7 +141,7 @@ impl<E: Emit> Block<'_, E> {
 
     /// Where in memory it is, and whether it isn't: hardware, no memory at all or, but for vectors, which are taken
     /// from the multiple below, an address that isn't a multiple of `bytes`.
-    fn place(&mut self, word: Word, bytes: u32) -> (E::Ptr, E::Int) {
+    pub(super) fn place(&mut self, word: Word, bytes: u32) -> (E::Ptr, E::Int) {
         let mut address = self.address(word);
         if bytes == QUAD_BYTES {
             address = self.and(address, !(QUAD_BYTES - 1));
@@ -194,7 +173,7 @@ impl<E: Emit> Block<'_, E> {
     }
 
     /// Has the core do a load or store, or leaves for the interpreter to raise its exception.
-    fn through_core(&mut self, &Step { op, word, .. }: &Step, retry: Retry) {
+    pub(super) fn through_core(&mut self, &Step { op, word, .. }: &Step, retry: Retry) {
         let regs = self.e.pointer(REGS);
         let code = self.e.int(word.0);
         self.e.store_word(regs, offset_of!(EeRegs, code), code);

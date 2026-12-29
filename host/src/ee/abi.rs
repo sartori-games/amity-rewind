@@ -11,6 +11,7 @@ pub const TEST_EVENTS: u32 = 1;
 pub const TO_NEXT_BRANCH: u32 = 2;
 
 /// In `EeRegs::cp0`.
+pub const CP0_ENTRY_HI: usize = 10;
 pub const CP0_CONFIG: usize = 16;
 
 /// `cpuRegisters`.

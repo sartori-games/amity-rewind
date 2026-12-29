@@ -48,12 +48,17 @@ pub enum End {
     Stepped,
     /// With `Plan::branch`.
     Branches,
+    /// With its last step, an `Op::Leaves`.
+    Leaves,
 }
 
 /// A branch or jump, and the instruction after it, which runs before it is taken.
 pub struct Branch {
     pub step: Step,
     pub delay: Step,
+    /// The delay is the interpreter's, and so is the whole branch when it is taken: only a likely one, which doesn't run
+    /// it otherwise. A division's check for zero is one.
+    pub taken_is_stepped: bool,
     /// None for one to a register.
     pub target: Option<u32>,
     /// Taken twice in a row it closes a loop that may only be waiting for an event.
@@ -93,6 +98,12 @@ impl Program<'_> {
                     plan.end = End::Stepped;
                     return plan;
                 }
+                Op::Leaves => {
+                    plan.end = End::Leaves;
+                    plan.steps.push(step);
+                    plan.next = plan.next.wrapping_add(INSTRUCTION_BYTES);
+                    return plan;
+                }
                 Op::Branch { .. } | Op::Jump { .. } | Op::JumpToReg { .. } => {
                     plan.end = match self.branch(step, page_end) {
                         Some(branch) => {
@@ -122,7 +133,8 @@ impl Program<'_> {
             return None;
         }
         let delay = self.step(at)?;
-        if matches!(delay.op, Op::Stepped | Op::Branch { .. } | Op::Jump { .. } | Op::JumpToReg { .. }) {
+        let taken_is_stepped = matches!(delay.op, Op::Stepped | Op::Leaves | Op::Branch { .. } | Op::Jump { .. } | Op::JumpToReg { .. });
+        if taken_is_stepped && !is_likely(step.op) {
             return None;
         }
         let target = match step.op {
@@ -141,7 +153,7 @@ impl Program<'_> {
             let mut body = (target..end).step_by(INSTRUCTION_BYTES as usize);
             target < end && end - target <= IDLE_LOOP_BYTES_MAX && body.all(|pc| (self.word)(pc).is_some_and(|word| (self.is_idle)(word)))
         });
-        Some(Branch { step, delay, target, may_idle })
+        Some(Branch { step, delay, taken_is_stepped, target, may_idle })
     }
 
     /// A short loop's words are the block's too, all of them: what it does at its end depends on them.

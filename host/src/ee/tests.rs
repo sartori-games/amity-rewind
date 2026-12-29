@@ -8,11 +8,11 @@ use super::abi::{EeRegs, FpuRegs};
 use super::decode::{Op, Word, decode};
 use super::plan::{CYCLE, Facts, INSTRUCTION_BYTES, Plan, Program};
 use super::write::{Core, SLOTS_COUNT, block, empty_slot, slot_of};
-use crate::jit::direct::Direct;
+use crate::jit::direct::{Direct, UnitRounding};
 use crate::jit::emit::{POINTERS, Start, Target};
 use crate::jit::random::Random;
 use crate::jit::{Backend, Care, Code, Slot};
-use crate::vu::VuRegs;
+use crate::vu::abi::{VI_VPU_STAT, VuRegs};
 
 const PROGRAMS: u64 = 1500;
 const RUNS: u64 = 4;
@@ -73,10 +73,19 @@ unsafe extern "C" fn access() {
     }
 }
 
+/// Writes the register an instruction may, and goes elsewhere in the program for one that leaves.
 unsafe extern "C" fn interpret() {
     let console = running();
     note(console, 2);
-    let to = Word(console.regs.code).rd();
+    if matches!(decode(console.regs.code), Op::Leaves) {
+        console.regs.pc = CODE_AT + console.calls % LENGTH * INSTRUCTION_BYTES;
+    }
+    let word = Word(console.regs.code);
+    let to = match decode(word.0) {
+        Op::FromVu(_) => word.rt(),
+        Op::ToVu(_) => 0,
+        _ => word.rd(),
+    };
     if to != 0 {
         console.regs.gpr[to] = [console.calls; 4];
     }
@@ -119,7 +128,7 @@ impl Console {
         self.fpu.acc = float(&mut random);
         self.fpu.control[31] = random.word();
         self.vu0.vf = std::array::from_fn(|_| std::array::from_fn(|_| random.word()));
-        self.vu0.vi[29][0] = u32::from(random.one_in(4));
+        self.vu0.vi[VI_VPU_STAT][0] = u32::from(random.one_in(4));
         self.block_cycles = random.below(100);
         self.last_branch_to = CODE_AT + random.below(LENGTH) * INSTRUCTION_BYTES;
     }
@@ -164,15 +173,17 @@ fn instruction(random: &mut Random) -> u32 {
             let offset = random.below(64).wrapping_sub(32) * if random.one_in(6) { 1 } else { 8 } & 0xffff;
             MAJORS[random.below(MAJORS.len() as u32) as usize] << 26 | fields & !0xffff | offset
         }
-        10 => 0x1c << 26 | fields | random.below(64),
+        10 if random.one_in(3) => 0x1c << 26 | fields | random.below(64),
+        10 => 0x1c << 26 | fields | [0x08, 0x28, 0x09, 0x29][random.below(4) as usize],
         11 => {
-            const FUNCTS: [u32; 17] = [0, 1, 2, 5, 6, 7, 0x18, 0x19, 0x1a, 0x1c, 0x1d, 0x1e, 0x1f, 0x30, 0x32, 0x34, 0x36];
+            const FUNCTS: [u32; 19] = [0, 1, 2, 5, 6, 7, 0x18, 0x19, 0x1a, 0x1c, 0x1d, 0x1e, 0x1f, 0x20, 0x24, 0x30, 0x32, 0x34, 0x36];
             let funct = FUNCTS[random.below(FUNCTS.len() as u32) as usize];
-            0x11 << 26 | [0x00, 0x04, 0x10, 0x10, 0x10][random.below(5) as usize] << 21 | fields & 0x001f_ffc0 | funct
+            0x11 << 26 | [0x00, 0x04, 0x10, 0x10, 0x10, 0x14][random.below(6) as usize] << 21 | fields & 0x001f_ffc0 | funct
         }
         12 => 0x11 << 26 | 0x08 << 21 | random.below(4) << 16 | near,
         13 => 0x01 << 26 | fields & 0x03e0_0000 | [0, 1, 2, 3, 0x10, 0x11, 0x12, 0x13][random.below(8) as usize] << 16 | near,
         14 => [0x04, 0x05, 0x06, 0x07, 0x14, 0x15, 0x16, 0x17][random.below(8) as usize] << 26 | fields & 0x03ff_0000 | near,
+        _ if random.one_in(3) => 0x12 << 26 | [1, 2, 5, 6][random.below(4) as usize] << 21 | fields & 0x001f_ffff,
         _ if random.one_in(2) => (2 + random.below(2)) << 26 | CODE_AT / INSTRUCTION_BYTES + random.below(LENGTH),
         _ => fields | 8 + random.below(2),
     }
@@ -229,7 +240,7 @@ fn pointers(console: &mut Console, map: &mut [usize], slots: &mut [Slot]) -> [*m
 #[test]
 fn the_computers_code_computes_what_its_operations_say() {
     let Some(mut backend) = Backend::new(Care::Careful) else { return };
-    let _turn = turn();
+    let (_turn, _rounding) = (turn(), UnitRounding::new());
     let (mut map, mut slots) = (vec![NO_MEMORY; PAGES], empty_slots());
     let (mut written, mut direct) = (Console::new(), Console::new());
     for seed in 0..PROGRAMS {

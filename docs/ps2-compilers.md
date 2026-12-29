@@ -62,8 +62,16 @@ executable memory), and what lets the two take turns within one program.
 - **The FPU's sums, products and comparisons** are done in doubles, where they are exact whatever the processor's
   rounding, and cut to a float as the console cuts them: the same to the bit as `ps2float.c`, which still does zeros, the
   greatest exponent, results out of range and the products the console's multiplier gets wrong.
-- Left to the interpreter: exceptions, events, the instructions that change how memory looks, and the first runs. The
-  FPU's divisions and roots and most of the 128-bit instructions are calls to its functions.
+- **The 128-bit instructions** on lanes and bytes are written as vector operations (`ee/quad.rs`), and so are the moves to
+  and from VU0's registers while it runs no program. While it does, the core's function has it catch up first.
+- Left to the interpreter: exceptions, events, the instructions that change how memory looks, and the first runs. Calls to
+  the core's functions, in the middle of a block: divisions and roots, the 128-bit multiplications and divisions, the
+  unaligned loads and stores, VU0's macro instructions, CACHE and COP0. SYSCALL and ERET are calls that end a block.
+
+## The IOP
+
+It stays interpreted, in one loop that runs to the next branch (patches/ps2/0037) where it had been a call for every
+instruction.
 
 ## Checking it
 
@@ -72,6 +80,8 @@ executable memory), and what lets the two take turns within one program.
 - With the feature `vu-check` every stretch and every block of a real game runs both ways, and the first difference stops
   the helper with the program's listing; `REWIND_VU_FUZZ=<unit>:<programs>` does that with random vector programs instead
   (`check.rs`, `fuzz.rs`). In a browser's build too.
+- With the same feature, `REWIND_EE_FUZZ=<rounds>` runs that many random instructions of the EE's that only touch
+  registers, compiled and by the core's own function (`ee/fuzz.rs`).
 - `scripts/parity.sh` compares two builds, as for any core patch.
 
 ## What it gave
@@ -92,6 +102,10 @@ The console's own frame is 16.7 ms. The last two rows were measured on a busier 
 On the quieter computer, the heavy frame: 0032 and 0033 took it from 11.1 to 6.7 ms (Node: 27 to 21), and telling the GS
 thread by the batch (0034) to 6.2 (19.5). Asking once for each block, and room for 60,000 of them, took the mean of the
 first 25 seconds of play from 10.1 to 6.8 ms: the code met first is there in half a second, and is not thrown away.
+
+The 128-bit instructions, the float conversions and VU0's registers came after 0037. The mean of 200 frames, each at its best of four
+rounds taken in turns on a busy computer, in the game's opening video, its heavy scene and a light one: 9.05 to 8.36 ms, 6.98 to
+6.83 and 1.33 to 1.27. In Node the heavy scene went from 21.1 to 19.0.
 
 ## VU1 on a thread of its own
 

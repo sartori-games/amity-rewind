@@ -13,6 +13,11 @@ use crate::jit::emit::{Emit, IntOp, LongOp, LongTest, Target, VecOp};
 mod compute;
 mod float;
 mod memory;
+mod quad;
+mod vector;
+
+#[cfg(feature = "vu-check")]
+pub use vector::VU0_RUNS;
 
 const GPRS: usize = 32;
 /// The register a call puts its way back in.
@@ -85,10 +90,11 @@ struct Known<E: Emit> {
     constant: Option<u64>,
     long: Option<E::Long>,
     low: Option<E::Int>,
+    quad: Option<E::Vec>,
 }
 
 impl<E: Emit> Known<E> {
-    const NOTHING: Known<E> = Known { constant: None, long: None, low: None };
+    const NOTHING: Known<E> = Known { constant: None, long: None, low: None, quad: None };
 }
 
 struct Block<'a, E: Emit> {
@@ -124,6 +130,11 @@ pub fn block<E: Emit>(e: &mut E, core: &Core, plan: &Plan, index: usize, exits: 
             b.pay();
             b.store_pc(plan.next);
             b.leave(Way::Refused);
+        }
+        (End::Leaves, _) => {
+            let regs = b.e.pointer(REGS);
+            let pc = b.e.load_word(regs, offset_of!(EeRegs, pc));
+            b.go_on_at(pc);
         }
         _ => {
             b.pay();
@@ -177,11 +188,15 @@ impl<E: Emit> Block<'_, E> {
     /// Leaves an instruction to the interpreter when `when` isn't 0.
     fn refuse_when(&mut self, when: E::Int, retry: Retry) {
         self.e.split(when);
+        self.refuse(retry);
+        self.e.usually(None);
+        self.e.join(None);
+    }
+
+    fn refuse(&mut self, retry: Retry) {
         self.add_block_cycles(retry.unpaid);
         self.store_pc(retry.pc);
         self.leave(Way::Refused);
-        self.e.usually(None);
-        self.e.join(None);
     }
 
     // Registers.
@@ -381,7 +396,11 @@ impl<E: Emit> Block<'_, E> {
                 }
                 self.go_on(next, Way::Next, &within);
                 self.e.usually(None);
-                self.take(branch, None, retry, &within);
+                if branch.taken_is_stepped {
+                    self.refuse(retry);
+                } else {
+                    self.take(branch, None, retry, &within);
+                }
                 self.e.join(None);
             }
             Op::JumpToReg { link } => {

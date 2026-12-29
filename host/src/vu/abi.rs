@@ -16,6 +16,8 @@ pub const VI_I: usize = 21;
 pub const VI_Q: usize = 22;
 pub const VI_P: usize = 23;
 pub const VI_TPC: usize = 26;
+/// VU0's has both units' status.
+pub const VI_VPU_STAT: usize = 29;
 
 /// Bytes of VU0's and VU1's data memories, and of their micro memories, whose addresses wrap.
 pub const DATA_BYTES: [u32; 2] = [0x1000, 0x4000];

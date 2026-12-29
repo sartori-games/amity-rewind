@@ -6,7 +6,7 @@ use std::mem::offset_of;
 use super::abi::{self, FdivEntry, VuRegs};
 use super::decode::Fields;
 use super::{CARRY, UNIT};
-use crate::jit::emit::{Emit, IntOp, LongOp, LongTest, Target, VecOp};
+use crate::jit::emit::{Emit, IntOp, LaneOp, Lanes, LongOp, LongTest, Target, VecOp};
 use super::pipes::{CLIP_SLOTS, Carry, FLAG_SLOTS};
 use super::plan::{Landing, Plan, Step};
 
@@ -189,8 +189,8 @@ impl<E: Emit> Block<'_, E> {
                 if flag != self.landed {
                     let value = self.flag(flag);
                     let (signs, least) = self.sticky();
-                    let doubled = self.e.vec_op(VecOp::Add, value, value);
-                    self.sticky = Some((self.e.vec_op(VecOp::Or, signs, value), self.e.vec_op(VecOp::MinUnsigned, least, doubled)));
+                    let doubled = self.e.lane_op(LaneOp::Add, Lanes::Words, value, value);
+                    self.sticky = Some((self.e.vec_op(VecOp::Or, signs, value), self.e.lane_op(LaneOp::MinUnsigned, Lanes::Words, least, doubled)));
                     self.landed = flag;
                 }
                 if let Some(clip) = clip {

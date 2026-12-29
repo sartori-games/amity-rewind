@@ -4,14 +4,15 @@
 use super::abi::{EeRegs, FpuRegs, Offer};
 use super::decode::{Op, Word};
 use super::plan::{Plan, Step};
-use crate::vu::VuRegs;
+use super::write::VU0_RUNS;
+use crate::vu::abi::{VI_VPU_STAT, VuRegs};
 
 /// An event so far ahead that neither runs into it.
 const NEVER: u64 = 1 << 62;
 const LINE_BYTES: usize = 16;
 
 /// What a block may change but memory.
-struct State {
+pub(super) struct State {
     regs: EeRegs,
     fpu: FpuRegs,
     vu0: VuRegs,
@@ -22,14 +23,14 @@ struct State {
 impl State {
     /// # Safety
     /// As `Compiler::run`.
-    unsafe fn of(offer: &Offer) -> State {
+    pub unsafe fn of(offer: &Offer) -> State {
         // SAFETY: the caller's.
         unsafe { State { regs: offer.regs.read(), fpu: offer.fpu.read(), vu0: offer.vu0.read(), block_cycles: *offer.block_cycles, last_branch_to: *offer.last_branch_to } }
     }
 
     /// # Safety
     /// As `State::of`.
-    unsafe fn put_back(&self, offer: &Offer) {
+    pub unsafe fn put_back(&self, offer: &Offer) {
         // SAFETY: the caller's.
         unsafe {
             offer.regs.copy_from(&raw const self.regs, 1);
@@ -41,13 +42,14 @@ impl State {
     }
 
     /// By name, what a program can tell apart.
-    fn words(&self) -> Vec<(String, u64)> {
+    pub fn words(&self) -> Vec<(String, u64)> {
         let r = &self.regs;
         let mut all = Vec::new();
         let quads = r.gpr.iter().chain([&r.hi, &r.lo]).chain(&self.vu0.vf).enumerate();
         all.extend(quads.flat_map(|(i, q)| q.iter().enumerate().map(move |(lane, w)| (format!("quad {i}.{lane}"), u64::from(*w)))));
         let words = r.cp0.iter().chain(&self.fpu.fpr).chain(&self.fpu.control).enumerate();
         all.extend(words.map(|(i, w)| (format!("word {i}"), u64::from(*w))));
+        all.extend(self.vu0.vi.iter().enumerate().map(|(i, vi)| (format!("vi {i}"), u64::from(vi[0]))));
         let named = [("sa", r.shift_amount), ("pc", r.pc), ("acc", self.fpu.acc), ("block cycles", self.block_cycles), ("last branch", self.last_branch_to)];
         all.extend(named.map(|(name, w)| (name.into(), w.into())));
         all.push(("cycle".into(), r.cycle));
@@ -90,10 +92,11 @@ pub unsafe fn expect(offer: &Offer, pages: *const usize, plan: &Plan) -> Option<
             let bytes: u32 = match step.op {
                 Op::Load { bytes, .. } | Op::Store { bytes } => bytes,
                 Op::LoadFloat | Op::StoreFloat => 4,
-                Op::LoadVector | Op::StoreVector if (*offer.vu0).vi[29][0] & 1 == 0 => 16,
+                Op::LoadVector | Op::StoreVector if (*offer.vu0).vi[VI_VPU_STAT][0] & VU0_RUNS == 0 => 16,
                 Op::LoadQuad | Op::StoreQuad | Op::Access => 1,
                 Op::LoadVector | Op::StoreVector | Op::Add { traps: true, .. } | Op::Sub { traps: true, .. } => return false,
-                Op::Called { .. } if matches!(word.major(), 0x10 | 0x12) => return false,
+                Op::FromVu(_) | Op::ToVu(_) if (*offer.vu0).vi[VI_VPU_STAT][0] & VU0_RUNS != 0 => return false,
+                Op::Called { .. } | Op::Leaves if matches!(word.major(), 0x10 | 0x12) => return false,
                 _ => 0,
             };
             if bytes != 0 {
@@ -112,7 +115,7 @@ pub unsafe fn expect(offer: &Offer, pages: *const usize, plan: &Plan) -> Option<
         (*offer.regs).next_event = NEVER;
         let mut whole = plan.steps.iter().all(|s| step(s, true));
         if let (true, Some(branch)) = (whole, &plan.branch) {
-            whole = !branch.may_idle && step(&branch.delay, false) && step(&branch.step, true);
+            whole = !branch.may_idle && !branch.taken_is_stepped && step(&branch.delay, false) && step(&branch.step, true);
         }
         let after = State::of(offer);
         let lines = old.iter().map(|(at, _)| (*at, **at)).collect();
